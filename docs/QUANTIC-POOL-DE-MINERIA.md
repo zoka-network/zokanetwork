@@ -16,6 +16,7 @@ Quantic v1)» describe la red de Orchard y queda como antecedente.
 | Stratum en el nodo (`--stratum`, `src/quantic/stark_stratum.rs`) | Hecho y probado con XMRig: cada login cobra el bloque entero a su dirección. Minería solo, sin custodia, aunque el nodo atienda a muchos mineros |
 | Plantilla y envío de bloques por la API local (`GET /mining/template?address=`, `POST /blocks`) | Hecho |
 | Pagos desde una billetera de servidor | Hecho con el kit de exchanges (`quantic-pq-wallet-rpc`, `transfer` idempotente) |
+| xmrig-proxy delante del Stratum (muchos equipos, una conexión, una dirección) | Probado el 28/11: guía en [XMRIG-PROXY.md](XMRIG-PROXY.md) |
 | RPC con los nombres de `monerod` para el software de pools | Falta |
 | Coinbase que le paga a varios | **No existe:** el consenso v3 exige una sola salida en el coinbase (`Statement::validate`, `crates/zoka-pq-pool/src/model.rs`) |
 
@@ -101,6 +102,28 @@ El usuario delegó la decisión. Queda así:
    suba con la ocupación: ver [TOPE-DE-PAGOS.md](TOPE-DE-PAGOS.md). Hasta
    entonces, 16 pagos por bloque.
 4. **C** queda para después de la mainnet, si hay mineros suficientes.
+
+### Probado (28/11/2026): xmrig-proxy
+
+La B, hecha. Guía en inglés: [XMRIG-PROXY.md](XMRIG-PROXY.md).
+
+- **Armado:** xmrig-proxy 6.27.0 oficial para Windows x64 (hash del zip y firma
+  GPG de XMRig verificados), en modo nicehash, contra el Stratum de ZSilent 5.1.3
+  en la PC (nodo 5.1.1). El proxy entró con la dirección completa (1.763
+  caracteres) de una billetera de prueba descartable. Como la cadena no muestra a
+  quién le paga un coinbase, esa billetera decía qué bloques salían del proxy.
+- **Mineros:** dos XMRig 6.25.0 detrás del proxy, uno con 3 hilos en modo rápido
+  (unos 300 H/s) y otro con 1 hilo en modo liviano (unos 30 H/s).
+- **Resultado en 10 minutos:** 33 aciertos aceptados y ninguno rechazado, todos
+  por una sola conexión al nodo. El bloque **12.075** salió por el proxy, y sus
+  12 ZKA llegaron a la billetera de prueba.
+- **Por qué anda sin tocar el nodo:** el nodo le da a cada conexión su propio
+  extranonce (los 32 bits de arriba del nonce), y el proxy le da a cada minero un
+  byte alto distinto de los 32 de abajo. El nodo recalcula el hash de cada
+  acierto.
+- **Defender** pone xmrig-proxy en cuarentena como `Program:Win32/Contebrew.A!ml`
+  (ThreatID 251873). Con el OK del usuario se permitió esa detección solo
+  durante la prueba, y después se sacó el permiso.
 
 ## Historia (octubre, Quantic v1)
 
