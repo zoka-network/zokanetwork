@@ -3,14 +3,16 @@
 # Todo queda dentro de la carpeta del paquete, en .\data\quantic-testnet-v2,
 # con el mismo orden que ZSilent 4.0: node (la cadena y la identidad del nodo),
 # wallets y wallet-mirror (la copia de la cadena que leen las wallets). El nodo
-# llega a la red por los relays de n0, sin abrir puertos. Su API va en
+# llega a la red por los relays de Zoka y de n0, sin abrir puertos. Su API va en
 # 127.0.0.1:9180, así que puede convivir con ZSilent; el Stratum para XMRig, en
 # 127.0.0.1:3333, el mismo puerto que el Stratum de ZSilent (-StratumPort lo
 # cambia). No tiene sentido minar con los dos a la vez: se reparten la CPU.
 #
 # En la testnet el nodo no mina solo: mina XMRig a través de su Stratum. Si
 # XMRig está al lado de este script, "mine" lo arranca. "get-xmrig" lo baja de
-# sus releases oficiales y controla el SHA-256 publicado.
+# sus releases oficiales y controla el SHA-256 publicado. Si Windows Defender
+# lo borra o lo frena, los dos lo explican, abren Seguridad de Windows y
+# siguen solos cuando el usuario lo permite: el script nunca cambia Defender.
 #
 # "mine" queda vigilado: si XMRig se cierra vuelve a los 10 s, y si se cae el
 # nodo se rearman los dos. "autostart" lo hace arrancar al iniciar sesión.
@@ -130,11 +132,119 @@ $XmrigArchive = "xmrig-$XmrigVersion-windows-gcc-x64.zip"
 $XmrigSha256 = "3d4b59dafc50900414aa93cdba7cd7f929137ee58e3e8285f7db1c05d1ac327c"
 $XmrigUrl = "https://github.com/xmrig/xmrig/releases/download/v$XmrigVersion/$XmrigArchive"
 
+$XmrigFolder = Join-Path $Root "xmrig-$XmrigVersion"
+# El zip verificado queda al lado de xmrig.exe: si el antivirus lo borra, se
+# vuelve a sacar de ahí (otra vez controlado) sin bajarlo de nuevo.
+$XmrigKept = Join-Path $XmrigFolder $XmrigArchive
+
 function Say-AntivirusHelp {
-    Say "Windows Defender (or another antivirus) removed xmrig.exe: it flags CPU miners as trojans." "Yellow"
+    Say "Your antivirus removed or stopped xmrig.exe: antivirus programs flag CPU miners as threats." "Yellow"
     Say "To allow only XMRig: Windows Security > Virus & threat protection > Protection history," "Yellow"
     Say "open the XMRig entry, check that its file is in this folder and choose Actions > Allow on device." "Yellow"
     Say "Then run 2-get-xmrig.cmd again. README.md, step 3, explains it and how to undo it." "Yellow"
+}
+
+# Windows Defender trata a XMRig como troyano: lo borra al escribirlo o lo
+# frena al arrancar. Nada de este script cambia Defender (un permiso así vale
+# para toda la PC, y Microsoft marca a los programas que lo hacen): solo lee
+# qué detectó, abre Seguridad de Windows y espera a que el usuario lo permita.
+
+# La última detección de XMRig desde $Since: por el archivo xmrig.exe, o por
+# el proceso que se frenó. $null si no hay o si Defender no se puede leer
+# (otro antivirus, o Defender apagado).
+function Get-AntivirusDetection([datetime]$Since, [int]$ProcessId = 0) {
+    try {
+        $all = @(Get-MpThreatDetection -ErrorAction Stop)
+    } catch {
+        return $null
+    }
+    $hit = $all | Where-Object {
+        $when = @($_.InitialDetectionTime, $_.LastThreatStatusChangeTime) | Where-Object { $_ } | Sort-Object | Select-Object -Last 1
+        $resources = @($_.Resources) -join "`n"
+        $when -ge $Since.AddSeconds(-5) -and
+            ($resources -match '(?i)\\xmrig\.exe' -or ($ProcessId -gt 0 -and $resources -match "process:_pid:$ProcessId,"))
+    } | Sort-Object InitialDetectionTime | Select-Object -Last 1
+    if (-not $hit) { return $null }
+    $name = ""
+    try {
+        $name = (Get-MpThreat -ErrorAction Stop | Where-Object { $_.ThreatID -eq $hit.ThreatID } | Select-Object -First 1).ThreatName
+    } catch { }
+    return [pscustomobject]@{ ThreatId = [int64]$hit.ThreatID; Name = $name }
+}
+
+# Si el usuario ya permitió esa detección (Permitir en el dispositivo):
+# acción 6 en la lista de Defender. Solo lee.
+function Test-AntivirusAllows([int64]$ThreatId) {
+    try {
+        $preferences = Get-MpPreference -ErrorAction Stop
+    } catch {
+        return $false
+    }
+    $ids = @($preferences.ThreatIDDefaultAction_Ids)
+    $actions = @($preferences.ThreatIDDefaultAction_Actions)
+    for ($i = 0; $i -lt $ids.Count; $i++) {
+        if ([int64]$ids[$i] -eq $ThreatId -and $i -lt $actions.Count -and [int]$actions[$i] -eq 6) { return $true }
+    }
+    return $false
+}
+
+# Explica, abre Seguridad de Windows en el historial de protección y espera a
+# que el usuario permita la detección. Enter vuelve a probar en el acto (por si
+# la lista de Defender no se puede leer); Ctrl+C corta todo.
+function Wait-AntivirusAllow($Detection, [string]$Exe) {
+    Say ""
+    $what = if ($Detection.Name) { " ($($Detection.Name))" } else { "" }
+    Say "Windows Defender stopped XMRig$what. It treats every CPU miner as a threat." "Yellow"
+    if ($Exe -and $Exe.StartsWith($XmrigFolder, [StringComparison]::OrdinalIgnoreCase)) {
+        Say "This XMRig is the official $XmrigVersion, checked against its published SHA-256. To mine, allow it:" "Yellow"
+    } else {
+        Say "Allow it only if you trust this copy ($Exe). To mine with it:" "Yellow"
+    }
+    Say "  1. Windows Security opens on Protection history: open the XMRig entry" "Yellow"
+    Say "     (Windows may ask for administrator permission to show it)." "Yellow"
+    Say "  2. Actions > Allow on device (or Allow). If it only offers Restore, restore it," "Yellow"
+    Say "     then choose Allow on device in the new entry that appears." "Yellow"
+    Say "Nothing in this package changes your antivirus. To undo it later:" "Yellow"
+    Say "Virus & threat protection > Allowed threats > Don't allow." "Yellow"
+    try { Start-Process "windowsdefender://history" } catch { }
+    Say "Waiting for your permission. Press Enter to try again now, or Ctrl+C to stop." "Cyan"
+    while ($true) {
+        if ($Detection.ThreatId -and (Test-AntivirusAllows $Detection.ThreatId)) {
+            Say "Allowed. Carrying on." "Green"
+            return
+        }
+        try {
+            while ([Console]::KeyAvailable) {
+                if ([Console]::ReadKey($true).Key -eq [ConsoleKey]::Enter) { Say "Trying again." "Cyan"; return }
+            }
+        } catch { }
+        Start-Sleep -Seconds 3
+    }
+}
+
+# Saca xmrig.exe del zip verificado (el hash se controla de nuevo). $true si
+# sigue ahí 3 s después: el antivirus a veces lo borra un momento más tarde.
+function Expand-Xmrig([string]$Archive, [string]$Exe) {
+    $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $Archive).Hash.ToLower()
+    if ($sha -ne $XmrigSha256) {
+        Remove-Item -LiteralPath $Archive -Force
+        throw "$Archive no longer matches XMRig's official SHA-256 (got $sha). It was deleted: run 2-get-xmrig.cmd again."
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($Archive)
+    try {
+        $entry = $zip.Entries | Where-Object { $_.FullName -match '(^|/)xmrig\.exe$' } | Select-Object -First 1
+        if (-not $entry) { throw "xmrig.exe is not inside $XmrigArchive" }
+        try {
+            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $Exe, $true)
+        } catch {
+            return $false
+        }
+    } finally {
+        $zip.Dispose()
+    }
+    Start-Sleep -Seconds 3
+    return (Test-Path -LiteralPath $Exe -PathType Leaf)
 }
 
 function Get-Xmrig {
@@ -143,48 +253,45 @@ function Get-Xmrig {
         Say "XMRig is already here: $found" "Green"
         return
     }
-    $archive = Join-Path $Root $XmrigArchive
-    Say "Downloading XMRig $XmrigVersion from its official releases:" "Cyan"
-    Say "  $XmrigUrl"
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    $progress = $ProgressPreference
-    $ProgressPreference = "SilentlyContinue"
-    try {
-        Invoke-WebRequest -Uri $XmrigUrl -OutFile $archive -UseBasicParsing
-    } finally {
-        $ProgressPreference = $progress
-    }
-    $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash.ToLower()
-    if ($sha -ne $XmrigSha256) {
-        Remove-Item -LiteralPath $archive -Force
-        throw "The download does not match XMRig's official SHA-256 (got $sha, expected $XmrigSha256). It was deleted and nothing was unpacked."
-    }
-    Say "SHA-256 matches the official one: $sha" "Green"
-    $folder = Join-Path $Root "xmrig-$XmrigVersion"
-    $exe = Join-Path $folder "xmrig.exe"
-    New-Item -ItemType Directory -Force -Path $folder | Out-Null
-    Add-Type -AssemblyName System.IO.Compression.FileSystem
-    $zip = [System.IO.Compression.ZipFile]::OpenRead($archive)
-    try {
-        $entry = $zip.Entries | Where-Object { $_.FullName -match '(^|/)xmrig\.exe$' } | Select-Object -First 1
-        if (-not $entry) { throw "xmrig.exe is not inside $XmrigArchive" }
+    New-Item -ItemType Directory -Force -Path $XmrigFolder | Out-Null
+    $exe = Join-Path $XmrigFolder "xmrig.exe"
+    $kept = (Test-Path -LiteralPath $XmrigKept -PathType Leaf) -and
+        ((Get-FileHash -Algorithm SHA256 -LiteralPath $XmrigKept).Hash.ToLower() -eq $XmrigSha256)
+    if ($kept) {
+        Say "Using the XMRig $XmrigVersion download that is already here (its SHA-256 matches)." "Cyan"
+    } else {
+        Say "Downloading XMRig $XmrigVersion from its official releases:" "Cyan"
+        Say "  $XmrigUrl"
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $progress = $ProgressPreference
+        $ProgressPreference = "SilentlyContinue"
         try {
-            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $exe, $true)
-        } catch {
+            Invoke-WebRequest -Uri $XmrigUrl -OutFile $XmrigKept -UseBasicParsing
+        } finally {
+            $ProgressPreference = $progress
+        }
+        $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $XmrigKept).Hash.ToLower()
+        if ($sha -ne $XmrigSha256) {
+            Remove-Item -LiteralPath $XmrigKept -Force
+            throw "The download does not match XMRig's official SHA-256 (got $sha, expected $XmrigSha256). It was deleted and nothing was unpacked."
+        }
+        Say "SHA-256 matches the official one: $sha" "Green"
+    }
+    $since = Get-Date
+    if (-not (Expand-Xmrig $XmrigKept $exe)) {
+        $detection = Get-AntivirusDetection -Since $since
+        if (-not $detection) {
             Say-AntivirusHelp
             return
         }
-    } finally {
-        $zip.Dispose()
-        Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+        Wait-AntivirusAllow $detection $exe
+        if (-not (Expand-Xmrig $XmrigKept $exe)) {
+            Say "The antivirus still removes xmrig.exe." "Yellow"
+            Say-AntivirusHelp
+            return
+        }
     }
-    # El antivirus a veces lo borra un momento después de escribirlo.
-    Start-Sleep -Seconds 3
-    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {
-        Say-AntivirusHelp
-        return
-    }
-    Say "XMRig $XmrigVersion is ready in $folder" "Green"
+    Say "XMRig $XmrigVersion is ready in $XmrigFolder" "Green"
     Say "Next: 3-start-mining.cmd" "Cyan"
 }
 
@@ -268,13 +375,29 @@ function Start-Mining {
                     # para siempre): corre aparte, en esta misma consola, y se
                     # vigilan los dos.
                     while (-not $node.HasExited) {
+                        $xmrigStarted = Get-Date
                         $xmrigProcess = Start-Process -FilePath $miner -NoNewWindow -PassThru `
                             -ArgumentList (Join-Arguments @("-o", $Stratum, "-u", $Wallet, "-p", "x", "-a", "rx/0", "-t", "$Threads"))
                         $null = $xmrigProcess.Handle  # sin esto, ExitCode queda vacío
                         while (-not $node.HasExited -and -not $xmrigProcess.HasExited) { Start-Sleep -Seconds 2 }
                         if ($node.HasExited) { break }
+                        # Defender anota la detección un momento después de frenarlo.
+                        Start-Sleep -Seconds 3
+                        $detection = Get-AntivirusDetection -Since $xmrigStarted -ProcessId $xmrigProcess.Id
+                        if ($detection) {
+                            # El nodo sigue andando mientras el usuario decide.
+                            Wait-AntivirusAllow $detection $miner
+                            if (-not (Test-Path -LiteralPath $miner -PathType Leaf)) {
+                                # También se llevó el archivo: si lo bajó este script, vuelve del zip verificado.
+                                $kept = Join-Path (Split-Path -Parent $miner) $XmrigArchive
+                                if (-not ((Test-Path -LiteralPath $kept -PathType Leaf) -and (Expand-Xmrig $kept $miner))) {
+                                    throw "The antivirus removed $miner. Run 2-get-xmrig.cmd, then 3-start-mining.cmd again."
+                                }
+                            }
+                            continue
+                        }
                         Say "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') XMRig stopped (exit code $($xmrigProcess.ExitCode)). Starting it again in 10 s; Ctrl+C stops everything." "Yellow"
-                        Start-Sleep -Seconds 10
+                        Start-Sleep -Seconds 7
                     }
                 } else {
                     if ($round -eq 1) {
