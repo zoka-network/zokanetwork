@@ -1,5 +1,28 @@
 # Zoka Quantic: hoja de ruta para continuar con Claude
 
+## 28/11 (tarde): xmrig-proxy probado, y Defender
+
+- **xmrig-proxy (opción B de pools), hecho:** la 6.27.0 oficial, con el hash y
+  la firma GPG de XMRig verificados, en modo nicehash contra el Stratum de
+  ZSilent 5.1.3, con dos XMRig de prueba detrás. Dio 33 aciertos aceptados,
+  ninguno rechazado, todos por una sola conexión. El bloque 12.075 salió por el
+  proxy y le pagó a una billetera de prueba descartable. Guía:
+  [docs/XMRIG-PROXY.md](docs/XMRIG-PROXY.md), con enlaces desde el README, la
+  guía del minero CLI y el diseño de pools.
+- **Defender** pone xmrig-proxy en cuarentena como
+  `Program:Win32/Contebrew.A!ml` (ThreatID 251873). El usuario pidió que lo
+  permitiera yo: `Add-MpPreference -ThreatIDDefaultAction_Ids 251873
+  -ThreatIDDefaultAction_Actions Allow` en un PowerShell elevado (UAC), y
+  `Remove-MpPreference` al terminar. Quedan permitidas solo las suyas: 2147978346
+  (XMRig) y 274600.
+- **Decisión del usuario (guiar, sin tocar Defender):** ZSilent y el minero CLI
+  no cambian Defender. El permiso vale para toda la PC y Microsoft marca a los
+  programas que lo hacen. En cambio, detectan el bloqueo, lo explican, abren
+  Seguridad de Windows y siguen solos cuando el usuario permite la detección. En
+  curso.
+- **Minero CLI:** el README y el LEEME ahora nombran los relays de Zoka, que la
+  5.1.1 usa.
+
 ## 28/11: Zoka ID publicado en las cuatro apps
 
 El usuario quería darle un sentido en la cadena al «ID único» de la
