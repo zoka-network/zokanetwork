@@ -324,6 +324,40 @@ function Stop-NodeProcess($node) {
     }
 }
 
+# XMRig recién cuando el nodo está al día con la red: antes minaría sobre una
+# punta vieja, y ese trabajo se tira. La misma regla que usa el Stratum del
+# nodo: algún par en sesión, la altura de la red conocida y a 2 bloques o menos.
+# Muestra cuánto falta en una sola línea. $false si el nodo se cayó.
+function Wait-NodeInStep($node) {
+    $shown = $false
+    while (-not $node.HasExited) {
+        $s = $null
+        try { $s = Invoke-RestMethod -Uri "$Api/status" -TimeoutSec 5 } catch { }
+        if ($s) {
+            $height = [int64]$s.height
+            $best = [int64]$s.peers.best_height
+            $outbound = [int]$s.peers.outbound
+            $inbound = [int]$s.peers.inbound
+            $inStep = ($outbound -eq 0 -and $inbound -gt 0) -or
+                ($outbound -gt 0 -and $best -gt 0 -and $height + 2 -ge $best)
+            if ($inStep) {
+                if ($shown) { Write-Host "" }
+                return $true
+            }
+            $text = if ($best -gt 0) {
+                "Downloading the chain: block {0:N0} of {1:N0}" -f $height, $best
+            } else {
+                "Joining the network..."
+            }
+            Write-Host ("`r" + $text.PadRight(60)) -NoNewline -ForegroundColor Gray
+            $shown = $true
+        }
+        Start-Sleep -Seconds 2
+    }
+    if ($shown) { Write-Host "" }
+    return $false
+}
+
 # Mina vigilado: si XMRig se cierra, vuelve a los 10 s; si se cae el nodo, se
 # rearman los dos a los 15 s. Solo Ctrl+C (o cerrar la ventana) lo para.
 function Start-Mining {
@@ -368,13 +402,19 @@ function Start-Mining {
                 }
                 if ($miner) {
                     if ($round -eq 1) {
+                        Say "XMRig starts as soon as the node is in step with the network." "Cyan"
+                    }
+                    # Si el nodo se cae mientras baja la cadena, sigue el camino de
+                    # siempre: el aviso y otra vuelta a los 15 s.
+                    $inStep = Wait-NodeInStep $node
+                    if ($inStep -and $round -eq 1) {
                         Say "Mining with XMRig, $Threads of $cores CPU threads (-Threads n changes it). Ctrl+C stops both." "Cyan"
                         Say ""
                     }
                     # XMRig no termina si el nodo se cae (reintenta el Stratum
                     # para siempre): corre aparte, en esta misma consola, y se
                     # vigilan los dos.
-                    while (-not $node.HasExited) {
+                    while ($inStep -and -not $node.HasExited) {
                         $xmrigStarted = Get-Date
                         $xmrigProcess = Start-Process -FilePath $miner -NoNewWindow -PassThru `
                             -ArgumentList (Join-Arguments @("-o", $Stratum, "-u", $Wallet, "-p", "x", "-a", "rx/0", "-t", "$Threads"))
@@ -462,9 +502,16 @@ function Set-Autostart([bool]$On) {
     Say "Shortcut: $link"
 }
 
+# Un error se muestra como una línea para el usuario, sin el volcado de
+# PowerShell (que parece una falla aunque el script haya hecho lo correcto).
+try {
 switch ($Command) {
     "create-wallet" {
-        if (Test-WalletExists) { throw "Wallet '$Wallet' already exists. Use -Wallet <other name> for another one." }
+        if (Test-WalletExists) {
+            Say "Wallet '$Wallet' is already in this folder, so there is nothing to create." "Green"
+            Say "Next: 2-get-xmrig.cmd, then 3-start-mining.cmd. For a second wallet: zoka-miner.ps1 create-wallet -Wallet <name>" "Cyan"
+            break
+        }
         Say "A new wallet is protected by a password on this computer." "Cyan"
         $p1 = Read-Password "Choose a password"
         $p2 = Read-Password "Repeat the password"
@@ -479,7 +526,11 @@ switch ($Command) {
         if ($LASTEXITCODE -ne 0) { throw "The wallet was not created." }
     }
     "restore-wallet" {
-        if (Test-WalletExists) { throw "Wallet '$Wallet' already exists. Use -Wallet <other name>." }
+        if (Test-WalletExists) {
+            Say "Wallet '$Wallet' is already in this folder, so nothing was restored over it." "Yellow"
+            Say "To restore another wallet next to it: zoka-miner.ps1 restore-wallet -Wallet <name>, and mine with it: zoka-miner.ps1 mine -Wallet <name>" "Cyan"
+            break
+        }
         $phrase = Read-Password "Type your 24 words, separated by spaces (hidden)"
         $p1 = Read-Password "Choose a password for this computer"
         $p2 = Read-Password "Repeat the password"
@@ -559,4 +610,9 @@ switch ($Command) {
         Say "  -Tor 127.0.0.1:9150 (optional Tor mode, through a running Tor such as Tor Browser's)."
         Say "Data lives in .\data next to this script."
     }
+}
+} catch {
+    Say ""
+    Say $_.Exception.Message "Red"
+    exit 1
 }
