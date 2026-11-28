@@ -82,9 +82,8 @@ zoka quantic-pq-wallet send --network testnet --dir wallets --name main --passwo
   --api http://127.0.0.1:9180 --to <address> --amount 1.5 --memo "thanks"
 ```
 
-`zoka quantic-pq-node help` and `zoka quantic-pq-wallet help` list every flag.
-In 5.1.1, `zoka help` still lists the commands of the retired testnet v1: use
-these two instead. Keep the node API on loopback.
+`zoka help` lists every command, and `zoka quantic-pq-node help` and
+`zoka quantic-pq-wallet help` list every flag. Keep the node API on loopback.
 
 Exchanges run `zoka quantic-pq-wallet-rpc`, a JSON-RPC 2.0 wallet server with
 integrated addresses and withdrawals that are never paid twice:
@@ -95,7 +94,7 @@ integrated addresses and withdrawals that are never paid twice:
 ```sh
 git clone https://github.com/zoka-network/zokanetwork.git
 cd zokanetwork
-git checkout v5.1.1
+git checkout v5.1.2
 cargo build --release --locked --features randomx,quantic-pq --bins
 ```
 
