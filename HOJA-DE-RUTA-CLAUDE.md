@@ -1,5 +1,28 @@
 # Zoka Quantic: hoja de ruta para continuar con Claude
 
+## 28/11 (noche): nodo y minero 5.1.2 y ZSilent 5.1.4 publicados
+
+Con el OK del usuario («Publicar todo» y «Mejorar ZSilent»). Detalle, hashes y
+ramas: [docs/RELEASE-5.1.4.md](docs/RELEASE-5.1.4.md).
+**No es una actualización de red.**
+
+- **Publicado y verificado:**
+  - releases `v5.1.2` (zokanetwork, `4898c463`) y `v5.1.4` (zsilent-core,
+    `7e060e4`), Latest, firmadas; bajadas de vuelta, hashes y firmas OK; la
+    5.1.1 y la 5.1.3 marcadas «Superseded»;
+  - zoka.network (`1a507db`) con las descargas nuevas.
+- **ZSilent 5.1.4 en la PC:** con el Stratum encendido, el nodo de antes del
+  login ya lo abre. Probado: con ZSilent bloqueada, el Stratum quedó abierto a
+  los 21 s (`--stratum 0.0.0.0:3333 --mine-to …`, sin sync-only).
+- **Minero CLI 5.1.2 en la PC:** el paquete publicado está en
+  `Desktop\zoka-cli-miner-5.1.2-windows-x64`, con la billetera «miner» (copiada
+  de la 5.0.1). La billetera de ZSilent (`zqtest22XonPy…`, la de la línea de
+  XMRig de ZSilent) es otra. El usuario lo prueba como cualquier usuario.
+- **Falta:** el aviso de Discord (`discord-bot/notice.release-5.1.4.json`, id
+  `release-514`, en borrador), que sale después de esa prueba.
+- **Trampa:** `docs/RELEASE-5.1.2.md` es el registro de ZSilent 5.1.2. El de
+  esta release es `RELEASE-5.1.4.md`.
+
 ## 28/11 (tarde): xmrig-proxy probado, y Defender
 
 - **xmrig-proxy (opción B de pools), hecho:** la 6.27.0 oficial, con el hash y
@@ -18,8 +41,8 @@
 - **Decisión del usuario (guiar, sin tocar Defender):** ZSilent y el minero CLI
   no cambian Defender. El permiso vale para toda la PC y Microsoft marca a los
   programas que lo hacen. En cambio, detectan el bloqueo, lo explican, abren
-  Seguridad de Windows y siguen solos cuando el usuario permite la detección. En
-  curso.
+  Seguridad de Windows y siguen solos cuando el usuario permite la detección.
+  Publicado en la 5.1.2 y la 5.1.4 (sección de arriba).
 - **Minero CLI:** el README y el LEEME ahora nombran los relays de Zoka, que la
   5.1.1 usa.
 
