@@ -343,6 +343,9 @@ pub const MINING_SYNC_SLACK: u64 = 2;
 pub struct Peers {
     book: Mutex<PeerBook>,
     inbound: AtomicUsize,
+    /// Inbound sessions that passed authentication, by peer (a peer may hold
+    /// more than one): what `GET /peers` names.
+    inbound_ids: Mutex<BTreeMap<EndpointId, usize>>,
 }
 
 impl Peers {
@@ -350,6 +353,51 @@ impl Peers {
         Arc::new(Self {
             book: Mutex::new(book),
             inbound: AtomicUsize::new(0),
+            inbound_ids: Mutex::new(BTreeMap::new()),
+        })
+    }
+    fn inbound_ids(&self) -> MutexGuard<'_, BTreeMap<EndpointId, usize>> {
+        self.inbound_ids.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// Names one authenticated inbound session for as long as the guard lives.
+    pub fn inbound_session(self: &Arc<Self>, id: EndpointId) -> InboundSession {
+        *self.inbound_ids().entry(id).or_insert(0) += 1;
+        InboundSession(self.clone(), id)
+    }
+    /// Who this node is in session with: each outbound peer with the tip it
+    /// last reported, each authenticated inbound one, and the inbound
+    /// connections still in their handshake. `labels` names the seeds.
+    pub fn list(&self, labels: &BTreeMap<EndpointId, String>) -> serde_json::Value {
+        let book = self.book();
+        let label = |id: &EndpointId| {
+            labels
+                .get(id)
+                .cloned()
+                .or_else(|| book.pinned.contains_key(id).then(|| "pinned".to_string()))
+        };
+        let outbound: Vec<_> = book
+            .connected
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id.to_string(),
+                    "height": book.observed.get(id),
+                    "seed": label(id),
+                })
+            })
+            .collect();
+        let ids = self.inbound_ids();
+        let inbound: Vec<_> = ids
+            .iter()
+            .map(|(id, sessions)| {
+                serde_json::json!({"id": id.to_string(), "sessions": sessions, "seed": label(id)})
+            })
+            .collect();
+        let named: usize = ids.values().sum();
+        serde_json::json!({
+            "outbound": outbound,
+            "inbound": inbound,
+            "handshakes": self.inbound.load(Ordering::Relaxed).saturating_sub(named),
         })
     }
     /// Book methods never panic while holding it, so a poisoned lock still
@@ -363,7 +411,11 @@ impl Peers {
     pub fn confirm_tip(&self, height: u64) -> bool {
         let book = self.book();
         let connected = book.outbound_len() > 0 || self.inbound.load(Ordering::Relaxed) > 0;
-        connected && book.observed.values().all(|seen| *seen <= height)
+        // A peer in session that has not told its tip yet could be ahead:
+        // `connected` comes before the first checkpoint exchange.
+        connected
+            && book.observed.len() >= book.outbound_len()
+            && book.observed.values().all(|seen| *seen <= height)
     }
     /// Whether a miner may get work from this node: some session with the
     /// network and no outbound peer more than [`MINING_SYNC_SLACK`] blocks
@@ -419,6 +471,39 @@ impl Drop for Inbound {
     fn drop(&mut self) {
         self.0.inbound.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+pub struct InboundSession(Arc<Peers>, EndpointId);
+impl Drop for InboundSession {
+    fn drop(&mut self) {
+        let mut ids = self.0.inbound_ids();
+        if let Some(sessions) = ids.get_mut(&self.1) {
+            *sessions -= 1;
+            if *sessions == 0 {
+                ids.remove(&self.1);
+            }
+        }
+    }
+}
+
+/// The seeds of `profile`'s built-in manifest by endpoint id, with their
+/// label (`seed1`…): how `GET /peers` tells Zoka's seeds from other nodes.
+pub fn seed_labels(profile: Profile) -> BTreeMap<EndpointId, String> {
+    Manifest::builtin(profile)
+        .ok()
+        .flatten()
+        .map(|manifest| {
+            manifest
+                .seed_nodes
+                .iter()
+                .filter_map(|seed| {
+                    EndpointId::from_str(&seed.endpoint_id)
+                        .ok()
+                        .map(|id| (id, seed.label.clone()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// The published network document: which chain, and the seeds a new node
@@ -651,12 +736,49 @@ mod tests {
         assert!(peers.confirm_tip(10));
         drop(inbound);
         peers.book().connected(id(1));
+        assert!(!peers.confirm_tip(10), "a peer that has not told its tip yet");
         peers.book().observe(id(1), 12);
         assert!(!peers.confirm_tip(10), "a peer is ahead");
         assert!(peers.confirm_tip(12));
         peers.book().disconnected(id(1));
         peers.book().observe(id(1), 99);
         assert!(!peers.confirm_tip(12), "nobody in session");
+    }
+
+    #[test]
+    fn the_peer_list_names_seeds_tips_and_inbound_sessions() {
+        let peers = Peers::new(PeerBook::new(P));
+        peers.book().connected(id(1));
+        peers.book().observe(id(1), 40);
+        peers.book().connected(id(2));
+        let handshake = peers.inbound();
+        let first = peers.inbound();
+        let session = peers.inbound_session(id(3));
+        let labels = BTreeMap::from([(id(1), "seed2".to_string())]);
+        let list = peers.list(&labels);
+        let outbound = list["outbound"].as_array().unwrap();
+        assert_eq!(outbound.len(), 2);
+        let seed = outbound.iter().find(|p| p["id"] == id(1).to_string()).unwrap();
+        assert_eq!(seed["seed"], "seed2");
+        assert_eq!(seed["height"], 40);
+        let other = outbound.iter().find(|p| p["id"] == id(2).to_string()).unwrap();
+        assert!(other["seed"].is_null() && other["height"].is_null(), "{other}");
+        assert_eq!(list["inbound"][0]["id"], id(3).to_string());
+        assert_eq!(list["inbound"][0]["sessions"], 1);
+        assert_eq!(list["handshakes"], 1, "two inbound connections, one authenticated");
+        drop(session);
+        drop(first);
+        drop(handshake);
+        let list = peers.list(&labels);
+        assert!(list["inbound"].as_array().unwrap().is_empty());
+        assert_eq!(list["handshakes"], 0);
+    }
+
+    #[test]
+    fn the_builtin_seeds_have_labels() {
+        let labels = seed_labels(Profile::TESTNET);
+        assert!(labels.values().any(|label| label == "seed1"), "{labels:?}");
+        assert!(seed_labels(Profile::REGTEST).is_empty());
     }
 
     #[test]

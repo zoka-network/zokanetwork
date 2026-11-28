@@ -398,6 +398,7 @@ pub fn router(state: NodeState) -> Router {
             post(publish_address).layer(DefaultBodyLimit::max(stark_directory::MAX_RECORD_BYTES)),
         )
         .route("/address/:short", get(address_of))
+        .route("/peers", get(peer_list))
         .layer(middleware::from_fn_with_state(state.clone(), admit))
         .with_state(state)
 }
@@ -784,6 +785,13 @@ async fn public_address_of(
         permit,
     )
     .await
+}
+
+/// Who this node is in session with right now, Zoka's seeds labelled. Local
+/// API only: the public one does not name the nodes that connect to it.
+async fn peer_list(State(state): State<NodeState>) -> ApiResult<Response> {
+    let labels = super::stark_peers::seed_labels(state.profile);
+    json_response(StatusCode::OK, &state.peers.list(&labels))
 }
 
 async fn status(
