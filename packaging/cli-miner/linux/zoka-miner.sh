@@ -201,6 +201,39 @@ start_node() {
     NODE_PID=$!
 }
 
+# XMRig recién cuando el nodo está al día con la red: antes minaría sobre una
+# punta vieja, y ese trabajo se tira. La misma regla que usa el Stratum del
+# nodo: algún par en sesión, la altura de la red conocida y a 2 bloques o
+# menos. Muestra cuánto falta en una sola línea; falla si el nodo se cayó.
+wait_in_step() {
+    local s height best outb inb shown=0
+    while kill -0 "$NODE_PID" 2> /dev/null; do
+        if s="$(api_get /status 2> /dev/null)" && [ -n "$s" ]; then
+            # La altura de la punta, no la del checkpoint: un nodo que todavía
+            # baja la cadena ya acepta checkpoints más altos que su punta.
+            height="$(sed 's/"checkpoint":{[^}]*}//' <<< "$s" | grep -o '"height":[0-9]*' | head -1 | cut -d: -f2 || true)"
+            best="$(status_number best_height "$s" || true)"
+            outb="$(status_number outbound "$s" || true)"
+            inb="$(status_number inbound "$s" || true)"
+            height="${height:-0}" best="${best:-0}" outb="${outb:-0}" inb="${inb:-0}"
+            if { [ "$outb" -eq 0 ] && [ "$inb" -gt 0 ]; } ||
+                { [ "$outb" -gt 0 ] && [ "$best" -gt 0 ] && [ $((height + 2)) -ge "$best" ]; }; then
+                if [ "$shown" -eq 1 ]; then echo; fi
+                return 0
+            fi
+            if [ "$best" -gt 0 ]; then
+                printf '\rDownloading the chain: block %s of %s   ' "$height" "$best"
+            else
+                printf '\rJoining the network...   '
+            fi
+            shown=1
+        fi
+        sleep 2
+    done
+    if [ "$shown" -eq 1 ]; then echo; fi
+    return 1
+}
+
 # Mina vigilado: si XMRig se cierra, vuelve a los 10 s; si se cae el nodo, se
 # rearman los dos a los 15 s. Solo Ctrl+C (o detener el servicio) lo para.
 mine() {
@@ -245,27 +278,34 @@ mine() {
             fi
             if [ -n "$miner" ]; then
                 if [ "$round" -eq 1 ]; then
-                    echo "Mining with XMRig, $THREADS of $cores CPU threads (--threads n changes it). Ctrl+C stops both."
-                    echo
+                    echo "XMRig starts as soon as the node is in step with the network."
                 fi
-                # XMRig no termina si el nodo se cae (reintenta el Stratum
-                # para siempre): corre aparte y se vigilan los dos.
-                while kill -0 "$NODE_PID" 2> /dev/null; do
-                    "$miner" -o "$STRATUM" -u "$WALLET" -p x -a rx/0 -t "$THREADS" &
-                    XMRIG_PID=$!
-                    while kill -0 "$NODE_PID" 2> /dev/null && kill -0 "$XMRIG_PID" 2> /dev/null; do
-                        sleep 2
-                    done
-                    if ! kill -0 "$NODE_PID" 2> /dev/null; then
-                        stop_xmrig
-                        break
+                # Si el nodo se cae mientras baja la cadena, sigue el camino de
+                # siempre: el aviso y otra vuelta a los 15 s.
+                if wait_in_step; then
+                    if [ "$round" -eq 1 ]; then
+                        echo "Mining with XMRig, $THREADS of $cores CPU threads (--threads n changes it). Ctrl+C stops both."
+                        echo
                     fi
-                    code=0
-                    wait "$XMRIG_PID" || code=$?
-                    XMRIG_PID=""
-                    echo "$(date '+%F %T') XMRig stopped (exit code $code). Starting it again in 10 s; Ctrl+C stops everything."
-                    sleep 10
-                done
+                    # XMRig no termina si el nodo se cae (reintenta el Stratum
+                    # para siempre): corre aparte y se vigilan los dos.
+                    while kill -0 "$NODE_PID" 2> /dev/null; do
+                        "$miner" -o "$STRATUM" -u "$WALLET" -p x -a rx/0 -t "$THREADS" &
+                        XMRIG_PID=$!
+                        while kill -0 "$NODE_PID" 2> /dev/null && kill -0 "$XMRIG_PID" 2> /dev/null; do
+                            sleep 2
+                        done
+                        if ! kill -0 "$NODE_PID" 2> /dev/null; then
+                            stop_xmrig
+                            break
+                        fi
+                        code=0
+                        wait "$XMRIG_PID" || code=$?
+                        XMRIG_PID=""
+                        echo "$(date '+%F %T') XMRig stopped (exit code $code). Starting it again in 10 s; Ctrl+C stops everything."
+                        sleep 10
+                    done
+                fi
             else
                 if [ "$round" -eq 1 ]; then
                     echo "XMRig was not found next to this script, so the node is waiting for miners."
