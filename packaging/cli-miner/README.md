@@ -89,7 +89,8 @@ It downloads **XMRig 6.25.0**, the version Zoka is tested with, from its
 [official releases](https://github.com/xmrig/xmrig/releases/tag/v6.25.0),
 checks it against the official SHA-256 and unpacks it next to the scripts, in
 `xmrig-6.25.0`. If the hash does not match, it deletes the download and unpacks
-nothing.
+nothing. The verified download stays in that folder, so `xmrig.exe` can be
+unpacked again without downloading it.
 
 | File | Official SHA-256 |
 | --- | --- |
@@ -105,20 +106,27 @@ works as it is. To use an XMRig you already have:
 ### If the antivirus removes it (Windows)
 
 Windows Defender flags CPU miners, XMRig included, as trojans
-(`Trojan:Win64/HashvaultMiner`) and deletes them; `2-get-xmrig.cmd` tells you
-when that happens. To allow XMRig, and only XMRig:
+(`Trojan:Win64/HashvaultMiner`): it deletes them, or stops them as they start.
+When that happens, `2-get-xmrig.cmd` and `3-start-mining.cmd` show what
+Defender detected, open **Windows Security** on **Protection history** and
+wait for you:
 
-1. Open **Windows Security** → **Virus & threat protection** → **Protection
-   history**.
-2. Open the XMRig entry, check that its file is inside this package's folder,
-   and choose **Actions** → **Allow on device**.
-3. Run **`2-get-xmrig.cmd`** again.
+1. Open the XMRig entry (Windows may ask for administrator permission to show
+   it) and check that its file is inside this package's folder.
+2. Choose **Actions** → **Allow on device** (or **Allow**). If it only offers
+   **Restore**, restore it, then choose **Allow on device** in the new entry
+   that appears.
+
+The script carries on by itself as soon as you allow it. It unpacks
+`xmrig.exe` again from the verified download it keeps in `xmrig-6.25.0`, and
+mining resumes. Nothing in this package changes your antivirus: allowing it is
+your decision, and it applies to that detection on the whole computer.
 
 To undo it: **Virus & threat protection** → **Allowed threats** → **Don't
-allow**. Other antivirus programs have the same option: an exception for that
-file. From the Windows zip, `2-get-xmrig.cmd` takes only `xmrig.exe`: the
-`WinRing0x64.sys` driver that comes with it is blocked too, and XMRig mines
-without it.
+allow**. Other antivirus programs have the same option, an exception for that
+file: with them, the script shows these steps and you run it again. From the
+Windows zip, `2-get-xmrig.cmd` takes only `xmrig.exe`: the `WinRing0x64.sys`
+driver that comes with it is blocked too, and XMRig mines without it.
 
 ## 4. Mine
 
@@ -263,8 +271,9 @@ Either way, do not mine with both at once: they share the same CPU.
   `data/quantic-testnet-v3/node-errors.log`.
 - **XMRig does not connect:** check that no other program (ZSilent, for example)
   uses the Stratum port and that the node is still running (`status`).
-- **XMRig closes right after starting:** usually the antivirus. The script shows
-  its exit code.
+- **XMRig closes right after starting:** usually the antivirus. If it was
+  Windows Defender, the script says so and waits for you to allow it (step 3);
+  otherwise it shows XMRig's exit code.
 - **Windows warns about the program:** the binaries are not digitally signed
   yet. Verify the SHA-256 (step 1): if it matches the release's, the file is the
   official one.
