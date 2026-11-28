@@ -318,6 +318,8 @@ pub async fn serve_bound(
                 })
                 .await;
                 if let Ok(Ok((connection, send, recv))) = connected {
+                    // Named while the session lasts: GET /peers lists it.
+                    let _session = state.peers.inbound_session(connection.remote_id());
                     let _ = serve_requests(&connection, send, recv, state).await;
                     connection.close(0u32.into(), b"STARK session ended");
                 }
