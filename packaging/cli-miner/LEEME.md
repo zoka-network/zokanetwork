@@ -17,7 +17,7 @@ nodo para minar con XMRig y muestran tu saldo.
   con pruebas STARK y cifrado X-Wing: la cadena no muestra qué dirección las
   recibe.
 - **Sin puertos abiertos.** El nodo llega a los demás por QUIC, con los relays
-  de n0. No hay que tocar el router ni instalar Tor.
+  de Zoka y los de n0. No hay que tocar el router ni instalar Tor.
 
 ## Qué trae
 
@@ -169,8 +169,8 @@ saldo y cada pago sin que la clave salga de la página.
 
 ## Modo Tor (opcional)
 
-Normalmente el nodo se conecta a sus pares directo o por los relays de n0, y
-ellos ven tu IP (tus pagos son privados igual). Con el **Modo Tor**, el nodo
+Normalmente el nodo se conecta a sus pares directo o por los relays (de Zoka y
+de n0), y ellos ven tu IP (tus pagos son privados igual). Con el **Modo Tor**, el nodo
 llega a la red solo por Tor, a las semillas .onion de la red: los pares y los
 relays dejan de ver tu IP, y tu proveedor de internet no ve que usás Zoka.
 Sincroniza más lento, y un bloque que minás tarda unos segundos más en llegar a
@@ -241,7 +241,7 @@ los nodos nuevos encuentren la red.
 | `127.0.0.1:3333` | El Stratum para XMRig (`-StratumPort` / `--stratum-port` lo cambia) |
 
 Los dos escuchan solo en esta computadora. Hacia afuera el nodo usa QUIC (UDP)
-y los relays de n0, sin puertos abiertos.
+y los relays de Zoka y de n0, sin puertos abiertos.
 
 La API no choca con la de ZSilent 5.1. El Stratum sí usa el mismo puerto que el
 de ZSilent: si tenés el de ZSilent encendido, elegí otro con

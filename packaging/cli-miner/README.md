@@ -16,8 +16,8 @@ so XMRig can mine through it, and show your balance.
 - **Private and post-quantum.** Rewards and payments are shielded notes, with
   STARK proofs and X-Wing encryption: the chain does not show which address
   receives them.
-- **No open ports.** The node reaches its peers over QUIC, through n0's relays.
-  Nothing to change on your router, and no Tor to install.
+- **No open ports.** The node reaches its peers over QUIC, through Zoka's
+  relays and n0's. Nothing to change on your router, and no Tor to install.
 
 ## What's inside
 
@@ -171,8 +171,8 @@ balance and every payment without the key ever leaving the page.
 
 ## Tor mode (optional)
 
-By default the node connects to its peers directly or through n0's relays, and
-they see your IP address (your payments stay private either way). With **Tor
+By default the node connects to its peers directly or through relays (Zoka's
+and n0's), and they see your IP address (your payments stay private either way). With **Tor
 mode** the node reaches the network only through Tor, to the network's onion
 seeds: peers and relays no longer see your IP, and your internet provider does
 not see that you use Zoka. It is slower to sync, and a block you mine takes a
@@ -241,7 +241,7 @@ and an always-on node can become a
 | `127.0.0.1:3333` | The Stratum for XMRig (`-StratumPort` / `--stratum-port` changes it) |
 
 Both listen on this computer only. Towards the internet the node uses QUIC
-(UDP) and n0's relays, with no open ports.
+(UDP) and the relays of Zoka and n0, with no open ports.
 
 The API does not clash with ZSilent 5.1's. The Stratum uses the same port as
 ZSilent's, though: if ZSilent's Stratum is on, pick another one with
