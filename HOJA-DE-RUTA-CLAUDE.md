@@ -1,5 +1,35 @@
 # Zoka Quantic: hoja de ruta para continuar con Claude
 
+## 28/11 (noche, después): 5.1.3 y ZSilent 5.1.5, no se mina sobre una cadena vieja
+
+El usuario pidió probar el minero CLI 5.1.2 «como cualquier usuario». La prueba
+encontró tres fallas, y el usuario dio el OK para corregirlas y publicar
+(«tienes mi ok»). Detalle: [docs/RELEASE-5.1.5.md](docs/RELEASE-5.1.5.md).
+
+- **Fallas:**
+  - XMRig minaba sobre la punta vieja de un nodo que todavía sincronizaba;
+  - el Stratum del minero se superponía al de ZSilent en el 3333;
+  - `1-create-wallet` repetido mostraba un volcado rojo.
+- **Arreglo:**
+  - el Stratum del nodo no da trabajo hasta estar al día
+    (`Peers::ready_to_mine`);
+  - el minero espera mostrando el avance, elige otro puerto y da mensajes
+    claros.
+- **Publicado y verificado:** `v5.1.3` (`d4c43a10`) y ZSilent `v5.1.5`
+  (`f47a98c`), zoka.network `3ea620e`. ZSilent 5.1.5 en la PC: XMRig se
+  reconectó solo, con ZSilent bloqueada.
+- **En curso:** la prueba del usuario con el minero CLI 5.1.3 en
+  `Desktop\zoka-cli-miner-5.1.3-windows-x64`, nodo desde cero. Después sale el
+  aviso de Discord `notice.release-5.1.5.json` (id `release-515`, cubre la
+  5.1.2 a la 5.1.5; el de la 5.1.4 nunca salió).
+- **Pendiente:**
+  - `confirm_tip` (la autoridad) tiene el mismo hueco entre `connected` y el
+    primer `observe`;
+  - el usuario pidió poder ver cuáles pares son de afuera: hoy el nodo no tiene
+    una lista de pares en la API;
+  - el usuario puede borrar las carpetas viejas del minero (5.0.1, cuyo
+    `xmrig.exe` todavía usa, y 5.1.2).
+
 ## 28/11 (noche): nodo y minero 5.1.2 y ZSilent 5.1.4 publicados
 
 Con el OK del usuario («Publicar todo» y «Mejorar ZSilent»). Detalle, hashes y
