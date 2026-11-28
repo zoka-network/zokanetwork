@@ -1,5 +1,32 @@
 # Zoka Quantic: hoja de ruta para continuar con Claude
 
+## 28/11 (noche, al final): 5.1.4 y ZSilent 5.1.6, todo lo pendiente cerrado
+
+El usuario pidió «hace todo ahora solo» y «sigue solo hasta terminar». Detalle:
+[docs/RELEASE-5.1.6.md](docs/RELEASE-5.1.6.md).
+
+- **Publicado y verificado:**
+  - `v5.1.4` (`4480cc64`), con `GET /peers` en la API local y `confirm_tip` que
+    espera la punta de todos los pares;
+  - ZSilent `v5.1.6` (`b1ce8d8`), cuya tabla de pares dice quién es cada uno;
+  - zoka.network `a271bff`.
+- **VPS en 5.1.4:** seed2 y seed3 volvieron como autoridad, y la 5.1.1 quedó
+  como respaldo.
+- **PC:** ZSilent 5.1.6 instalada. Su `/peers` muestra seed2, seed3, el minero
+  CLI de la misma PC y un nodo de afuera (`ee939796f1`).
+- **Prueba del minero CLI 5.1.3 como usuario, aprobada:**
+  - eligió el 3334 (el 3333 era de ZSilent);
+  - mostró el avance de la cadena desde cero;
+  - arrancó XMRig recién con el nodo al día (17:19);
+  - a las 19:27 llevaba 71 bloques.
+
+  Sigue minando para la billetera «miner».
+- **Limpieza:** la carpeta del minero 5.1.2 se movió a
+  `Desktop\zoka-respaldo-28-11`; el servidor de Stray Cats (otro proyecto,
+  127.0.0.1:5173) se cerró a pedido del usuario.
+- **Aviso de Discord:** `notice.release-5.1.6.json` (id `release-516`) cubre
+  desde la 5.1.2. Los de la 5.1.4 y la 5.1.5 nunca salieron.
+
 ## 28/11 (noche, después): 5.1.3 y ZSilent 5.1.5, no se mina sobre una cadena vieja
 
 El usuario pidió probar el minero CLI 5.1.2 «como cualquier usuario». La prueba
@@ -22,7 +49,7 @@ encontró tres fallas, y el usuario dio el OK para corregirlas y publicar
   `Desktop\zoka-cli-miner-5.1.3-windows-x64`, nodo desde cero. Después sale el
   aviso de Discord `notice.release-5.1.5.json` (id `release-515`, cubre la
   5.1.2 a la 5.1.5; el de la 5.1.4 nunca salió).
-- **Pendiente:**
+- **Pendiente (cerrado en la 5.1.4, ver arriba):**
   - `confirm_tip` (la autoridad) tiene el mismo hueco entre `connected` y el
     primer `observe`;
   - el usuario pidió poder ver cuáles pares son de afuera: hoy el nodo no tiene
