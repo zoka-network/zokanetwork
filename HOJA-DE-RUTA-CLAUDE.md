@@ -24,8 +24,11 @@ El usuario pidió «hace todo ahora solo» y «sigue solo hasta terminar». Deta
 - **Limpieza:** la carpeta del minero 5.1.2 se movió a
   `Desktop\zoka-respaldo-28-11`; el servidor de Stray Cats (otro proyecto,
   127.0.0.1:5173) se cerró a pedido del usuario.
-- **Aviso de Discord:** `notice.release-5.1.6.json` (id `release-516`) cubre
-  desde la 5.1.2. Los de la 5.1.4 y la 5.1.5 nunca salieron.
+- **Aviso de Discord ENVIADO** (28/11, 20:2x): `notice.release-5.1.6.json`, en
+  los dos canales, comprobado con `check-notice.js` (ALL MATCH). Cubre desde la
+  5.1.2; los de la 5.1.4 y la 5.1.5 nunca salieron.
+- **Autoridad con la 5.1.4:** el checkpoint 12.240 se firmó con 2 firmas a las
+  20:17.
 
 ## 28/11 (noche, después): 5.1.3 y ZSilent 5.1.5, no se mina sobre una cadena vieja
 
