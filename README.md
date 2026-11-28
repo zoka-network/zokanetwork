@@ -116,6 +116,7 @@ bundles this node.
 | Zoka ID, the fingerprint of an address | [docs/ZOKA-ID.md](docs/ZOKA-ID.md) |
 | Verifying releases | [docs/release-verification.md](docs/release-verification.md) |
 | The CLI miner | [packaging/cli-miner/README.md](packaging/cli-miner/README.md) |
+| Mining with many rigs (xmrig-proxy) | [docs/XMRIG-PROXY.md](docs/XMRIG-PROXY.md) |
 | Whitepaper and litepaper | [zoka.network](https://zoka.network/#docs/papers) |
 | Internal security review | [zoka-network/audit](https://github.com/zoka-network/audit) |
 

@@ -143,6 +143,14 @@ xmrig -o 127.0.0.1:3333 -u miner -p x -a rx/0
 Cada bloque paga **12 ZKA** a tu wallet. Se pueden gastar después de **60
 bloques**, unas dos horas al ritmo previsto de un bloque cada dos minutos.
 
+### Varias computadoras
+
+El Stratum escucha solo en esta computadora. Para minar con otras
+computadoras para la misma wallet, poné xmrig-proxy delante del nodo: los
+equipos se conectan al proxy, y el proxy mantiene una sola conexión con el
+nodo. Guía (en inglés):
+[docs/XMRIG-PROXY.md](https://github.com/zoka-network/zokanetwork/blob/main/docs/XMRIG-PROXY.md).
+
 ## 5. Mirá tu saldo
 
 Con el minero andando, abrí otra ventana y ejecutá **`check-balance.cmd`**
