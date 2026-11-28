@@ -35,6 +35,8 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+# Si el usuario eligió el puerto del Stratum, se respeta aunque esté ocupado.
+$StratumPortGiven = $PSBoundParameters.ContainsKey("StratumPort")
 $Root = $PSScriptRoot
 $Zoka = Join-Path $Root "zoka.exe"
 $Network = "testnet"
@@ -324,6 +326,27 @@ function Stop-NodeProcess($node) {
     }
 }
 
+function Test-PortInUse([int]$Port) {
+    return [bool](Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue)
+}
+
+# El puerto del Stratum. Si otro programa (el Stratum de ZSilent, por ejemplo)
+# ya escucha en él en cualquier dirección, Windows igual deja abrirlo en
+# 127.0.0.1, y XMRig termina en uno o en otro según la dirección. Sin
+# -StratumPort se toma el siguiente libre y se avisa; con -StratumPort, error.
+function Select-StratumPort {
+    if (-not (Test-PortInUse $StratumPort)) { return }
+    if ($StratumPortGiven) {
+        throw "Port $StratumPort is already in use by another program. Close it, or choose another port with -StratumPort."
+    }
+    $free = ($StratumPort + 1)..($StratumPort + 10) | Where-Object { -not (Test-PortInUse $_) } | Select-Object -First 1
+    if (-not $free) { throw "Ports $StratumPort to $($StratumPort + 10) are in use. Choose a free one with -StratumPort." }
+    Say "Port $StratumPort is already in use (ZSilent's Stratum, for example), so this miner's Stratum uses $free." "Yellow"
+    Say "Mining with ZSilent and with this miner at the same time splits the same CPU." "Yellow"
+    $script:StratumPort = $free
+    $script:Stratum = "127.0.0.1:$free"
+}
+
 # XMRig recién cuando el nodo está al día con la red: antes minaría sobre una
 # punta vieja, y ese trabajo se tira. La misma regla que usa el Stratum del
 # nodo: algún par en sesión, la altura de la red conocida y a 2 bloques o menos.
@@ -365,6 +388,7 @@ function Start-Mining {
         throw "There is no wallet '$Wallet' yet. Run 1-create-wallet.cmd (or restore-wallet.cmd) first."
     }
     if (Test-NodeOnline) { throw "A node is already running on $Api. Close it first." }
+    Select-StratumPort
     $address = Get-Address -Full
     $short = Get-Address
     $cores = [Environment]::ProcessorCount

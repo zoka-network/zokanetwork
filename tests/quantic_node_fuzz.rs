@@ -147,6 +147,8 @@ fn node() -> Node {
             Payment::new(alice.address(), PREMINE - ATOMS - 200),
         ],
         200,
+        // La prueba del bloque siguiente a la punta (v4 desde la 5.1.0).
+        stark::protocol::ledger::proof_version_for(alice.network, 3),
     )
     .unwrap();
     Node {
