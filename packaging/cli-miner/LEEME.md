@@ -132,9 +132,12 @@ mina sin él.
 - **Windows:** doble clic en **`3-start-mining.cmd`**.
 - **Linux:** `./zoka-miner.sh mine`
 
-El script arranca el nodo, que se conecta a la red y baja la cadena. Después
-publica tu dirección corta, así cualquiera puede pagarte con ella, y arranca
-XMRig. XMRig usa todos los hilos del procesador menos uno. Para cambiarlo:
+El script arranca el nodo, que se conecta a la red y baja la cadena mostrando
+cuánto falta (`Downloading the chain: block … of …`; la primera vez tarda un
+rato). Publica tu dirección corta, así cualquiera puede pagarte con ella, y
+arranca XMRig apenas el nodo está al día con la red: minar sobre una punta vieja
+sería trabajo tirado. XMRig usa todos los hilos del procesador menos uno. Para
+cambiarlo:
 `zoka-miner.ps1 mine -Threads 2` (Windows) o `./zoka-miner.sh mine --threads 2`
 (Linux). **Ctrl+C** detiene los dos.
 

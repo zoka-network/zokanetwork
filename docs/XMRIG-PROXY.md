@@ -112,6 +112,9 @@ the proxy's address, whatever the rigs write.
   it.
 - **Blocks** show up in the wallet of the proxy's address, spendable after 60
   blocks.
+- **While the node downloads the chain** (5.1.3 and later), its Stratum turns
+  logins away with the reason, and the proxy and the rigs retry by themselves:
+  mining on an old tip would be wasted work.
 
 ## 5. Antivirus (Windows)
 

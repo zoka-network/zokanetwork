@@ -134,8 +134,11 @@ driver that comes with it is blocked too, and XMRig mines without it.
 - **Linux:** `./zoka-miner.sh mine`
 
 The script starts the node, which connects to the network and downloads the
-chain. Then it publishes your short address, so anyone can pay you with it, and
-starts XMRig. XMRig uses every CPU thread but one. To change that:
+chain, showing how far it is (`Downloading the chain: block … of …`; the first
+time it takes a while). It publishes your short address, so anyone can pay you
+with it, and starts XMRig as soon as the node is in step with the network:
+mining on an old tip would be wasted work. XMRig uses every CPU thread but one.
+To change that:
 `zoka-miner.ps1 mine -Threads 2` (Windows) or `./zoka-miner.sh mine --threads 2`
 (Linux). **Ctrl+C** stops both.
 

@@ -39,6 +39,8 @@ DESCRIPTOR="$NODE_DIR/peer.json"
 API_PORT=9180
 API="http://127.0.0.1:$API_PORT"
 STRATUM_PORT=3333
+# Si el usuario eligió el puerto del Stratum, se respeta aunque esté ocupado.
+STRATUM_PORT_GIVEN=0
 XMRIG=""
 # Modo Tor (opcional): el SOCKS de un Tor que ya corre (127.0.0.1:9050 el del
 # sistema, 127.0.0.1:9150 el de Tor Browser).
@@ -55,7 +57,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --wallet) WALLET="$2"; shift 2 ;;
         --threads) THREADS="$2"; shift 2 ;;
-        --stratum-port) STRATUM_PORT="$2"; shift 2 ;;
+        --stratum-port) STRATUM_PORT="$2"; STRATUM_PORT_GIVEN=1; shift 2 ;;
         --xmrig) XMRIG="$2"; shift 2 ;;
         --tor) TOR="$2"; shift 2 ;;
         --bind) BIND="$2"; shift 2 ;;
@@ -201,6 +203,27 @@ start_node() {
     NODE_PID=$!
 }
 
+# Si algo ya escucha en ese puerto de esta computadora.
+port_in_use() { (exec 3<> "/dev/tcp/127.0.0.1/$1") 2> /dev/null; }
+
+# El puerto del Stratum: si otro programa ya escucha en él, sin --stratum-port
+# se toma el siguiente libre y se avisa; con --stratum-port, error.
+select_stratum_port() {
+    port_in_use "$STRATUM_PORT" || return 0
+    [ "$STRATUM_PORT_GIVEN" -eq 1 ] &&
+        die "Port $STRATUM_PORT is already in use by another program. Close it, or choose another port with --stratum-port."
+    local port
+    for port in $(seq $((STRATUM_PORT + 1)) $((STRATUM_PORT + 10))); do
+        if ! port_in_use "$port"; then
+            echo "Port $STRATUM_PORT is already in use by another program, so this miner's Stratum uses $port."
+            STRATUM_PORT="$port"
+            STRATUM="127.0.0.1:$port"
+            return 0
+        fi
+    done
+    die "Ports $STRATUM_PORT to $((STRATUM_PORT + 10)) are in use. Choose a free one with --stratum-port."
+}
+
 # XMRig recién cuando el nodo está al día con la red: antes minaría sobre una
 # punta vieja, y ese trabajo se tira. La misma regla que usa el Stratum del
 # nodo: algún par en sesión, la altura de la red conocida y a 2 bloques o
@@ -239,6 +262,7 @@ wait_in_step() {
 mine() {
     wallet_exists || die "There is no wallet '$WALLET' yet. Run ./zoka-miner.sh create-wallet (or restore-wallet) first."
     node_online && die "A node is already running on $API. Close it first."
+    select_stratum_port
     local full short cores miner secret round=0 online code
     secret="$(node_secret)"
     full="$(address --full)"
