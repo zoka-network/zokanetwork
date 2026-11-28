@@ -100,6 +100,19 @@ impl Backend for StarkBackend {
             .map_err(|e| e.to_string())
     }
 
+    fn ready(&self) -> Result<(), String> {
+        // Regtest mina solo a propósito: es la cadena de las pruebas locales.
+        if self.state.profile == stark::Profile::REGTEST {
+            return Ok(());
+        }
+        let height = self
+            .state
+            .storage
+            .get_chain_height()
+            .map_err(|e| format!("{e:?}"))?;
+        self.state.peers.ready_to_mine(height)
+    }
+
     fn template(&self, payout: &str) -> Result<(Block, u64), String> {
         let profile = self.state.profile;
         let to = Address::decode(payout, profile.network).map_err(|e| e.to_string())?;

@@ -334,6 +334,10 @@ impl PeerBook {
     }
 }
 
+/// How many blocks a peer may be ahead while this node still hands out mining
+/// work: a block or two in flight is normal.
+pub const MINING_SYNC_SLACK: u64 = 2;
+
 /// The book plus the inbound session count, shared by the server, the
 /// outbound loops and the API.
 pub struct Peers {
@@ -360,6 +364,35 @@ impl Peers {
         let book = self.book();
         let connected = book.outbound_len() > 0 || self.inbound.load(Ordering::Relaxed) > 0;
         connected && book.observed.values().all(|seen| *seen <= height)
+    }
+    /// Whether a miner may get work from this node: some session with the
+    /// network and no outbound peer more than [`MINING_SYNC_SLACK`] blocks
+    /// ahead. A node still downloading the chain would have miners work on an
+    /// old tip: the block falls outside the chain, and at that tip's
+    /// difficulty (ASERT lowers it when the tip is old) it grows side branches
+    /// nobody follows.
+    pub fn ready_to_mine(&self, height: u64) -> Result<(), String> {
+        let book = self.book();
+        if book.outbound_len() == 0 && self.inbound.load(Ordering::Relaxed) == 0 {
+            return Err(
+                "the node is not connected to the network yet; mining starts once it is".to_string(),
+            );
+        }
+        // A peer in session that has not told its tip yet could be far ahead:
+        // `connected` comes before the first checkpoint exchange.
+        if book.observed.len() < book.outbound_len() {
+            return Err(
+                "the node is still checking the network's height; mining starts in a moment"
+                    .to_string(),
+            );
+        }
+        let best = book.observed.values().copied().max().unwrap_or(0);
+        if best > height.saturating_add(MINING_SYNC_SLACK) {
+            return Err(format!(
+                "the node is still downloading the chain (block {height} of {best}); mining starts when it catches up"
+            ));
+        }
+        Ok(())
     }
     /// Counts one inbound session for as long as the guard lives.
     pub fn inbound(self: &Arc<Self>) -> Inbound {
@@ -624,6 +657,25 @@ mod tests {
         peers.book().disconnected(id(1));
         peers.book().observe(id(1), 99);
         assert!(!peers.confirm_tip(12), "nobody in session");
+    }
+
+    #[test]
+    fn a_miner_gets_work_only_from_a_node_in_step_with_the_network() {
+        let peers = Peers::new(PeerBook::new(P));
+        let alone = peers.ready_to_mine(10).unwrap_err();
+        assert!(alone.contains("not connected"), "{alone}");
+        let inbound = peers.inbound();
+        assert!(peers.ready_to_mine(10).is_ok(), "an inbound session is the network too");
+        drop(inbound);
+        peers.book().connected(id(1));
+        let unknown = peers.ready_to_mine(10).unwrap_err();
+        assert!(unknown.contains("checking"), "a peer that has not told its tip: {unknown}");
+        peers.book().observe(id(1), 100);
+        let behind = peers.ready_to_mine(10).unwrap_err();
+        assert!(behind.contains("block 10 of 100"), "{behind}");
+        assert!(peers.ready_to_mine(97).is_err());
+        assert!(peers.ready_to_mine(98).is_ok(), "two blocks behind is in step");
+        assert!(peers.ready_to_mine(100).is_ok());
     }
 
     #[test]

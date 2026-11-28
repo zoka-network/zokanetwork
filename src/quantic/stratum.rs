@@ -98,6 +98,13 @@ pub trait Backend: Send + Sync + 'static {
     /// momento y solo cuenta el que queda canónico (una segunda solución del
     /// mismo trabajo queda como rama lateral).
     fn found(&self, block: Block, reward_atoms: u64) -> bool;
+    /// Si el nodo puede darle trabajo a un minero ahora. Un nodo que todavía
+    /// baja la cadena lo haría minar sobre una punta vieja: trabajo tirado y
+    /// ramas que nadie sigue. Con un error, el login lo rechaza con el motivo
+    /// y XMRig reintenta solo.
+    fn ready(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// Cada cuánto se rehace una plantilla aunque la punta no cambie.
     fn template_refresh(&self) -> Duration {
         TEMPLATE_REFRESH
@@ -675,6 +682,7 @@ async fn login(
     let login = params.get("login").and_then(Value::as_str).unwrap_or("").to_string();
     let resolver = Arc::clone(hub);
     let built = tokio::task::spawn_blocking(move || {
+        resolver.backend.ready()?;
         let key = resolver.backend.payout_for(&login)?;
         // El tope antes de armar la plantilla: cada dirección nueva cuesta una.
         let busy = resolver
