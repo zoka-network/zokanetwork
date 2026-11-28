@@ -94,7 +94,7 @@ integrated addresses and withdrawals that are never paid twice:
 ```sh
 git clone https://github.com/zoka-network/zokanetwork.git
 cd zokanetwork
-git checkout v5.1.3
+git checkout v5.1.4
 cargo build --release --locked --features randomx,quantic-pq --bins
 ```
 
