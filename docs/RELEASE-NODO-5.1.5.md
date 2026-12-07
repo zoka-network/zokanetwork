@@ -1,10 +1,13 @@
 # Nodo y minero 5.1.5: la billetera para exchanges, al día con la red
 
-**Armada el 7/12/2026, sin publicar.** La pidió el usuario después de que los
-agentes que construyen su exchange de prueba (Bitnex, en la PC) conectaran Zoka
-con el kit de la 5.1.1 y encontraran diez cosas para mejorar. ZSilent no cambia
-(sigue la 5.1.6 con el nodo 5.1.4). No es una actualización de red: la 5.1.5
-funciona con los nodos 5.1.0 a 5.1.4, y la cadena y el consenso no cambian.
+**Publicada el 7/12/2026** (tag `v5.1.5`, commit `a2e2f637`, Latest en
+[GitHub](https://github.com/zoka-network/zokanetwork/releases/tag/v5.1.5)).
+La pidió el usuario después de que los agentes que construyen su exchange de
+prueba (Bitnex, en la PC) conectaran Zoka con el kit de la 5.1.1 y encontraran
+diez cosas para mejorar. ZSilent sigue en la 5.1.6 con el nodo 5.1.4; la 5.1.7
+traerá este nodo (ver «Choque de puertos» abajo). No es una actualización de
+red: la 5.1.5 funciona con los nodos 5.1.0 a 5.1.4, y la cadena y el consenso no
+cambian.
 
 ## Qué trae
 
@@ -45,3 +48,37 @@ funciona con los nodos 5.1.0 a 5.1.4, y la cadena y el consenso no cambian.
 - Su adaptador toma `-32006` como «no existe ese retiro». Con la 5.1.4 solo
   cuenta ese mensaje dentro del `-32602`: antes, cualquier parámetro mal escrito
   se leía como retiro inexistente.
+- Corre la 5.1.5 publicada desde `.data/zoka/bin-5.1.5` (el lanzador la toma por
+  defecto). El `zoka.exe` es el mismo, byte a byte, que el que se probó antes de
+  publicar.
+
+## Choque de puertos con ZSilent (6 y 7/12)
+
+El nodo que bajó Bitnex arrancó con la API en el 9140, el mismo de ZSilent.
+ZSilent encontró el puerto ocupado, tomó ese nodo ajeno como propio y se quedó
+mostrando su altura, que estaba atrasada. Pasó la noche sin alcanzar la red.
+Arreglo inmediato: el nodo de Bitnex pasó al 9170 y el usuario reinició
+ZSilent, que volvió al día (bloque 18.312, 4 pares de salida y 4 de entrada,
+checkpoint 18.300 seguido). Arreglo de fondo, aprobado: **ZSilent 5.1.7**, que
+con el 9140 ocupado levanta su propio nodo en otro puerto libre, nunca adopta
+uno ajeno y avisa en pantalla.
+
+## Publicado y probado
+
+| Qué | Estado |
+|---|---|
+| Release `v5.1.5` | Latest, firmada (`SHA256SUMS.txt.sig`, clave `61c2afa5…`); bajada de nuevo y verificada con `zoka release verify`; la 5.1.4 quedó marcada «Superseded» |
+| zoka.network | enlaces de descarga en la 5.1.5 (`NODE_VERSION`), desplegada |
+| Prueba en vivo, billetera completa | `network_height`, `node_in_step`, `_zka`, `-32006`, `-32602`, `consolidate` sin nada que juntar, token incorrecto = 401 |
+| Prueba en vivo, solo depósitos | mismas direcciones y depósitos; los métodos que pagan dan `-32007` |
+| Nodo nuevo atrasado | `synced: false` con «block 65 of 18309»; `transfer` da `-32001` |
+| Bitnex | nodo 5.1.5 en el 9170 con `in_step: true`; billetera «18316 of 18316, checkpoint 18300: in sync» |
+
+## Archivos
+
+| Archivo | SHA-256 |
+|---|---|
+| `zoka-cli-miner-5.1.5-windows-x64.zip` | `bf7fac52316b2129638cc874cb085ae69ed25da86bb40ef2256df53f9c157cc6` |
+| `zoka-cli-miner-5.1.5-linux-x64.tar.gz` | `18dcb7989fef15a5f98c67fd3f1e1692d0cc4f8c6587d5d35f4e920ba5833446` |
+| `zoka-5.1.5-linux-x64` | `5aa2eab53ec2d7ed2ba68f89c7779aa88bb8d06278fcfe41d8d773e9106c0dae` |
+| `zoka.exe` (dentro del zip) | `07b3d02b953cd6184376450975770e88a32d7d5faab7373294c1d3b81cdcf041` |

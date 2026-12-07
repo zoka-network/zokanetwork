@@ -1,5 +1,31 @@
 # Zoka Quantic: hoja de ruta para continuar con Claude
 
+## 7/12: nodo y minero 5.1.5 publicados (billetera para exchanges), y ZSilent 5.1.7 en marcha
+
+Origen: Bitnex, el exchange de prueba que el usuario arma con Claude en la PC
+(carpeta `exchange` junto a `ZOKA`, rama `classic-catalog`), conectó Zoka con el kit
+de la 5.1.1 y sus agentes encontraron diez cosas. Detalle y hashes:
+[docs/RELEASE-NODO-5.1.5.md](docs/RELEASE-NODO-5.1.5.md).
+
+- **Publicado y verificado:** `v5.1.5` (`a2e2f637`), Latest y firmada; la 5.1.4
+  quedó «Superseded»; zoka.network con los enlaces nuevos (`5d55727`).
+  - `/status` del nodo con `in_step` y `network_height`;
+  - el servidor de la billetera no dice `synced` con el nodo atrasado, y suma
+    `-32006`, `-32007`, montos `_zka`, `consolidate`, modo solo depósitos y
+    `--password-file` / `--rpc-token-file`.
+  - VPS: no hace falta actualizarlos (no cambia la red).
+- **Bitnex:** su nodo usa el **9170** (no el 9140 de ZSilent) y corre la 5.1.5
+  publicada desde `.data/zoka/bin-5.1.5` (commits `9bbb99a`, `27e063d`,
+  `052fa24`). Se abren con dos `.cmd` visibles (nodo y billetera en el 18090).
+- **Choque de puertos:** el nodo de Bitnex en el 9140 hizo que ZSilent adoptara
+  un nodo ajeno y atrasado toda una noche. Se arregló moviendo Bitnex; el
+  usuario reinició ZSilent, que volvió al día. Lección: después de mover un
+  puerto, reiniciar también la app que lo compartía.
+- **Aprobado por el usuario, sin publicar:** ZSilent **5.1.7**: si el 9140 está
+  ocupado, levanta su nodo en otro puerto libre, nunca adopta uno ajeno, avisa
+  en pantalla y trae el nodo 5.1.5. Publicarla pide un OK aparte.
+- **Sin pedir (solo ofrecer):** aviso de Discord de la 5.1.5.
+
 ## 28/11 (noche, al final): 5.1.4 y ZSilent 5.1.6, todo lo pendiente cerrado
 
 El usuario pidió «hace todo ahora solo» y «sigue solo hasta terminar». Detalle:
