@@ -40,6 +40,17 @@ pub const AUTHORITY_SIGN_INTERVAL: u64 = 30;
 /// ...y firma el bloque que está tantos por debajo de la punta, para no
 /// fijar uno que una reorganización corta todavía pueda cambiar.
 pub const AUTHORITY_CONFIRMATIONS: u64 = 6;
+/// Una autoridad de k de n firma cada bloque...
+pub const COSIGNED_SIGN_INTERVAL: u64 = 1;
+/// ...que ya tiene tres encima. Así un pago queda final unos seis minutos
+/// después de su primer bloque; firmando cada 30 bloques, 6 por debajo de la
+/// punta, tardaba entre 12 y 70 minutos.
+pub const COSIGNED_CONFIRMATIONS: u64 = 3;
+/// Con una autoridad de k de n, por altura se guardan el checkpoint vigente y
+/// los de las alturas múltiplos de este número: con uno por bloque, guardarlos
+/// todos sumaría unos 10 MB por día en cada nodo.
+#[cfg(feature = "pq-experimental")]
+const KEEP_BY_HEIGHT_EVERY: u64 = 30;
 /// Nombre del archivo con la clave privada del equipo, dentro de la carpeta de
 /// datos de la red. Si existe al arrancar, el nodo firma checkpoints.
 pub const AUTHORITY_KEY_FILE: &str = "checkpoint-authority.key";
@@ -928,6 +939,19 @@ fn against_accepted(
         };
     }
     if let Some(latest) = latest_signed_checkpoint(storage)? {
+        // The latest record is authoritative even if an older build stopped
+        // between its separate writes of the height index and this record.
+        if checkpoint.height == latest.height {
+            return if checkpoint.block_hash == latest.block_hash {
+                Ok(Some(Acceptance::AlreadyKnown))
+            } else {
+                Err(CheckpointError::Conflict {
+                    height: checkpoint.height,
+                    kept: latest.block_hash,
+                    received: checkpoint.block_hash.clone(),
+                })
+            };
+        }
         if checkpoint.height < latest.height {
             return Err(CheckpointError::Stale {
                 latest: latest.height,
@@ -963,10 +987,29 @@ fn accept_cosigned(
         None => (checkpoint.clone(), true),
     };
     if merged.cosignatures.len() >= cosigners.threshold {
-        let accepted = store_accepted(storage, &merged)?;
+        let previous = latest_signed_checkpoint(storage)?.map(|latest| latest.height);
         partials.retain(|partial| partial.height > merged.height);
-        write_partials(storage, &partials)?;
-        return Ok(accepted);
+        let bytes =
+            serde_json::to_vec(&merged).map_err(|e| CheckpointError::Storage(e.to_string()))?;
+        let partial_bytes =
+            serde_json::to_vec(&partials).map_err(|e| CheckpointError::Storage(e.to_string()))?;
+        let height_key = by_height_key(merged.height);
+        let forgotten = previous
+            .filter(|height| *height < merged.height && height % KEEP_BY_HEIGHT_EVERY != 0)
+            .map(by_height_key);
+        // Latest, its index, pruning and partials change together. A restart
+        // cannot expose half of an accepted checkpoint or lose its anchor.
+        storage
+            .write_durable_raw_batch(
+                &[
+                    (LATEST_KEY, &bytes),
+                    (&height_key, &bytes),
+                    (PARTIALS_KEY, &partial_bytes),
+                ],
+                &forgotten.as_deref().into_iter().collect::<Vec<_>>(),
+            )
+            .map_err(|e| CheckpointError::Storage(e.to_string()))?;
+        return Ok(Acceptance::Accepted);
     }
     partials.push(merged);
     partials.sort_by(|a, b| b.height.cmp(&a.height));
@@ -1026,9 +1069,17 @@ pub fn last_own_cosignature(storage: &RocksDbStorage) -> Result<Option<u64>, Che
 /// misma altura ni una más baja: si una reorganización le cambiara el bloque,
 /// dos hashes con su firma podrían completar dos checkpoints distintos.
 #[cfg(feature = "pq-experimental")]
-pub fn record_own_cosignature(storage: &RocksDbStorage, height: u64) -> Result<(), CheckpointError> {
+pub fn record_own_cosignature(
+    storage: &RocksDbStorage,
+    height: u64,
+) -> Result<(), CheckpointError> {
+    if last_own_cosignature(storage)?.is_some_and(|last| height <= last) {
+        return Err(CheckpointError::Storage(
+            "own cosignature height must increase".into(),
+        ));
+    }
     storage
-        .put_raw(OWN_COSIGNATURE_KEY, height.to_le_bytes().to_vec())
+        .write_durable_raw_batch(&[(OWN_COSIGNATURE_KEY, &height.to_le_bytes())], &[])
         .map_err(|e| CheckpointError::Storage(e.to_string()))
 }
 
@@ -1036,12 +1087,16 @@ fn store_accepted(
     storage: &RocksDbStorage,
     checkpoint: &SignedCheckpoint,
 ) -> Result<Acceptance, CheckpointError> {
-    let bytes = serde_json::to_vec(checkpoint).map_err(|e| CheckpointError::Storage(e.to_string()))?;
+    let bytes =
+        serde_json::to_vec(checkpoint).map_err(|e| CheckpointError::Storage(e.to_string()))?;
     storage
-        .put_raw(&by_height_key(checkpoint.height), bytes.clone())
-        .map_err(|e| CheckpointError::Storage(e.to_string()))?;
-    storage
-        .put_raw(LATEST_KEY, bytes)
+        .write_durable_raw_batch(
+            &[
+                (&by_height_key(checkpoint.height), &bytes),
+                (LATEST_KEY, &bytes),
+            ],
+            &[],
+        )
         .map_err(|e| CheckpointError::Storage(e.to_string()))?;
     Ok(Acceptance::Accepted)
 }
@@ -1062,12 +1117,14 @@ pub fn next_height_to_sign(tip: u64, last_signed: Option<u64>) -> Option<u64> {
 
 /// Para una autoridad de k de n: las claves firman cada una por su lado y sus
 /// firmas solo se juntan si son del mismo bloque, así que todas firman las
-/// mismas alturas, los múltiplos de [`AUTHORITY_SIGN_INTERVAL`] que quedan
-/// [`AUTHORITY_CONFIRMATIONS`] por debajo de la punta. `last` es la más alta
-/// ya aceptada o firmada por este nodo.
+/// mismas alturas, los múltiplos de [`COSIGNED_SIGN_INTERVAL`] (hoy, todas)
+/// que quedan [`COSIGNED_CONFIRMATIONS`] por debajo de la punta. Si la punta
+/// avanzó dos bloques de una vez, firma solo el más alto: ese checkpoint cubre
+/// también el de abajo. `last` es la más alta ya aceptada o firmada por este
+/// nodo.
 pub fn aligned_height_to_sign(tip: u64, last: Option<u64>) -> Option<u64> {
-    let below = tip.checked_sub(AUTHORITY_CONFIRMATIONS)?;
-    let target = below - below % AUTHORITY_SIGN_INTERVAL;
+    let below = tip.checked_sub(COSIGNED_CONFIRMATIONS)?;
+    let target = below - below % COSIGNED_SIGN_INTERVAL;
     (target > 0 && last.map_or(true, |last| target > last)).then_some(target)
 }
 
@@ -1843,13 +1900,111 @@ mod tests {
 
     #[cfg(feature = "pq-experimental")]
     #[test]
-    fn el_firmador_de_k_de_n_firma_solo_alturas_alineadas_y_una_vez() {
-        assert_eq!(aligned_height_to_sign(35, None), None);
-        assert_eq!(aligned_height_to_sign(36, None), Some(30));
-        assert_eq!(aligned_height_to_sign(65, None), Some(30));
-        assert_eq!(aligned_height_to_sign(65, Some(30)), None);
-        assert_eq!(aligned_height_to_sign(66, Some(30)), Some(60));
-        assert_eq!(aligned_height_to_sign(200, Some(60)), Some(180));
+    fn por_altura_quedan_el_vigente_y_los_multiplos_de_30() {
+        let authority = two_of_three();
+        let (storage, _dir) = storage();
+        let complete = |height: u64| {
+            let mut checkpoint = cosign(11, 0, height, 'a');
+            assert!(checkpoint.merge(&cosign(12, 1, height, 'a')));
+            checkpoint
+        };
+        for height in 58..=62 {
+            assert_eq!(
+                accept_signed_checkpoint(&storage, CHAIN, &complete(height), &authority),
+                Ok(Acceptance::Accepted)
+            );
+        }
+        let kept = |height: u64| read(&storage, &by_height_key(height)).unwrap().is_some();
+        assert_eq!(
+            (58..=62).map(kept).collect::<Vec<_>>(),
+            vec![false, false, true, false, true]
+        );
+        assert_eq!(
+            latest_signed_checkpoint(&storage).unwrap().unwrap().height,
+            62
+        );
+        // El vigente y el múltiplo de 30 se siguen reconociendo; uno que ya no
+        // está guardado es viejo, como cualquiera más bajo que el vigente.
+        assert_eq!(
+            accept_signed_checkpoint(&storage, CHAIN, &complete(62), &authority),
+            Ok(Acceptance::AlreadyKnown)
+        );
+        assert_eq!(
+            accept_signed_checkpoint(&storage, CHAIN, &complete(60), &authority),
+            Ok(Acceptance::AlreadyKnown)
+        );
+        assert!(matches!(
+            accept_signed_checkpoint(&storage, CHAIN, &complete(61), &authority),
+            Err(CheckpointError::Stale { .. })
+        ));
+    }
+
+    #[cfg(feature = "pq-experimental")]
+    #[test]
+    fn la_altura_firmada_sobrevive_al_reinicio_y_no_retrocede() {
+        let (storage, dir) = storage();
+        record_own_cosignature(&storage, 33).unwrap();
+        drop(storage);
+        let storage = RocksDbStorage::new(dir.path()).unwrap();
+        assert_eq!(last_own_cosignature(&storage).unwrap(), Some(33));
+        for height in [32, 33] {
+            assert!(record_own_cosignature(&storage, height).is_err());
+        }
+        assert_eq!(last_own_cosignature(&storage).unwrap(), Some(33));
+        record_own_cosignature(&storage, 34).unwrap();
+    }
+
+    #[cfg(feature = "pq-experimental")]
+    #[test]
+    fn la_firma_vieja_tardia_completa_la_parcial_y_la_nueva_sigue() {
+        let authority = two_of_three();
+        let (storage, dir) = storage();
+        // La clave nueva firma 30 en la punta 33, luego 31..33. La vieja
+        // recién firma 30 en la punta 36, con seis bloques encima.
+        for height in 30..=33 {
+            assert_eq!(
+                accept_signed_checkpoint(&storage, CHAIN, &cosign(11, 0, height, 'a'), &authority),
+                Ok(Acceptance::Partial)
+            );
+        }
+        assert_eq!(
+            accept_signed_checkpoint(&storage, CHAIN, &cosign(12, 1, 30, 'a'), &authority),
+            Ok(Acceptance::Accepted)
+        );
+        assert_eq!(partial_checkpoints(&storage).unwrap().len(), 3);
+        // La segunda clave se actualiza: el checkpoint siguiente se completa.
+        assert_eq!(
+            accept_signed_checkpoint(&storage, CHAIN, &cosign(12, 1, 33, 'a'), &authority),
+            Ok(Acceptance::Accepted)
+        );
+        drop(storage);
+        let storage = RocksDbStorage::new(dir.path()).unwrap();
+        assert_eq!(
+            latest_signed_checkpoint(&storage).unwrap().unwrap().height,
+            33
+        );
+        assert!(partial_checkpoints(&storage).unwrap().is_empty());
+        assert!(read(&storage, &by_height_key(30)).unwrap().is_some());
+        // El vigente rechaza un conflicto incluso sin su índice por altura.
+        storage.delete_raw(&by_height_key(33)).unwrap();
+        assert!(matches!(
+            accept_signed_checkpoint(&storage, CHAIN, &cosign(11, 0, 33, 'b'), &authority),
+            Err(CheckpointError::Conflict { .. })
+        ));
+    }
+
+    #[cfg(feature = "pq-experimental")]
+    #[test]
+    fn el_firmador_de_k_de_n_firma_cada_bloque_tres_por_debajo_y_una_vez() {
+        assert_eq!(aligned_height_to_sign(3, None), None);
+        assert_eq!(aligned_height_to_sign(4, None), Some(1));
+        assert_eq!(aligned_height_to_sign(36, None), Some(33));
+        assert_eq!(aligned_height_to_sign(36, Some(33)), None);
+        assert_eq!(aligned_height_to_sign(37, Some(33)), Some(34));
+        // Dos bloques de una vez: firma el más alto, que cubre al otro.
+        assert_eq!(aligned_height_to_sign(39, Some(34)), Some(36));
+        // Nunca una altura ya firmada o más baja que el vigente.
+        assert_eq!(aligned_height_to_sign(200, Some(197)), None);
         let (storage, _dir) = storage();
         assert_eq!(last_own_cosignature(&storage).unwrap(), None);
         record_own_cosignature(&storage, 180).unwrap();

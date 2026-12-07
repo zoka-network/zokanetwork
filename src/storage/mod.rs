@@ -1,5 +1,5 @@
 use crate::types::{AccountState, Block, State, StorageError, Transaction};
-use rocksdb::{IteratorMode, Options, WriteBatch, DB};
+use rocksdb::{IteratorMode, Options, WriteBatch, WriteOptions, DB};
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -88,6 +88,28 @@ impl RocksDbStorage {
     pub fn put_raw(&self, key: &str, value: Vec<u8>) -> Result<(), StorageError> {
         self.db
             .put(key.as_bytes(), &value)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))
+    }
+
+    /// Commit related records atomically and sync the WAL before returning.
+    /// Checkpoint promises must survive a power loss before signatures leave
+    /// the process; ordinary asynchronous puts do not provide that guarantee.
+    pub(crate) fn write_durable_raw_batch(
+        &self,
+        writes: &[(&str, &[u8])],
+        deletes: &[&str],
+    ) -> Result<(), StorageError> {
+        let mut batch = WriteBatch::default();
+        for (key, value) in writes {
+            batch.put(key.as_bytes(), value);
+        }
+        for key in deletes {
+            batch.delete(key.as_bytes());
+        }
+        let mut options = WriteOptions::default();
+        options.set_sync(true);
+        self.db
+            .write_opt(batch, &options)
             .map_err(|e| StorageError::DatabaseError(e.to_string()))
     }
 
