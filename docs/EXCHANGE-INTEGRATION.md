@@ -56,9 +56,22 @@ zoka quantic-pq-wallet-rpc --network testnet --dir ./zoka/wallet --name exchange
   --api http://127.0.0.1:9140 --rpc-bind 127.0.0.1:18090
 ```
 
+Instead of environment variables, a service can read both secrets from files
+(5.1.5 on): `--password-file FILE` and `--rpc-token-file FILE`, each holding
+the secret on one line. Make them readable only by the account that runs the
+server.
+
 The first start reads the whole chain once (seconds to a few minutes); after
 that the server reads only new blocks, every 10 seconds. While it runs, the
 wallet is locked: the command-line wallet cannot open it at the same time.
+
+**When it is in sync.** `get_info` answers `synced: true` only when the wallet
+has read everything its node has **and** the node is in step with the network:
+it has peers and none is more than two blocks ahead (5.1.5 on; `network_height`
+and `node_in_step` show it, and `not_synced_reason` says what is missing).
+A new node first downloads the chain, which can take an hour on the testnet;
+until then `synced` is false and `transfer` answers `-32001`. Do not credit
+deposits or send withdrawals while `synced` is false.
 
 ## 3. Calling the server
 
@@ -73,6 +86,11 @@ curl -s http://127.0.0.1:18090/json_rpc \
 ```
 
 **Units.** Amounts are whole numbers of atoms: **1 ZKA = 1,000,000 atoms**.
+They are exact in JavaScript too: all the ZKA that will ever exist is
+2.3 × 10^13 atoms, below 2^53. You may send them as numbers or as decimal
+strings. Every `…_atoms` field also comes as `…_zka`, a decimal string with six
+decimals (`"amount_atoms": 1500000` and `"amount_zka": "1.500000"`, 5.1.5 on),
+for ledgers that keep amounts as text.
 Customer tags are 64-bit numbers sent and returned **as decimal strings**,
 because they can exceed 2^53 and JavaScript would round them.
 
@@ -92,6 +110,27 @@ they can forget a memo or destination tag.
    confirmations your policy requires (see section 6). `tag` tells you whose it
    is; `null` means a payment to your plain address without a tag: handle it
    manually.
+
+**Watch-only deposits (5.1.5 on).** The deposit side does not need the
+spending key. Start a second server with the wallet's **incoming view key**
+instead of the wallet, and point your deposit processing at it:
+
+```sh
+# Once, with the wallet's server stopped: it prints the incoming view key.
+# Save that line alone in ./zoka/exchange.view, readable only by the service.
+zoka quantic-pq-wallet show-view-key --incoming --network testnet \
+  --dir ./zoka/wallet --name exchange --password-env ZOKA_WALLET_PASSWORD
+# The watch-only server: no wallet, no password.
+zoka quantic-pq-wallet-rpc --network testnet --view-key-file ./zoka/exchange.view \
+  --rpc-token-file ./zoka/watch.token --api http://127.0.0.1:9140 --rpc-bind 127.0.0.1:18091
+```
+
+It gives the same deposit addresses and the same deposits, with the same
+`deposit_id`, as the wallet's server (`spent` is `null`: an incoming key does
+not see spends). It refuses `transfer`, `consolidate`, `get_balance`,
+`estimate_fee` and the withdrawal methods with `-32007`. It reads the chain
+from the start when it starts and keeps nothing on disk. Whoever holds the key
+sees every payment the wallet receives, but cannot spend.
 
 A deposit address looks like `zqtesti2…` on the testnet and `zqi2…` on the
 mainnet, about 70 characters. All the integrated addresses of one wallet share
@@ -119,6 +158,16 @@ notes). `estimate_fee` tells you which before you send. Destinations can be
 full, short or integrated addresses; the server checks a short or integrated
 one against the full address your node returns.
 
+**Merging small deposits.** A withdrawal spends the 8 largest notes at most,
+so a hot wallet fed by many small deposits can hold enough in total and still
+be unable to pay one large withdrawal: `get_balance` shows it when
+`max_sendable_atoms` is well below `spendable_atoms`. Call `consolidate`
+(5.1.5 on): it pays the wallet to itself with up to 8 of its smallest notes
+(`max_inputs`, 2 to 8) and leaves one note worth their total less the fee.
+Each call merges other notes, so call it again until it answers
+`merged: false`. A merge is not a deposit and never shows in `get_deposits`;
+its new note is spendable once it is mined.
+
 ## 6. Confirmations and finality
 
 Blocks come every **120 seconds** on average. Two protections apply:
@@ -136,7 +185,7 @@ confirmations (about 40 minutes), whichever your risk team prefers.
 
 | Method | Params | Result |
 | --- | --- | --- |
-| `get_info` | — | `network`, `wallet_height`, `node_tip`, `synced`, `lag`, `checkpoint_height`, `version` |
+| `get_info` | — | `network`, `watch_only`, `wallet_height`, `node_tip`, `network_height`, `node_in_step`, `synced`, `not_synced_reason`, `lag`, `checkpoint_height`, `version` |
 | `get_balance` | — | `spendable_atoms`, `immature_atoms`, `reserved_atoms`, `total_atoms`, `max_sendable_atoms`, `notes`, `pending_withdrawals` |
 | `get_address` | — | `address` (short), `full_address` |
 | `make_integrated_address` | `tag` (string or number, optional) | `integrated_address`, `tag`, `address` |
@@ -146,7 +195,8 @@ confirmations (about 40 minutes), whichever your risk team prefers.
 | `get_transfer_by_txid` | `txid` | `deposits[]` and the `withdrawal` with that txid, if any |
 | `estimate_fee` | `amount_atoms` | `enough`, `fee_atoms`, `inputs` (or `reason`) |
 | `transfer` | `request_id`, `destination`, `amount_atoms`, `memo` (optional, up to 512 bytes with the tag) | the withdrawal, as `get_withdrawal` |
-| `get_withdrawal` | `request_id` | `request_id`, `txid`, `destination`, `amount_atoms`, `fee_atoms`, `tag`, `memo`, `status`, `height`, `confirmations`, `finalized`, `reason` |
+| `consolidate` | `max_inputs` (2 to 8, optional) | `merged`, `txid`, `inputs`, `amount_atoms`, `fee_atoms`, `status`, `reason` |
+| `get_withdrawal` | `request_id` | `request_id`, `txid`, `destination`, `amount_atoms`, `fee_atoms`, `tag`, `memo`, `status`, `height`, `confirmations`, `finalized`, `reason`; `-32006` if no withdrawal has that `request_id` |
 | `get_withdrawals` | — | `withdrawals[]` |
 
 Errors use the JSON-RPC codes (`-32700` parse, `-32600` request, `-32601`
@@ -154,11 +204,13 @@ method, `-32602` params, `-32603` internal) and these:
 
 | Code | Meaning |
 | --- | --- |
-| `-32001` | The wallet is not in sync with its node yet: retry later. |
+| `-32001` | Not in sync yet: the wallet is still reading its node, or the node is behind the network or has no peers. Retry later. |
 | `-32002` | Not enough spendable funds within the 8-note limit. |
 | `-32003` | The destination is not a valid address, or the node does not know that short address. |
 | `-32004` | The `request_id` was used for another withdrawal. |
 | `-32005` | The node refused the withdrawal (the reason says why). |
+| `-32006` | Not found: no withdrawal has that `request_id` (5.1.5 on; 5.1.4 answered `-32602`). |
+| `-32007` | A watch-only server (an incoming view key) was asked to pay, or for what only the wallet knows. |
 
 ## 8. Security
 
@@ -174,7 +226,8 @@ method, `-32602` params, `-32603` internal) and these:
 ## 9. Testing on the testnet
 
 - Test coins have no value: get them from the faucet at
-  <https://faucet.zoka.network> (10 ZKA a day), or mine them.
+  <https://faucet.zoka.network> (10 ZKA a day), or mine them. If you are
+  integrating and need more, write to us and we send them.
 - Explorer: <https://zokascan.cc>. Pay your own integrated address from
   ZSilent, ZKAPriv or the web wallet, and watch the deposit arrive with its tag.
 
@@ -184,6 +237,17 @@ method, `-32602` params, `-32603` internal) and these:
   network. A network upgrade may raise it before the mainnet.
 - Payments are private: the chain shows no amounts or addresses. What a payment
   publishes is described in the whitepaper.
+
+## 11. Changes to the wallet server
+
+- **5.1.5**: `synced` also requires the node to be in step with the network
+  (`network_height`, `node_in_step`, `not_synced_reason` in `get_info`); an
+  unknown `request_id` answers `-32006` instead of `-32602`; `consolidate`
+  merges small notes; every `…_atoms` field also comes as `…_zka`;
+  `--password-file` and `--rpc-token-file`; a watch-only server for deposits
+  with the incoming view key (`--view-key-env` or `--view-key-file`, code
+  `-32007`); `get_info` says `watch_only`. Nothing was removed or renamed.
+- **5.1.1**: first release of `zoka quantic-pq-wallet-rpc`.
 
 Questions: write to **zokanetwork@proton.me**, or open an issue at
 <https://github.com/zoka-network/zokanetwork/issues>. Report a vulnerability
