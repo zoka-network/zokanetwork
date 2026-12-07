@@ -60,9 +60,11 @@ made with Zoka's release key (Ed25519 and ML-DSA-65 at once). Check it with
 - **Consensus.** RandomX `rx/0` with a 76-byte work blob that XMRig mines
   through the node's Stratum server. ASERT difficulty around 120 seconds. 12 ZKA
   per block, spendable after 60 blocks; 23,000,000 ZKA at most, of which
-  5,000,000 is the team's public allocation at genesis. Every 30 blocks, two of
-  the network's three authority keys sign a checkpoint (Ed25519 and ML-DSA-65).
-  Nodes never follow a branch below it, and still validate every block.
+  5,000,000 is the team's public allocation at genesis. Two of the network's
+  three authority keys sign a checkpoint (Ed25519 and ML-DSA-65) of every block
+  once three more are on top of it, so, with two agreeing authorities online, a payment is typically final about six minutes
+  after it is mined. Nodes never follow a branch below it, and still validate
+  every block.
 
 ## Command line
 

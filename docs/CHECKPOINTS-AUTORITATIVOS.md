@@ -329,10 +329,11 @@ nada mientras queden k.
   - `SUBMIT_CHECKPOINT` contesta `partial`, y `POST /checkpoint`,
     `"partial": true`.
 - **Alturas alineadas:** dos firmas solo se juntan si son del mismo bloque,
-  así que todas las claves firman las mismas alturas: los múltiplos de 30 que
-  quedan 6 bloques por debajo de la punta (`aligned_height_to_sign`), con las
-  mismas condiciones de siempre (la red confirma la punta y la cadena contiene
-  el último checkpoint).
+  así que todas las claves firman las mismas alturas (`aligned_height_to_sign`),
+  con las mismas condiciones de siempre (la red confirma la punta y la cadena
+  contiene el último checkpoint). Hasta el nodo 5.1.5 eran los múltiplos de 30
+  que quedaban 6 bloques por debajo de la punta; desde el 5.1.6, cada bloque
+  que tiene 3 encima (ver «Una firma por bloque»).
 - **Una clave no firma dos bloques a la misma altura.** Cada nodo firmante
   anota la última altura que firmó (`checkpoint:signed:own`) antes de soltar
   la firma, y nunca firma esa ni una más baja. Si una reorganización le
@@ -383,6 +384,55 @@ La propuesta que se había hecho antes de decidir:
 Con eso, ni la PC sola ni el VPS solo mueven la red, y perder cualquiera de
 los tres no frena las firmas. Conviene decidirlo antes del génesis de la v3:
 cambiar el conjunto después obliga a actualizar todas las billeteras.
+
+## Una firma por bloque (nodo 5.1.6, 7/12/2026)
+
+Pedido del usuario del 7/12: los depósitos en los exchanges tardaban en quedar
+finales. Con un checkpoint cada 30 bloques, 6 por debajo de la punta, un pago
+quedaba `finalized` con 7 a 36 confirmaciones: 6 a 35 bloques después de
+minarse, de 12 a 70 minutos, unos 41 de promedio.
+
+- **Cadencia de k de n:** cada clave firma cada bloque que ya tiene 3 encima
+  (`COSIGNED_SIGN_INTERVAL = 1`, `COSIGNED_CONFIRMATIONS = 3`), con las mismas
+  condiciones de siempre. Un pago queda final cuando su bloque tiene 3 encima:
+  con 4 confirmaciones, unos 6 minutos después de su primer bloque en promedio,
+  siempre que al menos dos autoridades acuerden y estén disponibles. No es un
+  plazo máximo; si faltan firmas, `finalized` sigue en falso.
+- **Si la punta avanza dos bloques entre dos vueltas del firmador** (cada
+  10 s), firma solo el más alto, que cubre al de abajo. Si dos claves firman
+  alturas distintas, no se juntan en esas, pero sí en la siguiente que firmen
+  las dos.
+- **Una autoridad de una sola clave** (redes locales de prueba) sigue con 30 y
+  6, igual que Zenith.
+- **Lo que se guarda con k de n:** el checkpoint vigente y, por altura, solo
+  los de las alturas múltiplos de 30 (`KEEP_BY_HEIGHT_EVERY`, en
+  `accept_cosigned`). Cada uno pesa unos 14 KB con dos firmas híbridas:
+  guardarlos todos sumaría unos 10 MB por día en cada nodo. Un checkpoint más
+  bajo que el vigente que ya no está guardado se rechaza como viejo, como
+  pasaba con cualquiera más bajo. Con una sola clave se guardan todos, como
+  antes: llegan cada 30 bloques.
+- **Persistencia:** el vigente, su índice por altura, la poda del anterior y
+  las parciales restantes se guardan en una sola escritura atómica con WAL
+  sincronizado. La altura propia también se sincroniza antes de emitir la
+  firma y no puede retroceder. Eso evita estados a medias y reduce el riesgo
+  de volver a firmar una altura tras un corte de energía. Restaurar una copia
+  vieja de la base de una autoridad sigue requiriendo cuidado operativo.
+- **No cambia el consenso:** los nodos verifican las firmas y el umbral, no la
+  altura ni la profundidad. Los nodos viejos aceptan los checkpoints nuevos,
+  pero guardan todos por altura (unos 10 MB por día) hasta que se actualizan.
+- **Despliegue:** alcanza con que dos de las tres claves firmen con la cadencia
+  nueva. Con los dos VPS en 5.1.6, la red tiene un checkpoint por bloque aunque
+  la PC siga con ZSilent 5.1.7: sus firmas de los múltiplos de 30 quedan por
+  debajo del vigente y no hacen falta. Si se cae un VPS, la PC y el otro solo
+  pueden coincidir en los múltiplos de 30 que ambas hayan firmado, hasta que
+  ZSilent lleve el nodo 5.1.6. Si la nueva saltó esa altura al sincronizar,
+  hay que esperar otra coincidencia; no se promete una demora máxima.
+- **Probado:**
+  - `checkpoint_authority`: qué alturas firma una clave y qué queda guardado
+    por altura.
+  - `stark_node`: con tres nodos en loopback y dos de tres, la primera clave
+    sola no fija el bloque 33 con la punta en 36; con la segunda, los tres lo
+    tienen.
 
 ## Pendiente
 

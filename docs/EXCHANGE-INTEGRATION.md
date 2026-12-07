@@ -174,12 +174,31 @@ Blocks come every **120 seconds** on average. Two protections apply:
 
 - **Confirmations**: `confirmations` counts the block itself (1 = just mined).
 - **Checkpoints**: three team keys sign checkpoints (Ed25519 and ML-DSA-65,
-  two of three needed), and nodes never reorganise below one. A deposit or a
-  withdrawal with `finalized: true` sits at or below the latest checkpoint your
-  node follows (`checkpoint_height` in `get_info`).
+  two of three needed), and nodes never reorganise below one. The keys sign
+  every block once three more are on top of it, so a payment is `finalized`
+  about six minutes after its first block (4 confirmations). A deposit or a
+  withdrawal with `finalized: true` sits at or below the latest checkpoint
+  your node follows (`checkpoint_height` in `get_info`).
 
-A reasonable policy: credit deposits when `finalized` is true, or after 20
-confirmations (about 40 minutes), whichever your risk team prefers.
+For checkpoint-based release, credit deposits when `finalized` is true. To let
+customers trade sooner, credit a deposit at 1 confirmation and hold the
+account's withdrawals, of every asset, until it is `finalized`. Do not
+silently replace this condition with 20 confirmations when checkpoints stop:
+confirmation depth and a signed checkpoint are different guarantees.
+
+The six-minute estimate starts **after inclusion**, assumes two upgraded
+authorities agree and are online, and is not a deadline. Mining takes about
+two minutes per block on average; partitions, stalled mining or unavailable
+authorities can delay finality indefinitely. Follow the wallet's `finalized`
+field, never a timer or a confirmation count inferred from that estimate.
+
+A credited deposit can still leave the chain. If a synced wallet no longer
+shows it and a checkpoint covers the height where it was last seen, keep
+withdrawals held and open an incident for reconciliation. Recheck its stable
+`deposit_id` before reversing any journal entry: a transaction can be mined
+again at another height. Early trading also exposes the exchange and trade
+counterparties to a reorganization; a hold on the depositor's account alone
+does not eliminate that exposure. Exchanges choose whether to accept it.
 
 ## 7. Method reference
 
