@@ -4,6 +4,51 @@ Registro vivo para que otro agente (Codex, Claude) siga donde quedó este. Cada
 paso se marca al terminarlo, con su commit; lo que queda a medias dice en qué
 punto exacto está. Lo histórico está en [HOJA-DE-RUTA-CLAUDE.md](../HOJA-DE-RUTA-CLAUDE.md).
 
+## En curso al 7/12/2026: checkpoints por bloque (Codex retoma)
+
+El usuario pidió retomar a Claude, revisar omisiones y completar el trabajo.
+Rama `firma-cada-bloque` en nodo, zokaweb y zokaexplorer. El trabajo vigente
+es el nodo 5.1.6, ZSilent 5.1.8 y la acreditación temprana en Bitnex
+(`../exchange`, commit de Claude `3c17ed2`). No usar los estados históricos
+siguientes como pendientes actuales. La hoja de ruta llega a la 5.1.5/5.1.7.
+
+Claude dejó 45 pruebas de checkpoints aprobadas, cambios sin commit en los
+tres repos y los papers 2.8 generados. Codex completó la revisión:
+
+- Nodo `df07409`: cadencia nueva, persistencia atómica y durable; 47 pruebas
+  de checkpoints, 112 de Quantic y 34 de almacenamiento aprobadas (son
+  subconjuntos con solapamiento; 3 ignoradas en Quantic).
+- Bitnex `82731a8` + documento `a25c572`: retiros solo con checkpoint,
+  incluidas órdenes en cola; conserva confirmaciones reales y el arreglo
+  previo del identificador de 128 caracteres (migración 0037). La batería
+  completa dejó 305 aprobadas, 17 omitidas por PostgreSQL y un timeout; ese
+  archivo pasó aislado (2 pruebas). Tipos y build web/API aprobados.
+- Web `8bd5244` y explorador `32c8192`: textos y descargas listos; 17 y 21
+  pruebas y ambos builds aprobados. Papers 2.8 regenerados.
+- ZSilent `aa847d1` + documento `f0144c5`: 5.1.8 con nodo 5.1.6. Batería
+  normal y 2 E2E con nodo real aprobadas. MSI extraído sin instalar: nodo,
+  zokahd y Tor coinciden por hash. Firmado y verificado.
+- Windows: ZIP 5.1.6 armado y verificado; sincronización acotada a 2 bloques
+  en datos temporales y checkpoint real aceptado.
+
+**En ejecución al cerrar esta etapa:** Linux en VPS2, unidad
+`zoka-516-codex-build`, registro `/root/zoka-516-codex-build.log`, salida
+`/root/zoka-516-codex-artifacts`. Compila en Debian 11 aislado con límite de
+2 CPU y 5 GiB; no toca la semilla. Falta recuperar y verificar esos artefactos,
+firmar el conjunto del nodo y completar el registro de hashes. Los primeros
+intentos fallaron por CRLF y por faltar `examples/`; corregidos, la compilación
+vigente ya pasó esas etapas. WSL dio timeout al arrancar; se usó el VPS.
+
+Detalle: [RELEASE-NODO-5.1.6.md](RELEASE-NODO-5.1.6.md).
+Respaldo de los cambios encontrados: `target/cierre-checkpoints-2026-12-07/`.
+ZSilent actual se trabaja en `C:/tmp/zoka-wt/zsilent-sin-cola`; la copia
+`zsilent-core/` es vieja y tiene cambios ajenos que se conservan.
+
+El acuerdo recuperado con Claude: preparar y probar todo; **publicar nodo,
+ZSilent, sitios y actualizar VPS requiere un OK aparte**. No se tocaron
+claves ni billeteras del usuario. Bitnex tiene además cambios locales previos
+en el identificador de depósitos (migración 0037) que se conservan.
+
 ## Estado al 13/11/2026: ZKAPriv 4.1 de prueba instalada
 
 Codex retoma el rediseño que Claude dejó a medias, por pedido del usuario,
