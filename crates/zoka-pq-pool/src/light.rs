@@ -656,6 +656,48 @@ impl LightWallet {
         amount: u64,
         memo: &[u8],
     ) -> Result<Plan, Error> {
+        self.check_plan(accounts, &to, memo)?;
+        let (selected, total, fee) = self.select(amount)?;
+        self.build(accounts, selected, total, fee, to, amount, memo)
+    }
+
+    /// A payment of the wallet to itself that merges its smallest notes: up
+    /// to `at_most` (at most [`MAX_INPUTS`]) mature notes that no pending
+    /// payment holds, smallest first, into one note worth their total less
+    /// the fee; the second output carries nothing. A payment spends eight
+    /// notes at most, the largest first, so a wallet fed by many small
+    /// deposits pays more at once after merging them. `None` with fewer than
+    /// two notes to merge.
+    pub fn plan_merge(&self, accounts: &[Account], at_most: usize) -> Result<Option<Plan>, Error> {
+        let main = accounts.first().ok_or(Error::Ledger("no account"))?.address();
+        self.check_plan(accounts, &main, &[])?;
+        // Notes worth nothing (the empty second output of a merge) are left
+        // where they are: merging them would only cost a fee.
+        let mut notes: Vec<&OwnedNote> = self
+            .spendable()
+            .into_iter()
+            .filter(|owned| owned.note.value > 0)
+            .collect();
+        notes.sort_by_key(|owned| owned.note.value);
+        notes.truncate(at_most.min(MAX_INPUTS));
+        if notes.len() < 2 {
+            return Ok(None);
+        }
+        let total = notes
+            .iter()
+            .try_fold(0u64, |sum, owned| sum.checked_add(owned.note.value))
+            .ok_or(Error::Shape)?;
+        let fee = conventional_fee(notes.len(), 2);
+        let amount = total
+            .checked_sub(fee)
+            .filter(|amount| *amount > 0)
+            .ok_or(Error::Ledger("the notes to merge do not cover the fee"))?;
+        self.build(accounts, notes, total, fee, main, amount, &[])
+            .map(Some)
+    }
+
+    /// What every payment checks before it picks notes.
+    fn check_plan(&self, accounts: &[Account], to: &Address, memo: &[u8]) -> Result<(), Error> {
         if accounts.iter().any(|a| a.network != self.network) || to.network != self.network {
             return Err(Error::Network);
         }
@@ -666,7 +708,22 @@ impl LightWallet {
         if memo.len() > MEMO_BYTES {
             return Err(Error::Ledger("the memo is longer than 512 bytes"));
         }
-        let (selected, total, fee) = self.select(amount)?;
+        Ok(())
+    }
+
+    /// The payment of `amount` to `to` from the `selected` notes, worth
+    /// `total`; the change, `total - amount - fee`, goes to the main address.
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        &self,
+        accounts: &[Account],
+        selected: Vec<&OwnedNote>,
+        total: u64,
+        fee: u64,
+        to: Address,
+        amount: u64,
+        memo: &[u8],
+    ) -> Result<Plan, Error> {
         let tree = &self.current.ledger.tree;
         let owners = selected.iter().map(|owned| owned.account).collect();
         let inputs = selected
@@ -1338,5 +1395,60 @@ mod tests {
         chain.sync(&mut hot, &exchange);
         assert!(hot.pendings().is_empty());
         assert!(!hot.balance().pending);
+    }
+
+    #[test]
+    fn a_merge_joins_the_smallest_notes_into_one_and_the_chain_accepts_it() {
+        let alice = Account::from_seed(&[35; 32], NET, 0).unwrap();
+        let exchange = Account::from_seed(&[36; 32], NET, 0).unwrap();
+        let nobody = Account::from_seed(&[37; 32], NET, 0).unwrap();
+        let mut chain = Chain::new();
+        chain.mine(&alice, vec![], 0);
+        for _ in 0..4 {
+            chain.mine(&exchange, vec![], 0);
+        }
+        // A deposit of 1 ZKA, smaller than the exchange's coinbases.
+        let mut payer = LightWallet::new(NET, 1).unwrap();
+        chain.sync(&mut payer, &alice);
+        let deposit = payer
+            .plan(&alice, exchange.address(), ATOMS, b"")
+            .unwrap()
+            .prove(&alice)
+            .unwrap();
+        chain.mine(&alice, vec![deposit], 0);
+        chain.mine(&alice, vec![], 0);
+        chain.mine(&alice, vec![], 0);
+        let mut hot = LightWallet::new(NET, 1).unwrap();
+        chain.sync(&mut hot, &exchange);
+        let total = |b: LightBalance| b.spendable_atoms + b.immature_atoms + b.reserved_atoms;
+        let before = total(hot.balance());
+        let accounts = std::slice::from_ref(&exchange);
+
+        let plan = hot.plan_merge(accounts, 2).unwrap().expect("notes to merge");
+        let fee = conventional_fee(2, 2);
+        let values: Vec<u64> = plan.inputs.iter().map(|(note, _)| note.value).collect();
+        assert_eq!(values.len(), 2);
+        assert_eq!(values.iter().min(), Some(&ATOMS), "the smallest note goes first");
+        let merged: u64 = values.iter().sum();
+        assert_eq!((plan.amount(), plan.change(), plan.fee), (merged - fee, 0, fee));
+        let merge = plan.prove(&exchange).unwrap();
+        hot.reserve(&merge).unwrap();
+        chain.ledger.check_transfer(&merge).unwrap();
+        let txid = merge.txid();
+        chain.mine(&alice, vec![merge], 0);
+        chain.sync(&mut hot, &exchange);
+
+        assert_eq!(total(hot.balance()), before - fee, "only the fee is gone");
+        let outputs: Vec<&OwnedNote> = hot.notes().iter().filter(|n| n.txid == txid).collect();
+        assert_eq!(outputs.len(), 2);
+        assert!(outputs.iter().all(|n| n.change), "a merge is never a deposit");
+        assert!(outputs.iter().any(|n| n.note.value == merged - fee));
+        // The empty second output is not merged again.
+        let next = hot.plan_merge(accounts, MAX_INPUTS).unwrap().expect("notes to merge");
+        assert!(next.inputs.iter().all(|(note, _)| note.value > 0));
+        // Fewer than two notes: nothing to merge.
+        let mut empty = LightWallet::new(NET, 1).unwrap();
+        chain.sync(&mut empty, &nobody);
+        assert!(empty.plan_merge(std::slice::from_ref(&nobody), MAX_INPUTS).unwrap().is_none());
     }
 }

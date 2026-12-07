@@ -353,6 +353,10 @@ pub struct Incoming {
     /// The wallet's own change coming back, as its wallet marked it: not
     /// money collected.
     pub change: bool,
+    /// The note's commitment: what tells two notes of one transaction apart,
+    /// and the deposit's id for an exchange (as its spending wallet gives it).
+    #[serde(skip)]
+    pub commitment: Digest,
 }
 
 /// What an incoming view key can say at the last block read. No balance:
@@ -418,11 +422,20 @@ impl IncomingViewer {
                     memo: memo_text(&memo),
                     // A reward has no sender: nothing in it is change.
                     change: !tx.coinbase && self.key.is_change(&note, &memo),
+                    commitment: output.commitment,
                 });
             }
         }
         self.next = block.height.checked_add(1).ok_or(Error::Shape)?;
         Ok(())
+    }
+    /// Forget what came after block `height`, to read it again: a node that
+    /// moved to another branch serves other blocks there.
+    pub fn rewind(&mut self, height: u32) {
+        if height < self.next.saturating_sub(1) {
+            self.received.retain(|r| r.height <= height);
+            self.next = height.saturating_add(1);
+        }
     }
     pub fn receipts(&self) -> Receipts {
         let tip = self.next.saturating_sub(1);
