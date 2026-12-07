@@ -1069,13 +1069,14 @@ fn load_authority(dir: &Path, keys: &AuthorityKeys) -> Result<CheckpointSigner, 
     Ok(signer)
 }
 
-/// The block to sign now, if any: every `AUTHORITY_SIGN_INTERVAL` blocks,
-/// `AUTHORITY_CONFIRMATIONS` below the tip, only while the network confirms
-/// the tip (`Peers::confirm_tip`) and the chain holds the latest checkpoint.
-/// One that corrects the branch (signed by hand) is not signed over again
-/// higher up: signing resumes once the node reorganizes. One key of a k-of-n
-/// authority signs the aligned heights all of them sign, each only once
-/// (`checkpoint_authority::record_own_cosignature`). Hold `gate`.
+/// The block to sign now, if any, only while the network confirms the tip
+/// (`Peers::confirm_tip`) and the chain holds the latest checkpoint. One that
+/// corrects the branch (signed by hand) is not signed over again higher up:
+/// signing resumes once the node reorganizes. One key of a k-of-n authority
+/// signs every block `COSIGNED_CONFIRMATIONS` below the tip, the heights all
+/// of them sign, each only once (`checkpoint_authority::record_own_cosignature`);
+/// a single key signs every `AUTHORITY_SIGN_INTERVAL` blocks,
+/// `AUTHORITY_CONFIRMATIONS` below the tip. Hold `gate`.
 fn sign_due(
     state: &NodeState,
     signer: &CheckpointSigner,
@@ -2684,7 +2685,7 @@ mod tests {
         let (shutdown, stop) = watch::channel(false);
         let alice = Account::from_seed(&[99; 32], 3, 0).unwrap().address();
 
-        // Tip 36: every key signs block 30.
+        // Tip 36: every key signs block 33, three below it.
         let state = node_state(dir.path(), "a", Some(&keys)).await;
         for _ in 0..36 {
             mine_once(&state, alice.clone()).await.unwrap();
@@ -2694,12 +2695,12 @@ mod tests {
         let state = node_state(dir.path(), "c", Some(&keys)).await;
         let (c, c_server, _, more) = start_node(state, 123, vec![a_own.clone()], &stop, None).await;
         tasks.extend(more);
-        eventually("A to sign block 30 with its key", || {
+        eventually("A to sign block 33 with its key", || {
             a.state
                 .partial_checkpoints()
                 .unwrap()
                 .iter()
-                .any(|partial| partial.height == 30)
+                .any(|partial| partial.height == 33)
         })
         .await;
         tokio::time::sleep(AUTHORITY_TICK).await;
@@ -2707,7 +2708,7 @@ mod tests {
         assert!(c.state.latest_checkpoint().unwrap().is_none());
         assert_eq!(
             checkpoint_authority::last_own_cosignature(&a.state.storage).unwrap(),
-            Some(30)
+            Some(33)
         );
 
         let state = node_state(dir.path(), "b", Some(&keys)).await;
@@ -2715,22 +2716,49 @@ mod tests {
             start_node(state, 122, vec![a_own], &stop, Some(Arc::new(second))).await;
         tasks.extend(more);
         for (name, node) in [("A", &a), ("B", &b), ("C", &c)] {
-            eventually(&format!("{name} to hold the checkpoint of block 30"), || {
-                node.state
-                    .latest_checkpoint()
-                    .unwrap()
-                    .is_some_and(|cp| cp.height == 30)
-            })
+            eventually(
+                &format!("{name} to hold the checkpoint of block 33"),
+                || {
+                    node.state
+                        .latest_checkpoint()
+                        .unwrap()
+                        .is_some_and(|cp| cp.height == 33)
+                },
+            )
             .await;
         }
         let checkpoint = c.state.latest_checkpoint().unwrap().unwrap();
         assert_eq!(checkpoint.signers().collect::<Vec<_>>(), vec![0, 1]);
         checkpoint.verify(&keys).unwrap();
         assert_eq!(
-            a.state.storage.get_canonical_block_hash_at_height(30).unwrap(),
+            a.state
+                .storage
+                .get_canonical_block_hash_at_height(33)
+                .unwrap(),
             Some(checkpoint.block_hash.clone())
         );
         assert!(a.state.partial_checkpoints().unwrap().is_empty());
+
+        // Keep the sessions alive: every next block gets its own checkpoint,
+        // including the follower that holds no authority key.
+        for height in 34..=35 {
+            mine_once(&a.state, alice.clone()).await.unwrap();
+            for (name, node) in [("A", &a), ("B", &b), ("C", &c)] {
+                eventually(
+                    &format!("{name} to finalize consecutive block {height}"),
+                    || {
+                        node.state
+                            .latest_checkpoint()
+                            .unwrap()
+                            .is_some_and(|cp| cp.height == height)
+                    },
+                )
+                .await;
+                let cp = node.state.latest_checkpoint().unwrap().unwrap();
+                cp.verify(&keys).unwrap();
+                assert!(node.state.follows(&cp).unwrap());
+            }
+        }
 
         let _ = shutdown.send(true);
         for task in tasks {
