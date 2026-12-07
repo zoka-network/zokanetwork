@@ -4,8 +4,8 @@
 [GitHub](https://github.com/zoka-network/zokanetwork/releases/tag/v5.1.5)).
 La pidió el usuario después de que los agentes que construyen su exchange de
 prueba (Bitnex, en la PC) conectaran Zoka con el kit de la 5.1.1 y encontraran
-diez cosas para mejorar. ZSilent sigue en la 5.1.6 con el nodo 5.1.4; la 5.1.7
-traerá este nodo (ver «Choque de puertos» abajo). No es una actualización de
+diez cosas para mejorar. ZSilent 5.1.7, publicada el mismo día, trae este nodo
+([RELEASE-5.1.7.md](RELEASE-5.1.7.md), y «Choque de puertos» abajo). No es una actualización de
 red: la 5.1.5 funciona con los nodos 5.1.0 a 5.1.4, y la cadena y el consenso no
 cambian.
 
@@ -59,14 +59,14 @@ ZSilent encontró el puerto ocupado, tomó ese nodo ajeno como propio y se qued�
 mostrando su altura, que estaba atrasada. Pasó la noche sin alcanzar la red.
 Arreglo inmediato: el nodo de Bitnex pasó al 9170 y el usuario reinició
 ZSilent, que volvió al día (bloque 18.312, 4 pares de salida y 4 de entrada,
-checkpoint 18.300 seguido). Arreglo de fondo, aprobado: **ZSilent 5.1.7**, que
-con el 9140 ocupado levanta su propio nodo en otro puerto libre, nunca adopta
-uno ajeno y avisa en pantalla.
+checkpoint 18.300 seguido). Arreglo de fondo, publicado el mismo día:
+**ZSilent 5.1.7**, que con el 9140 ocupado levanta su propio nodo en otro puerto
+libre, nunca adopta uno ajeno y avisa en pantalla.
 
 ## Publicado y probado
 
 | Qué | Estado |
-|---|---|
+| --- | --- |
 | Release `v5.1.5` | Latest, firmada (`SHA256SUMS.txt.sig`, clave `61c2afa5…`); bajada de nuevo y verificada con `zoka release verify`; la 5.1.4 quedó marcada «Superseded» |
 | zoka.network | enlaces de descarga en la 5.1.5 (`NODE_VERSION`), desplegada |
 | Prueba en vivo, billetera completa | `network_height`, `node_in_step`, `_zka`, `-32006`, `-32602`, `consolidate` sin nada que juntar, token incorrecto = 401 |
@@ -77,7 +77,7 @@ uno ajeno y avisa en pantalla.
 ## Archivos
 
 | Archivo | SHA-256 |
-|---|---|
+| --- | --- |
 | `zoka-cli-miner-5.1.5-windows-x64.zip` | `bf7fac52316b2129638cc874cb085ae69ed25da86bb40ef2256df53f9c157cc6` |
 | `zoka-cli-miner-5.1.5-linux-x64.tar.gz` | `18dcb7989fef15a5f98c67fd3f1e1692d0cc4f8c6587d5d35f4e920ba5833446` |
 | `zoka-5.1.5-linux-x64` | `5aa2eab53ec2d7ed2ba68f89c7779aa88bb8d06278fcfe41d8d773e9106c0dae` |

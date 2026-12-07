@@ -1,6 +1,21 @@
 # Zoka Quantic: hoja de ruta para continuar con Claude
 
-## 7/12: nodo y minero 5.1.5 publicados (billetera para exchanges), y ZSilent 5.1.7 en marcha
+## 7/12: nodo 5.1.5 y ZSilent 5.1.7 publicados; el faucet paga a direcciones de exchange
+
+- **ZSilent 5.1.7 PUBLICADA e INSTALADA** (zsilent-core `v5.1.7` = `60b86bb`,
+  Latest, firmada; web `d9c3121`). Con el 9140 ocupado, su nodo escucha en otro
+  puerto libre, la app nunca lee un nodo ajeno y el tablero avisa. Detalle:
+  [docs/RELEASE-5.1.7.md](docs/RELEASE-5.1.7.md). En la PC: nodo en el 9140,
+  bloque 18.340 igual que la red, 4+4 pares.
+- **Faucet:** acepta direcciones de depósito `zqtesti2…` (zokafaucet `2c7e73d`,
+  VPS 1 + Pages, con OK del usuario); todo un exchange cuenta como una billetera.
+- **Preguntas del usuario, respondidas:** las 20 confirmaciones son la política
+  de Bitnex (la guía sugiere `finalized` o 20); las direcciones de exchange son
+  más largas a propósito (corta + código de 8 bytes) y no conviene igualarlas.
+  Idea ofrecida, sin pedir: mostrar igual en las tres apps «dirección de
+  depósito de exchange» con el Zoka ID del exchange.
+
+### Antes, el mismo día: nodo y minero 5.1.5 (billetera para exchanges)
 
 Origen: Bitnex, el exchange de prueba que el usuario arma con Claude en la PC
 (carpeta `exchange` junto a `ZOKA`, rama `classic-catalog`), conectó Zoka con el kit
