@@ -4,7 +4,7 @@ Registro vivo para que otro agente (Codex, Claude) siga donde quedó este. Cada
 paso se marca al terminarlo, con su commit; lo que queda a medias dice en qué
 punto exacto está. Lo histórico está en [HOJA-DE-RUTA-CLAUDE.md](../HOJA-DE-RUTA-CLAUDE.md).
 
-## En curso al 7/12/2026: checkpoints por bloque (Codex retoma)
+## 7/12/2026: checkpoints por bloque, publicado y activo
 
 El usuario pidió retomar a Claude, revisar omisiones y completar el trabajo.
 Rama `firma-cada-bloque` en nodo, zokaweb y zokaexplorer. El trabajo vigente
@@ -42,8 +42,10 @@ depósitos de Zoka finales con menos de 20 confirmaciones. Release del nodo:
 `target/cli-miner/5.1.6/publish/` con `SHA256SUMS.txt` común firmado y
 verificado (antes solo había sumas del ZIP, sin firma). Cuerpo de la release
 con el enlace a `main`. En el VPS2 quedaban montados `/dev` y las fuentes
-dentro del chroot; se desmontaron. **No queda nada en ejecución; falta solo
-el OK del usuario para publicar y activar** (pasos en la nota de la release).
+dentro del chroot; se desmontaron. Después, con el OK del usuario,
+se publicó y activó todo (sección «Activación» de la nota de la release).
+**No queda nada pendiente de este trabajo** salvo la prueba de depósito en
+Bitnex con fondos propios y el envío del aviso de Discord, que hace el usuario.
 
 Detalle: [RELEASE-NODO-5.1.6.md](RELEASE-NODO-5.1.6.md).
 Respaldo de los cambios encontrados: `target/cierre-checkpoints-2026-12-07/`.

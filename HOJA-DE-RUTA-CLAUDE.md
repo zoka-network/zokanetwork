@@ -1,6 +1,22 @@
 # Zoka Quantic: hoja de ruta para continuar con Claude
 
-## 7/12 (después): nodo 5.1.6 y ZSilent 5.1.8 preparados, pendientes de publicar
+## 7/12 (tarde): nodo 5.1.6 y ZSilent 5.1.8 PUBLICADOS y ACTIVOS; Bitnex en dos etapas
+
+- **Todo activado con el OK del usuario** («ve por todo sin dejar nada
+  pendiente»): releases `v5.1.6` (`fabf6aec`) y ZSilent `v5.1.8`
+  (`f0144c5`), Latest y firmadas; VPS 1 y 2 en 5.1.6 (la 5.1.4 guardada);
+  ZSilent 5.1.8 instalada y reabierta en la PC; zoka.network (`8bd5244`) y
+  ZokaScan (`32c8192`) desplegados. La red ya firma un checkpoint por
+  bloque: 18.445, 18.447, 18.450, 18.451, 18.452… (3 bajo la punta).
+- **Bitnex:** base copiada y migrada (0036, 0037), nodo propio en la 5.1.6
+  publicada (`0d4e527`), abierto en ventanas visibles y «in sync». Falta
+  solo la prueba de depósito con fondos, que hace el usuario.
+- **Discord:** aviso listo y bloqueado en
+  `discord-bot/notice.release-node-5.1.6.json`; lo envía el usuario.
+- Detalle de cada paso: [docs/RELEASE-NODO-5.1.6.md](docs/RELEASE-NODO-5.1.6.md)
+  («Activación»).
+
+### Antes, el mismo día: preparación (Codex y revisión de Claude)
 
 Codex retomó a Claude por pedido del usuario y revisó el trabajo sobre
 transferencias de ZSilent y depósitos en Bitnex. Detalle, pruebas, hashes y
