@@ -1,5 +1,43 @@
 # Zoka Quantic: hoja de ruta para continuar con Claude
 
+## 7/12 (después): nodo 5.1.6 y ZSilent 5.1.8 preparados, pendientes de publicar
+
+Codex retomó a Claude por pedido del usuario y revisó el trabajo sobre
+transferencias de ZSilent y depósitos en Bitnex. Detalle, pruebas, hashes y
+pasos de activación: [docs/RELEASE-NODO-5.1.6.md](docs/RELEASE-NODO-5.1.6.md).
+
+- **Nodo `df07409`:** las autoridades firman cada bloque con tres encima;
+  se conservan el checkpoint vigente y los múltiplos de 30. Se agregó
+  persistencia atómica y durable, altura propia que no retrocede y defensa
+  ante un índice incompleto tras un reinicio. Pasaron las pruebas de
+  checkpoints, Quantic y almacenamiento, con tres casos ignorados.
+- **Bitnex `82731a8` y `a25c572`:** conserva el crédito a una confirmación,
+  pero elimina el retiro por 20 confirmaciones sin checkpoint. El bloqueo
+  también cubre retiros de otras monedas y trabajos en cola. La interfaz
+  muestra confirmaciones reales y espera de finalidad. Se conserva y prueba
+  la corrección previa de identificadores de 128 caracteres y migración
+  0037. Tipos y builds aprobados; el único timeout de la batería completa
+  pasó al repetir su archivo aislado. Diecisiete casos requieren PostgreSQL.
+- **Web `8bd5244` y explorador `32c8192`:** descargas nuevas, papers 2.8 y
+  explicación del plazo condicionado al quórum; sus pruebas y builds pasan.
+- **ZSilent `aa847d1` y `f0144c5`:** MSI 5.1.8 con nodo 5.1.6, probado,
+  extraído para comprobar los binarios, firmado y verificado, sin instalar.
+  Se trabaja en `C:/tmp/zoka-wt/zsilent-sin-cola`.
+- **Paquetes:** Windows y Linux listos y probados contra la testnet (Linux
+  compilado en el Debian 11 del VPS2, glibc 2.30). Release del nodo en
+  `target/cli-miner/5.1.6/publish/` con `SHA256SUMS.txt` común firmado.
+- **Revisión de Claude después de Codex:** Bitnex `6fe27a7` (la conciliación
+  marcaba como problema los depósitos de Zoka finales con menos de 20
+  confirmaciones); sumas firmadas de la release del nodo, que faltaban;
+  enlace del cuerpo de la release a `main`; dos montajes del chroot que
+  quedaban en el VPS2, desmontados.
+
+Todo queda en `firma-cada-bloque` (Bitnex, en `classic-catalog`), sin cambiar
+`main`, publicar releases, desplegar sitios ni actualizar las semillas.
+No se migró la base de Bitnex ni se reiniciaron las aplicaciones del usuario.
+El acuerdo sigue siendo preparar todo y pedir un **OK aparte para publicar
+y activar**. El estado vigente está en [docs/TRASPASO.md](docs/TRASPASO.md).
+
 ## 7/12: nodo 5.1.5 y ZSilent 5.1.7 publicados; el faucet paga a direcciones de exchange
 
 - **ZSilent 5.1.7 PUBLICADA e INSTALADA** (zsilent-core `v5.1.7` = `60b86bb`,

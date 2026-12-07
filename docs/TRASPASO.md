@@ -31,13 +31,19 @@ tres repos y los papers 2.8 generados. Codex completó la revisión:
 - Windows: ZIP 5.1.6 armado y verificado; sincronización acotada a 2 bloques
   en datos temporales y checkpoint real aceptado.
 
-**En ejecución al cerrar esta etapa:** Linux en VPS2, unidad
-`zoka-516-codex-build`, registro `/root/zoka-516-codex-build.log`, salida
-`/root/zoka-516-codex-artifacts`. Compila en Debian 11 aislado con límite de
-2 CPU y 5 GiB; no toca la semilla. Falta recuperar y verificar esos artefactos,
-firmar el conjunto del nodo y completar el registro de hashes. Los primeros
-intentos fallaron por CRLF y por faltar `examples/`; corregidos, la compilación
-vigente ya pasó esas etapas. WSL dio timeout al arrancar; se usó el VPS.
+- Linux: compilado en el Debian 11 aislado del VPS2 (unidad
+  `zoka-516-codex-build-cached`, ya terminada), glibc 2.30, checkpoint vivo
+  aceptado y dos bloques iguales a Windows. Artefactos traídos a
+  `target/cli-miner/5.1.6/`.
+
+**Cierre de Claude (7/12, tarde):** revisó lo de Codex y completó lo que
+faltaba. Bitnex `6fe27a7`: la conciliación marcaba como problema los
+depósitos de Zoka finales con menos de 20 confirmaciones. Release del nodo:
+`target/cli-miner/5.1.6/publish/` con `SHA256SUMS.txt` común firmado y
+verificado (antes solo había sumas del ZIP, sin firma). Cuerpo de la release
+con el enlace a `main`. En el VPS2 quedaban montados `/dev` y las fuentes
+dentro del chroot; se desmontaron. **No queda nada en ejecución; falta solo
+el OK del usuario para publicar y activar** (pasos en la nota de la release).
 
 Detalle: [RELEASE-NODO-5.1.6.md](RELEASE-NODO-5.1.6.md).
 Respaldo de los cambios encontrados: `target/cierre-checkpoints-2026-12-07/`.

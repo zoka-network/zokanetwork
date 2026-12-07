@@ -11,8 +11,9 @@ cadena y el consenso no cambian.
 - **La autoridad de 2 de 3 firma cada bloque que ya tiene 3 encima**, en vez
   de los múltiplos de 30 que quedaban 6 por debajo de la punta
   (`COSIGNED_SIGN_INTERVAL = 1`, `COSIGNED_CONFIRMATIONS = 3`). Un pago queda
-  `finalized` con 4 confirmaciones, unos 6 minutos después de su primer
-  bloque. Antes requería entre 7 y 36 confirmaciones: de 12 a 70 minutos después
+  `finalized` con 4 confirmaciones si al menos dos autoridades actualizadas
+  coinciden y están conectadas: unos 6 minutos después de su primer bloque.
+  Antes requería entre 7 y 36 confirmaciones: de 12 a 70 minutos después
   de minarse, unos 41 de promedio. Es una estimación, no un plazo máximo.
 - **Cada nodo guarda menos checkpoints:** el vigente y, por altura, los de las
   alturas múltiplos de 30. Con uno por bloque, guardarlos todos sumaría unos
@@ -53,7 +54,6 @@ checkpoint. La interfaz muestra el criterio real y el número de confirmaciones
 real; las transferencias en cola también esperan. El riesgo de operar antes
 de finalidad para el exchange y las contrapartes está explicado en la guía.
 
-
 ## Revisión y validación de Codex (7/12)
 
 Código del nodo: `df07409` en `firma-cada-bloque`. Cambios encontrados y
@@ -84,6 +84,19 @@ lógica probada coincide con la fuente de los ejecutables. Los manifests y
 los tres archivos Rust modificados coinciden por SHA-256 entre Windows y
 el archivo de fuentes enviado a Linux.
 
+Linux se construye en el entorno Debian 11 del VPS2, aislado del nodo en
+servicio. WSL no pudo arrancar. Se reutilizan las bibliotecas estáticas de
+RocksDB 8.1.1 y Snappy del mismo entorno: los bindings nuevos y anteriores
+coinciden byte por byte. Los hashes y la comparación quedan en
+`linux-native-cache.log`; no es una compilación desde un caché vacío.
+La recompilación inicial de C++ se detuvo deliberadamente para usar ese
+caché verificado. La compilación terminó (11 min 29 s); el binario pide
+glibc 2.30 y, en una carpeta temporal del VPS2, aceptó el checkpoint vivo
+18.420 e importó dos bloques iguales a los de Windows
+(`linux-candidate-checks.log`). Al revisar el trabajo de Codex quedaban dos
+montajes del chroot (`/dev` y las fuentes); se desmontaron, sin procesos
+que los usaran y con la semilla del VPS2 activa.
+
 Bitnex: `82731a8` en `classic-catalog`, encima de `3c17ed2`. Incluye la
 corrección local previa de identificadores de depósito de 128 caracteres y
 su migración 0037. La acreditación a una confirmación no equivale a finalidad;
@@ -93,7 +106,61 @@ confirmación de una intención creada antes, retiro en cola y crédito único.
 No se migró ni se reinició la base/servidor de uso del usuario; aplicar las
 migraciones pendientes y reiniciar Bitnex al activar esta versión.
 
+Corrección posterior, `6fe27a7`: la conciliación diaria de depósitos marcaba
+como problema todo depósito de Zoka confirmado con menos de 20
+confirmaciones. Con la finalidad por checkpoint eso es lo normal (4 con la
+5.1.6), así que para Zoka la conciliación ya no compara confirmaciones: solo
+exige un asiento contable por depósito acreditado o confirmado. Las demás
+monedas siguen exigiendo sus confirmaciones. La prueba del checkpoint ahora
+corre también la conciliación; pruebas de Zoka (10) y del libro (20)
+aprobadas, tipos aprobados.
+
 Web: `8bd5244`. Explorador: `32c8192`. Papers 2.8: PDF de 19 y 6 páginas,
 texto extraído verificado, rótulos de descarga actualizados. Todo en ramas,
 sin despliegue. Registros y respaldo inicial en
 `target/cierre-checkpoints-2026-12-07/`.
+
+## Paquetes locales
+
+| Archivo | SHA-256 |
+| --- | --- |
+| `zoka-cli-miner-5.1.6-windows-x64.zip` | `667d5e4677843f890cf8f278b186b4572b9e1edcf01cf52cf092dea504e87d78` |
+| `zoka.exe` 5.1.6 | `401cac94f152cd3a66f91a34a1fcaf2c8ee6b66d60663d31b6458039f27998bc` |
+| `zokahd.exe` 5.1.6 | `90f35d32670116707528531eef5607b76b3869ded84d0f443ed04bcba915547f` |
+| `zoka-5.1.6-linux-x64` | `c28c81292775d5694db81a4f5f6ace529de99aaa054b732524ccaa1915180d1f` |
+| `zoka-cli-miner-5.1.6-linux-x64.tar.gz` | `09807e46cda0fc95b0489d33fe956631e0334fcf82dfe877803859db70d69c77` |
+| `ZSilent-Core-5.1.8.msi` | `b5bf42109bc2e688f42505cd79d63817d5336897392c6819382c0c2346fc6fd6` |
+
+Nodo/minero: `target/cli-miner/5.1.6/`. Los tres archivos de la release del
+nodo, con un `SHA256SUMS.txt` común firmado (`.sig`) y verificado con
+`zoka release verify`, están en `target/cli-miner/5.1.6/publish/`; el
+`SHA256SUMS.txt` suelto de la carpeta de arriba solo cubre el ZIP y no se
+sube. MSI, sumas y firma:
+`target/cierre-checkpoints-2026-12-07/zsilent-5.1.8/publish/`.
+MSI extraído con instalación administrativa en una carpeta temporal (no
+instalado en la PC); sus `zoka.exe`, `zokahd.exe` y `tor.exe` coinciden con
+los binarios comprobados. Firma híbrida del MSI verificada con
+`zoka release verify`; huella de la clave de releases `61c2afa5…`.
+
+## Activación pendiente del OK
+
+1. Integrar las ramas y publicar las releases del nodo 5.1.6 y ZSilent 5.1.8
+   con sus archivos firmados. Los cuerpos en inglés están preparados en
+   `target/cierre-checkpoints-2026-12-07/*-release-body.md`.
+2. Actualizar los dos VPS con `scripts/vps-actualizar-binario.ps1 -Binary
+   target/cli-miner/5.1.6/zoka-5.1.6-linux-x64 -Version 5.1.6`. El script
+   conserva el ejecutable anterior y comprueba que vuelvan como autoridad.
+3. Instalar ZSilent 5.1.8 cuando el usuario autorice la instalación y el
+   cierre de su aplicación. Volver a abrirla con `explorer.exe`.
+4. Verificar checkpoints sucesivos con dos firmas, progreso de la cadena y
+   sincronización. Esto comprueba la cadencia real: no reemplazarlo por mirar
+   solamente la versión del ejecutable o esperar seis minutos.
+5. Publicar zoka.network y ZokaScan después de que las descargas existan y
+   la cadencia nueva esté activa; comprobar hashes y enlaces públicos.
+6. Activar Bitnex local: aplicar las migraciones pendientes con el servidor
+   cerrado y reiniciarlo. La validación de envíos con fondos del usuario la
+   hace él. No se preparó ni se envió un anuncio de Discord.
+
+Volver a binarios anteriores no requiere reiniciar la cadena ni borrar
+datos. La cadencia vuelve a depender de las alturas que esos firmantes
+compartan. Los checkpoints ya aceptados se conservan.
