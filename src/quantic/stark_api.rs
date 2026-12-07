@@ -157,6 +157,18 @@ impl NodeState {
         .map_err(|e| e.to_string())
     }
 
+    /// Whether this node at `height` is in step with the network: some session
+    /// and no outbound peer more than a couple of blocks ahead
+    /// ([`Peers::ready_to_mine`]). What a miner needs before it gets work, and
+    /// an exchange's wallet before it trusts its balance. Regtest, the local
+    /// tests' chain, runs alone on purpose.
+    pub fn in_step(&self, height: u64) -> Result<(), String> {
+        if self.profile == Profile::REGTEST {
+            return Ok(());
+        }
+        self.peers.ready_to_mine(height)
+    }
+
     /// The latest accepted checkpoint. Hold `gate`.
     pub fn latest_checkpoint(&self) -> Result<Option<SignedCheckpoint>, String> {
         checkpoint_authority::latest_signed_checkpoint(&self.storage).map_err(|e| e.to_string())
@@ -813,13 +825,19 @@ async fn status(
         let published = stark_directory::local(&state.storage, state.profile.network)
             .map_err(directory_error)?
             .len();
+        let height = u64::from(ledger.height);
+        // How far the network is, as its peers tell: an exchange's wallet
+        // trusts its balance only while its node is in step.
+        let peers = state.peers.status();
+        let network_height = peers["best_height"].as_u64().unwrap_or(0).max(height);
         json_response(StatusCode::OK, &serde_json::json!({
             "chain_id":state.profile.chain_id,"pool_version":2,"height":ledger.height,"hash":tip.header.hash,
+            "network_height":network_height,"in_step":state.in_step(height).is_ok(),
             "tip_timestamp":tip.header.timestamp,
             "issued_atoms":ledger.issued,"notes":ledger.notes,"mempool_transactions":count,
             "pow_algorithm":state.profile.pow_algorithm(),"xmrig_compatible":state.profile.xmrig_compatible(),
             "max_transaction_bytes":MAX_TRANSACTION_BYTES,"max_block_request_bytes":MAX_BLOCK_REQUEST_BYTES,
-            "stratum":super::stratum::status(),"peers":state.peers.status(),
+            "stratum":super::stratum::status(),"peers":peers,
             "checkpoint":checkpoint,"checkpoint_authority":state.authority.is_some(),
             "directory":{"addresses":addresses,"published_here":published},
         }))
@@ -1845,6 +1863,8 @@ mod tests {
         let info = json(response).await;
         assert_eq!(info["chain_id"], CHAIN);
         assert_eq!(info["height"], 0);
+        // Regtest runs alone on purpose; elsewhere a node with no peer is not.
+        assert_eq!((info["in_step"].as_bool(), info["network_height"].as_u64()), (Some(true), Some(0)));
         assert_eq!(info["pow_algorithm"], "zoka-cpu-fallback-v1");
         assert_eq!(info["xmrig_compatible"], false);
         assert_eq!(get(&app, "/blocks/1").await.status(), StatusCode::NOT_FOUND);
