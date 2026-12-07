@@ -51,7 +51,7 @@ use super::{
 };
 use crate::economics::{format_zka_amount, parse_zka_amount};
 
-const USAGE: &str = "usage: zoka quantic-pq-wallet <new|generate-phrase|restore|address|addresses|new-address|publish-address|integrated-address|parse-address|list|balance|history|estimate-fee|send|show-phrase|show-view-key|change-password|backup|import-backup> --network testnet|regtest --dir DIR [--name WALLET | --address ITS_ADDRESS] [--password-env VAR | --password-stdin] [--api http://127.0.0.1:9140] [history: --limit N] [show-view-key: --incoming] [restore: --phrase-env VAR or the phrase on stdin] [estimate-fee and send: --amount ZKA] [send: --to FULL_SHORT_OR_INTEGRATED [--memo TEXT]] [integrated-address: --tag N] [parse-address: --address TEXT] [change-password: --new-password-env VAR] [backup: --out FILE] [import-backup: --file FILE] [--json]";
+const USAGE: &str = "usage: zoka quantic-pq-wallet <new|generate-phrase|restore|address|addresses|new-address|publish-address|integrated-address|parse-address|list|balance|history|estimate-fee|send|show-phrase|show-view-key|change-password|backup|import-backup> --network testnet|regtest --dir DIR [--name WALLET | --address ITS_ADDRESS] [--password-env VAR | --password-file FILE | --password-stdin] [--api http://127.0.0.1:9140] [history: --limit N] [show-view-key: --incoming] [restore: --phrase-env VAR or the phrase on stdin] [estimate-fee and send: --amount ZKA] [send: --to FULL_SHORT_OR_INTEGRATED [--memo TEXT]] [integrated-address: --tag N] [parse-address: --address TEXT] [change-password: --new-password-env VAR] [backup: --out FILE] [import-backup: --file FILE] [--json]";
 const DEFAULT_API: &str = "http://127.0.0.1:9140";
 const MAX_API_REPLY: usize = 1024 * 1024;
 const MAX_NAME: usize = 64;
@@ -143,6 +143,8 @@ impl Store {
 fn password(args: &[String]) -> Result<Option<Zeroizing<String>>, String> {
     let value = if let Some(variable) = option(args, "--password-env") {
         Zeroizing::new(std::env::var(variable).map_err(|_| format!("{variable} is not set"))?)
+    } else if let Some(path) = option(args, "--password-file") {
+        secret_file(Path::new(path), "the password")?
     } else if flag(args, "--password-stdin") {
         stark_cli::secret_line("password")?
     } else if let Some(given) = option(args, "--password") {
@@ -157,8 +159,22 @@ fn password(args: &[String]) -> Result<Option<Zeroizing<String>>, String> {
 }
 
 fn required_password(args: &[String]) -> Result<Zeroizing<String>, String> {
-    password(args)?
-        .ok_or_else(|| "this action needs the wallet password (--password-env VAR)".into())
+    password(args)?.ok_or_else(|| {
+        "this action needs the wallet password (--password-env VAR or --password-file FILE)".into()
+    })
+}
+
+/// A secret kept in a file (`--password-file`, `--rpc-token-file`): its
+/// text without the line end an editor leaves. Protecting the file, readable
+/// only by the account that runs the wallet, is the operator's part.
+pub(crate) fn secret_file(path: &Path, what: &str) -> Result<Zeroizing<String>, String> {
+    let text = Zeroizing::new(
+        fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {what} from {}: {e}", path.display()))?,
+    );
+    let line = text.strip_suffix('\n').unwrap_or(&text);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    Ok(Zeroizing::new(line.to_string()))
 }
 
 fn short_of(address: &str, profile: Profile) -> String {

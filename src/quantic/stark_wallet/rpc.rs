@@ -5,15 +5,24 @@
 //! exchange (`--api`) y atiende JSON-RPC 2.0 por HTTP en `--rpc-bind`
 //! (127.0.0.1:18090 por defecto; otra interfaz solo con `--allow-remote`).
 //! Cada pedido lleva `Authorization: Bearer <token>`; el token sale de la
-//! variable que nombra `--rpc-token-env` y tiene 32 caracteres o más.
+//! variable que nombra `--rpc-token-env` o del archivo `--rpc-token-file`, y
+//! tiene 32 caracteres o más.
 //!
 //! Depósitos: cada cliente recibe una dirección integrada
 //! (`make_integrated_address`), y `get_deposits` da cada nota recibida con su
 //! código, sus confirmaciones y si un checkpoint ya la fijó. Retiros:
 //! `transfer` con un `request_id` del exchange; repetirlo devuelve el mismo
-//! retiro en vez de pagar dos veces. Los montos van en átomos (1 ZKA =
-//! 1.000.000), como enteros; los códigos de cliente, como texto, porque pasan
-//! de 2^53 y JavaScript los redondearía.
+//! retiro en vez de pagar dos veces. `consolidate` junta las notas más chicas:
+//! un pago gasta ocho como mucho. Los montos van en átomos (1 ZKA =
+//! 1.000.000), como enteros, exactos también en JavaScript (todo el ZKA que
+//! va a existir son 2,3·10^13 átomos, menos de 2^53), y cada uno además como
+//! texto decimal en ZKA (`amount_zka`); los códigos de cliente, como texto,
+//! porque pasan de 2^53 y JavaScript los redondearía.
+//!
+//! `synced` (y lo que pide estar al día, como `transfer`) exige además que el
+//! nodo vaya al paso de la red: que tenga pares y ninguno esté más de dos
+//! bloques adelante. Una billetera al día con un nodo atrasado mostraría
+//! saldos viejos.
 //!
 //! La billetera queda bloqueada mientras el servidor corre: la CLI no la
 //! puede usar a la vez.
@@ -40,12 +49,23 @@ use serde_json::{json, Value};
 use zeroize::Zeroizing;
 
 use super::{
-    api_json, api_ok, blocking, error, flag, option, parse_address, required, required_password,
-    resolve, stark_cli, Address, IntegratedAddress, Light, Profile, Store, DEFAULT_API,
+    api_bytes, api_json, api_ok, blocking, error, flag, option, parse_address, password, required,
+    required_password, resolve, secret_file, stark_cli, Address, IntegratedAddress, Light, Profile,
+    ShortAddress, Store, DEFAULT_API,
 };
-use crate::quantic::stark::protocol::integrated::tag_memo;
+use crate::quantic::{
+    stark::protocol::{
+        integrated::{memo_tag, tag_memo},
+        ledger::ATOMS,
+        model::MAX_INPUTS,
+        scan::{IncomingViewer, ScanPage, MAX_SCAN_BLOCKS, MAX_SCAN_PAGE_BYTES},
+        wallet::IncomingViewKey,
+    },
+    stark_peers::MINING_SYNC_SLACK,
+};
 
-pub const USAGE: &str = "usage: zoka quantic-pq-wallet-rpc --network testnet|regtest --dir DIR [--name WALLET] --password-env VAR --rpc-token-env VAR [--api http://127.0.0.1:9140] [--rpc-bind 127.0.0.1:18090] [--allow-remote]";
+pub const USAGE: &str = "usage: zoka quantic-pq-wallet-rpc --network testnet|regtest (--dir DIR [--name WALLET] --password-env VAR|--password-file FILE | --view-key-env VAR|--view-key-file FILE) --rpc-token-env VAR|--rpc-token-file FILE [--api http://127.0.0.1:9140] [--rpc-bind 127.0.0.1:18090] [--allow-remote]
+  With an incoming view key (zoka quantic-pq-wallet show-view-key --incoming) instead of a wallet, the server watches deposits only: it holds no spending key and cannot pay.";
 const DEFAULT_BIND: &str = "127.0.0.1:18090";
 const MIN_TOKEN_CHARS: usize = 32;
 const SYNC_EVERY: Duration = Duration::from_secs(10);
@@ -64,6 +84,19 @@ const NOT_ENOUGH: i64 = -32002;
 const BAD_ADDRESS: i64 = -32003;
 const REQUEST_REUSED: i64 = -32004;
 const NODE_REFUSED: i64 = -32005;
+/// What was asked for does not exist (a `request_id` never used): not a
+/// malformed request, which stays -32602.
+const NOT_FOUND: i64 = -32006;
+/// A watch-only server (an incoming view key, no spending key) was asked to
+/// pay or for what only a spending wallet knows.
+const WATCH_ONLY: i64 = -32007;
+
+/// Blocks below the tip a watch-only server reads again at each sync when no
+/// checkpoint is closer: a node that moved to another branch serves other
+/// blocks there, and nodes never reorganise below a checkpoint.
+const WATCH_REREAD: u32 = 100;
+/// Pages a watch-only server reads per sync, like the light wallet.
+const WATCH_PAGE_BUDGET: usize = 400;
 
 type RpcResult = Result<Value, (i64, String)>;
 
@@ -84,12 +117,44 @@ struct Withdrawal {
     reason: Option<String>,
 }
 
+/// Lo que el nodo dice de la red en su `GET /status`, leído en cada sync.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NodeView {
+    /// Su propia altura.
+    height: Option<u64>,
+    /// La punta más alta que informan sus pares (la suya si ninguna es mayor).
+    network_height: Option<u64>,
+    /// `Some(false)` mientras está atrasado o sin pares; `None` si no lo dice.
+    in_step: Option<bool>,
+}
+
+/// Un nodo desde la 5.1.5 dice `in_step` y `network_height`; uno anterior da
+/// la punta de sus pares (`peers.best_height`), que se juzga igual que en el
+/// nodo: con alguna sesión y nadie más de [`MINING_SYNC_SLACK`] adelante.
+fn node_view(status: &Value) -> NodeView {
+    let height = status["height"].as_u64();
+    let peers = &status["peers"];
+    let best = peers["best_height"].as_u64();
+    let network_height = status["network_height"].as_u64().or_else(|| Some(height?.max(best?)));
+    let in_step = status["in_step"].as_bool().or_else(|| {
+        let (height, best) = (height?, best?);
+        let sessions = peers["outbound"].as_u64()? + peers["inbound"].as_u64()?;
+        Some(sessions > 0 && best <= height.saturating_add(MINING_SYNC_SLACK))
+    });
+    NodeView {
+        height,
+        network_height,
+        in_step,
+    }
+}
+
 /// La billetera abierta, lo que el servidor sabe del nodo y los retiros.
 pub(crate) struct Wallet {
     light: Light,
     profile: Profile,
     api: String,
     lag: Option<String>,
+    node: NodeView,
     withdrawals_path: PathBuf,
     withdrawals: BTreeMap<String, Withdrawal>,
     /// Mientras exista, la CLI no puede abrir la misma billetera.
@@ -167,6 +232,7 @@ impl Wallet {
             profile: store.profile,
             api,
             lag: None,
+            node: NodeView::default(),
             withdrawals_path,
             withdrawals,
             _lock: lock,
@@ -182,7 +248,9 @@ impl Wallet {
         if self.lag.is_none() {
             // El nodo es el del exchange, que ya verificó las firmas del
             // checkpoint: la billetera solo comprueba que leyó ese bloque.
+            // Si /status no contesta (un nodo ocupado), queda lo leído antes.
             if let Ok((200, status)) = api_json(&self.api, "GET", "/status", None, Duration::from_secs(20)) {
+                self.node = node_view(&status);
                 let height = status["checkpoint"]["height"].as_u64().unwrap_or(0);
                 let hash = status["checkpoint"]["block_hash"].as_str().unwrap_or_default();
                 if let (Ok(height), false) = (u32::try_from(height), hash.is_empty()) {
@@ -213,6 +281,17 @@ impl Wallet {
         if !self.light.wallet.in_sync() {
             return Err((NOT_SYNCED, "the wallet is still reading the chain".into()));
         }
+        if self.node.in_step == Some(false) {
+            return Err((
+                NOT_SYNCED,
+                match (self.node.height, self.node.network_height) {
+                    (Some(height), Some(network)) if network > height => format!(
+                        "the node is behind the network (block {height} of {network}): wait until it catches up"
+                    ),
+                    _ => "the node is not in step with the network yet (no peers, or still checking their height)".into(),
+                },
+            ));
+        }
         Ok(())
     }
 
@@ -229,24 +308,11 @@ impl Wallet {
                 Ok(json!({"address":self.short()?,"full_address":full.encode().map_err(internal)?}))
             }
             "make_integrated_address" => {
-                let tag = match u64_param(params, "tag")? {
-                    Some(tag) => tag,
-                    None => rand::rngs::OsRng.next_u64(),
-                };
                 let short = self.light.accounts[0].address().short_address().map_err(internal)?;
-                Ok(json!({"integrated_address":IntegratedAddress::new(short, tag).encode(),
-                    "tag":tag.to_string(),"address":short.encode()}))
+                integrated_address(short, params)
             }
-            "split_integrated_address" => {
-                let text = required_str(params, "integrated_address")?;
-                let integrated = IntegratedAddress::decode(text.trim(), self.profile.network)
-                    .map_err(|_| (BAD_ADDRESS, "not an integrated address of this network".to_string()))?;
-                Ok(json!({"address":integrated.short.encode(),"tag":integrated.tag.to_string()}))
-            }
-            "validate_address" => {
-                let text = required_str(params, "address")?;
-                Ok(parse_address(text, self.profile).unwrap_or_else(|| json!({"valid":false})))
-            }
+            "split_integrated_address" => split_integrated(self.profile, params),
+            "validate_address" => validate(self.profile, params),
             "get_deposits" => self.deposits(params),
             "get_transfer_by_txid" => self.by_txid(params),
             "estimate_fee" => {
@@ -259,12 +325,13 @@ impl Wallet {
                 })
             }
             "transfer" => self.transfer(params),
+            "consolidate" => self.consolidate(params),
             "get_withdrawal" => {
                 let id = required_str(params, "request_id")?;
                 let found = self
                     .withdrawals
                     .get(id)
-                    .ok_or_else(|| invalid(format!("no withdrawal with request_id {id}")))?;
+                    .ok_or_else(|| (NOT_FOUND, format!("no withdrawal with request_id {id}")))?;
                 Ok(self.withdrawal_status(id, found))
             }
             "get_withdrawals" => Ok(json!({"withdrawals":self
@@ -278,9 +345,13 @@ impl Wallet {
 
     fn info(&self) -> Value {
         let wallet = &self.light.wallet;
+        let ready = self.ready();
         json!({
-            "network":self.profile.chain_id,"wallet_height":wallet.height(),"node_tip":wallet.tip(),
-            "synced":self.lag.is_none() && wallet.in_sync(),"lag":self.lag,
+            "network":self.profile.chain_id,"watch_only":false,
+            "wallet_height":wallet.height(),"node_tip":wallet.tip(),
+            "network_height":self.node.network_height,"node_in_step":self.node.in_step,
+            "synced":ready.is_ok(),"not_synced_reason":ready.err().map(|(_, reason)| reason),
+            "lag":self.lag,
             "checkpoint_height":wallet.verified(),"version":env!("CARGO_PKG_VERSION"),
         })
     }
@@ -458,21 +529,347 @@ impl Wallet {
         }
         Ok(self.withdrawal_status(id, &record))
     }
+
+    /// Junta las notas más chicas en una: un pago de la billetera a sí misma
+    /// con hasta `max_inputs` (2 a 8, 8 si no se dice) notas que ningún pago
+    /// pendiente tiene, de la más chica a la más grande. Un retiro gasta ocho
+    /// notas como mucho, las más grandes, así que una billetera llena de
+    /// depósitos chicos paga más de una vez después de juntarlos
+    /// (`get_balance`: `max_sendable_atoms` contra `spendable_atoms`). Cada
+    /// llamada arma un pago con otras notas; el resultado no es un depósito.
+    fn consolidate(&mut self, params: &Value) -> RpcResult {
+        let at_most = u64_param(params, "max_inputs")?.unwrap_or(MAX_INPUTS as u64);
+        if !(2..=MAX_INPUTS as u64).contains(&at_most) {
+            return Err(invalid(format!("max_inputs: 2 to {MAX_INPUTS}")));
+        }
+        self.ready()?;
+        let Some(plan) = self
+            .light
+            .wallet
+            .plan_merge(&self.light.accounts, at_most as usize)
+            .map_err(|e| (NOT_ENOUGH, e.to_string()))?
+        else {
+            return Ok(json!({"merged":false,"reason":"fewer than two notes to merge"}));
+        };
+        let (inputs, amount, fee) = (plan.inputs.len(), plan.amount(), plan.fee);
+        let tx = plan.prove_for(&self.light.accounts).map_err(internal)?;
+        self.light.wallet.reserve(&tx).map_err(internal)?;
+        self.light.save().map_err(internal)?;
+        let txid = hex::encode(tx.txid());
+        let bytes = tx.encode().map_err(internal)?;
+        let sent = api_json(
+            &self.api,
+            "POST",
+            "/transactions",
+            Some(("application/octet-stream", &bytes)),
+            Duration::from_secs(120),
+        );
+        let (status, reason) = match sent {
+            Ok((status, _)) if (200..300).contains(&status) => ("pending", None),
+            Ok((status, reply)) => {
+                // The node refused it: its notes are free again.
+                self.light.wallet.release_txid(&tx.txid());
+                self.light.save().map_err(internal)?;
+                let reason = match api_ok(status, reply) {
+                    Err(reason) => reason,
+                    Ok(_) => format!("HTTP {status}"),
+                };
+                return Err((NODE_REFUSED, format!("the node refused the merge: {reason}")));
+            }
+            // Not known whether it left: its notes stay held until it is
+            // mined or expires, as with a withdrawal.
+            Err(reason) => ("unknown", Some(reason)),
+        };
+        Ok(json!({
+            "merged":true,"txid":txid,"inputs":inputs,"amount_atoms":amount,"fee_atoms":fee,
+            "status":status,"reason":reason,
+        }))
+    }
+}
+
+/// Una dirección de depósito para un cliente: la dirección corta de la
+/// billetera y su código (`tag`, o uno al azar).
+fn integrated_address(short: ShortAddress, params: &Value) -> RpcResult {
+    let tag = match u64_param(params, "tag")? {
+        Some(tag) => tag,
+        None => rand::rngs::OsRng.next_u64(),
+    };
+    Ok(json!({"integrated_address":IntegratedAddress::new(short, tag).encode(),
+        "tag":tag.to_string(),"address":short.encode()}))
+}
+
+fn split_integrated(profile: Profile, params: &Value) -> RpcResult {
+    let text = required_str(params, "integrated_address")?;
+    let integrated = IntegratedAddress::decode(text.trim(), profile.network)
+        .map_err(|_| (BAD_ADDRESS, "not an integrated address of this network".to_string()))?;
+    Ok(json!({"address":integrated.short.encode(),"tag":integrated.tag.to_string()}))
+}
+
+fn validate(profile: Profile, params: &Value) -> RpcResult {
+    let text = required_str(params, "address")?;
+    Ok(parse_address(text, profile).unwrap_or_else(|| json!({"valid":false})))
+}
+
+/// Un servidor que solo ve depósitos: la clave de vista de entrada de la
+/// billetera del exchange, sin clave de gasto ni contraseña. Da las mismas
+/// direcciones de depósito y los mismos depósitos (con el mismo
+/// `deposit_id`) que el servidor de la billetera, pero no puede pagar ni
+/// sabe qué se gastó. Lee la cadena desde el principio al arrancar y no
+/// guarda nada en disco.
+pub(crate) struct Watcher {
+    viewer: IncomingViewer,
+    profile: Profile,
+    api: String,
+    short: ShortAddress,
+    full: String,
+    node: NodeView,
+    checkpoint: u32,
+    lag: Option<String>,
+}
+
+impl Watcher {
+    fn open(profile: Profile, key: &str, api: String) -> Result<Self, String> {
+        let key = IncomingViewKey::decode(key.trim(), profile.network).map_err(|_| {
+            "not an incoming view key of this network: zoka quantic-pq-wallet show-view-key --incoming gives it"
+                .to_string()
+        })?;
+        let address = key.address();
+        let mut opened = Self {
+            short: address.short_address().map_err(error)?,
+            full: address.encode().map_err(error)?,
+            viewer: IncomingViewer::new(key),
+            profile,
+            api,
+            node: NodeView::default(),
+            checkpoint: 0,
+            lag: None,
+        };
+        opened.sync();
+        Ok(opened)
+    }
+
+    fn height(&self) -> u32 {
+        self.viewer.next().saturating_sub(1)
+    }
+
+    fn sync(&mut self) {
+        self.lag = self.read();
+    }
+
+    /// El estado del nodo y los bloques nuevos. Sobre el último checkpoint
+    /// (o los últimos [`WATCH_REREAD`] bloques) vuelve a leer en cada vuelta:
+    /// un nodo que cambió de rama sirve ahí otros bloques.
+    fn read(&mut self) -> Option<String> {
+        let status = match api_json(&self.api, "GET", "/status", None, Duration::from_secs(20)) {
+            Ok((200, status)) => status,
+            Ok((code, _)) => return Some(format!("the node's status answered HTTP {code}")),
+            Err(reason) => return Some(reason),
+        };
+        if status["chain_id"].as_str() != Some(self.profile.chain_id) {
+            return Some("the node at --api runs another chain".into());
+        }
+        self.node = node_view(&status);
+        self.checkpoint = status["checkpoint"]["height"]
+            .as_u64()
+            .and_then(|h| u32::try_from(h).ok())
+            .unwrap_or(0);
+        let Some(tip) = self.node.height.and_then(|h| u32::try_from(h).ok()) else {
+            return Some("the node did not say its height".into());
+        };
+        let settled = self.checkpoint.max(tip.saturating_sub(WATCH_REREAD)).min(tip);
+        self.viewer.rewind(settled);
+        for _ in 0..WATCH_PAGE_BUDGET {
+            if self.viewer.next() > tip {
+                return None;
+            }
+            let path = format!("/scan?from={}&count={MAX_SCAN_BLOCKS}", self.viewer.next());
+            let bytes = match api_bytes(&self.api, &path, MAX_SCAN_PAGE_BYTES) {
+                Ok(bytes) => bytes,
+                Err(reason) => return Some(reason),
+            };
+            let Ok(page) = ScanPage::decode(&bytes) else {
+                return Some("the node sent an unreadable scan page".into());
+            };
+            let empty = page.blocks.is_empty();
+            if let Err(reason) = self.viewer.add_page(&page) {
+                return Some(format!("the node's scan page was refused: {reason}"));
+            }
+            if empty {
+                return None;
+            }
+        }
+        Some(format!("read up to block {} of {tip}", self.height()))
+    }
+
+    fn ready(&self) -> Result<(), (i64, String)> {
+        if let Some(lag) = &self.lag {
+            return Err((NOT_SYNCED, format!("the server is not in sync with its node: {lag}")));
+        }
+        if self.node.height.is_some_and(|tip| u64::from(self.height()) < tip) {
+            return Err((NOT_SYNCED, "the server is still reading the chain".into()));
+        }
+        if self.node.in_step == Some(false) {
+            return Err((
+                NOT_SYNCED,
+                match (self.node.height, self.node.network_height) {
+                    (Some(height), Some(network)) if network > height => format!(
+                        "the node is behind the network (block {height} of {network}): wait until it catches up"
+                    ),
+                    _ => "the node is not in step with the network yet (no peers, or still checking their height)".into(),
+                },
+            ));
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, method: &str, params: &Value) -> RpcResult {
+        match method {
+            "get_info" => {
+                let ready = self.ready();
+                Ok(json!({
+                    "network":self.profile.chain_id,"watch_only":true,
+                    "wallet_height":self.height(),"node_tip":self.node.height,
+                    "network_height":self.node.network_height,"node_in_step":self.node.in_step,
+                    "synced":ready.is_ok(),"not_synced_reason":ready.err().map(|(_, reason)| reason),
+                    "lag":self.lag,"checkpoint_height":self.checkpoint.min(self.height()),
+                    "version":env!("CARGO_PKG_VERSION"),
+                }))
+            }
+            "get_address" => Ok(json!({"address":self.short.encode(),"full_address":self.full})),
+            "make_integrated_address" => integrated_address(self.short, params),
+            "split_integrated_address" => split_integrated(self.profile, params),
+            "validate_address" => validate(self.profile, params),
+            "get_deposits" => {
+                let min = u64_param(params, "min_height")?.unwrap_or(0);
+                let max = u64_param(params, "max_height")?.unwrap_or(u64::MAX);
+                let tag = u64_param(params, "tag")?;
+                let coinbase = params["include_coinbase"].as_bool().unwrap_or(false);
+                let deposits: Vec<Value> = self
+                    .deposits()
+                    .into_iter()
+                    .filter(|(d, _)| coinbase || d["coinbase"] == false)
+                    .filter(|(d, _)| d["height"].as_u64().is_some_and(|h| (min..=max).contains(&h)))
+                    .filter(|(_, t)| tag.is_none() || *t == tag)
+                    .map(|(d, _)| d)
+                    .collect();
+                Ok(json!({"wallet_height":self.height(),"deposits":deposits}))
+            }
+            "get_transfer_by_txid" => {
+                let txid = required_str(params, "txid")?.trim().to_ascii_lowercase();
+                let deposits: Vec<Value> = self
+                    .deposits()
+                    .into_iter()
+                    .map(|(d, _)| d)
+                    .filter(|d| d["txid"] == txid.as_str())
+                    .collect();
+                Ok(json!({"txid":txid,"deposits":deposits,"withdrawal":null}))
+            }
+            "get_balance" | "estimate_fee" | "transfer" | "consolidate" | "get_withdrawal"
+            | "get_withdrawals" => Err((
+                WATCH_ONLY,
+                format!("{method}: this server watches deposits only; it holds no spending key"),
+            )),
+            _ => Err((METHOD_NOT_FOUND, format!("no method {method}"))),
+        }
+    }
+
+    /// Lo recibido que no es vuelto propio, como lo da la billetera:
+    /// `spent` es `null` porque una clave de entrada no ve los gastos.
+    fn deposits(&self) -> Vec<(Value, Option<u64>)> {
+        let height = self.height();
+        let settled = self.checkpoint.min(height);
+        self.viewer
+            .receipts()
+            .received
+            .into_iter()
+            .filter(|r| !r.change)
+            .map(|r| {
+                let tag = memo_tag(&r.memo);
+                let deposit = json!({
+                    "deposit_id":hex_digest(&r.commitment.0),"txid":hex::encode(r.txid),
+                    "height":r.height,"amount_atoms":r.value,"tag":tag.map(|t| t.to_string()),
+                    "confirmations":height.saturating_sub(r.height) + 1,
+                    "finalized":r.height <= settled,"coinbase":r.coinbase,"spent":null,
+                });
+                (deposit, tag)
+            })
+            .collect()
+    }
+}
+
+/// Lo que atiende el servidor: la billetera del exchange, o solo su clave de
+/// vista de entrada.
+pub(crate) enum Server {
+    Hot(Box<Wallet>),
+    Watch(Box<Watcher>),
+}
+
+impl From<Wallet> for Server {
+    fn from(wallet: Wallet) -> Self {
+        Self::Hot(Box::new(wallet))
+    }
+}
+
+impl From<Watcher> for Server {
+    fn from(watcher: Watcher) -> Self {
+        Self::Watch(Box::new(watcher))
+    }
+}
+
+impl Server {
+    fn call(&mut self, method: &str, params: &Value) -> RpcResult {
+        match self {
+            Self::Hot(wallet) => wallet.call(method, params),
+            Self::Watch(watcher) => watcher.call(method, params),
+        }
+    }
+
+    pub(crate) fn sync(&mut self) {
+        match self {
+            Self::Hot(wallet) => wallet.sync(),
+            Self::Watch(watcher) => watcher.sync(),
+        }
+    }
+}
+
+/// Cada `<nombre>_atoms` entero también como `<nombre>_zka`, texto decimal
+/// con los seis decimales de ZKA ("1.500000"): lo que una contabilidad en
+/// otro lenguaje lee sin coma flotante.
+fn with_zka(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (key, inner) in map {
+                let inner = with_zka(inner);
+                if let (Some(stem), Some(atoms)) = (key.strip_suffix("_atoms"), inner.as_u64()) {
+                    out.insert(format!("{stem}_zka"), Value::String(zka_text(atoms)));
+                }
+                out.insert(key, inner);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(with_zka).collect()),
+        other => other,
+    }
+}
+
+fn zka_text(atoms: u64) -> String {
+    format!("{}.{:06}", atoms / ATOMS, atoms % ATOMS)
 }
 
 /// Lo que comparten los pedidos y la lectura periódica.
 pub(crate) struct Shared {
-    pub(crate) wallet: Mutex<Wallet>,
+    pub(crate) wallet: Mutex<Server>,
     token: Zeroizing<String>,
 }
 
 impl Shared {
-    pub(crate) fn new(wallet: Wallet, token: Zeroizing<String>) -> Result<Self, String> {
+    pub(crate) fn new(server: impl Into<Server>, token: Zeroizing<String>) -> Result<Self, String> {
         if token.chars().count() < MIN_TOKEN_CHARS {
             return Err(format!("the RPC token needs {MIN_TOKEN_CHARS} characters or more"));
         }
         Ok(Self {
-            wallet: Mutex::new(wallet),
+            wallet: Mutex::new(server.into()),
             token,
         })
     }
@@ -517,7 +914,7 @@ fn one(shared: &Shared, request: &Value) -> Option<Value> {
         }
     };
     let result = match shared.wallet.lock() {
-        Ok(mut wallet) => wallet.call(method, &params),
+        Ok(mut wallet) => wallet.call(method, &params).map(with_zka),
         Err(_) => Err(internal("the wallet lock was poisoned: restart the server")),
     };
     id.map(|id| reply(&id, result))
@@ -586,10 +983,6 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let profile = Profile::named(required(args, "--network")?)?;
-    let store = Store {
-        dir: PathBuf::from(required(args, "--dir")?),
-        profile,
-    };
     let bind: SocketAddr = option(args, "--rpc-bind")
         .unwrap_or(DEFAULT_BIND)
         .parse()
@@ -599,22 +992,56 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             "{bind} is reachable from other machines: add --allow-remote if that is intended, behind a firewall"
         ));
     }
-    let variable = required(args, "--rpc-token-env")?;
-    let token = Zeroizing::new(
-        std::env::var(variable).map_err(|_| format!("{variable} is not set"))?,
-    );
-    let password = required_password(args)?;
-    let api = option(args, "--api").unwrap_or(DEFAULT_API).to_string();
-    let wallet = {
-        let args = args.to_vec();
-        blocking(move || Wallet::open(&store, &args, &password, api)).await?
+    let token = match (option(args, "--rpc-token-env"), option(args, "--rpc-token-file")) {
+        (Some(variable), None) => Zeroizing::new(
+            std::env::var(variable).map_err(|_| format!("{variable} is not set"))?,
+        ),
+        (None, Some(path)) => secret_file(Path::new(path), "the RPC token")?,
+        (Some(_), Some(_)) => {
+            return Err("give the RPC token one way: --rpc-token-env or --rpc-token-file".into())
+        }
+        (None, None) => {
+            return Err("the RPC token is required: --rpc-token-env VAR or --rpc-token-file FILE".into())
+        }
     };
-    let shared = Arc::new(Shared::new(wallet, token)?);
+    let api = option(args, "--api").unwrap_or(DEFAULT_API).to_string();
+    let view_key = match (option(args, "--view-key-env"), option(args, "--view-key-file")) {
+        (Some(variable), None) => Some(Zeroizing::new(
+            std::env::var(variable).map_err(|_| format!("{variable} is not set"))?,
+        )),
+        (None, Some(path)) => Some(secret_file(Path::new(path), "the view key")?),
+        (Some(_), Some(_)) => {
+            return Err("give the view key one way: --view-key-env or --view-key-file".into())
+        }
+        (None, None) => None,
+    };
+    let server: Server = match view_key {
+        Some(key) => {
+            if option(args, "--dir").is_some() || password(args)?.is_some() {
+                return Err("a watch-only server (--view-key-…) takes no wallet: no --dir and no password".into());
+            }
+            blocking(move || Watcher::open(profile, &key, api)).await?.into()
+        }
+        None => {
+            let store = Store {
+                dir: PathBuf::from(required(args, "--dir")?),
+                profile,
+            };
+            let password = required_password(args)?;
+            let args = args.to_vec();
+            blocking(move || Wallet::open(&store, &args, &password, api)).await?.into()
+        }
+    };
+    let watch_only = matches!(server, Server::Watch(_));
+    let shared = Arc::new(Shared::new(server, token)?);
     spawn_sync(shared.clone());
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .map_err(|e| format!("cannot listen on {bind}: {e}"))?;
-    println!("Zoka wallet JSON-RPC 2.0 listening on http://{bind}/json_rpc");
+    println!(
+        "Zoka wallet JSON-RPC 2.0{} listening on http://{bind}/json_rpc",
+        if watch_only { " (watch-only: deposits, no spending key)" } else { "" }
+    );
     axum::serve(listener, router(shared))
         .await
         .map_err(|e| e.to_string())
@@ -686,7 +1113,9 @@ mod tests {
             Address::decode(customer["address"].as_str().unwrap(), 3).unwrap();
         // Withdrawals go to its full address: it never published the short one.
         let customer_full = customer["address"].as_str().unwrap().to_string();
-        act("new", &args(dir.path(), &["--name", "exchange"])).await.unwrap();
+        let exchange = act("new", &args(dir.path(), &["--name", "exchange"])).await.unwrap();
+        let exchange_address =
+            Address::decode(exchange["address"].as_str().unwrap(), 3).unwrap();
 
         // The exchange's node: the premine and a block go to the customer.
         let storage = Arc::new(
@@ -738,6 +1167,9 @@ mod tests {
         let shared = Arc::new(Shared::new(wallet, Zeroizing::new(TOKEN.into())).unwrap());
         let info = call(&shared, "get_info", json!({}))["result"].clone();
         assert_eq!((info["synced"].as_bool(), info["wallet_height"].as_u64()), (Some(true), Some(2)), "{info}");
+        // Regtest runs alone on purpose: its node is in step with itself.
+        assert_eq!((info["node_in_step"].as_bool(), info["network_height"].as_u64()), (Some(true), Some(2)), "{info}");
+        assert!(info["not_synced_reason"].is_null(), "{info}");
 
         // A deposit address for customer 9007199254740993 (above 2^53).
         let made = call(&shared, "make_integrated_address", json!({"tag":"9007199254740993"}))["result"].clone();
@@ -771,6 +1203,7 @@ mod tests {
         assert_eq!(deposits.len(), 1, "{found}");
         assert_eq!(deposits[0]["tag"], "9007199254740993");
         assert_eq!(deposits[0]["amount_atoms"], 3 * ATOMS);
+        assert_eq!(deposits[0]["amount_zka"], "3.000000", "each amount also as decimal text");
         assert_eq!(deposits[0]["txid"], sent["txid"]);
         assert_eq!(deposits[0]["confirmations"], 1);
         assert_eq!(deposits[0]["coinbase"], false);
@@ -781,9 +1214,38 @@ mod tests {
         let by_txid = call(&shared, "get_transfer_by_txid", json!({"txid":sent["txid"]}))["result"].clone();
         assert_eq!(by_txid["deposits"].as_array().unwrap().len(), 1);
 
+        // Watch-only, with the exchange's incoming view key alone: the same
+        // deposit addresses and deposits, and no way to pay.
+        let viewed = act("show-view-key", &args(dir.path(), &["--name", "exchange", "--incoming"]))
+            .await
+            .unwrap();
+        let key = viewed["view_key"].as_str().unwrap().to_string();
+        let watcher = {
+            let api = api.clone();
+            blocking(move || Watcher::open(Profile::REGTEST, &key, api)).await.unwrap()
+        };
+        let watch = Arc::new(Shared::new(watcher, Zeroizing::new(TOKEN.into())).unwrap());
+        let info = call(&watch, "get_info", json!({}))["result"].clone();
+        assert_eq!((info["watch_only"].as_bool(), info["synced"].as_bool(), info["wallet_height"].as_u64()), (Some(true), Some(true), Some(3)), "{info}");
+        let made_again = call(&watch, "make_integrated_address", json!({"tag":"9007199254740993"}))["result"].clone();
+        assert_eq!(made_again["integrated_address"], integrated.as_str());
+        let seen = call(&watch, "get_deposits", json!({}))["result"].clone();
+        let seen = seen["deposits"].as_array().unwrap().clone();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        for field in ["deposit_id", "txid", "height", "amount_atoms", "amount_zka", "tag", "confirmations", "finalized", "coinbase"] {
+            assert_eq!(seen[0][field], deposits[0][field], "{field}");
+        }
+        assert!(seen[0]["spent"].is_null(), "an incoming key does not see spends");
+        assert_eq!(call(&watch, "get_deposits", json!({"tag":7}))["result"]["deposits"].as_array().unwrap().len(), 0);
+        assert_eq!(call(&watch, "get_transfer_by_txid", json!({"txid":sent["txid"]}))["result"]["deposits"].as_array().unwrap().len(), 1);
+        for method in ["transfer", "get_balance", "consolidate", "get_withdrawal", "estimate_fee"] {
+            assert_eq!(call(&watch, method, json!({}))["error"]["code"], WATCH_ONLY, "{method}");
+        }
+
         // A withdrawal back to the customer, asked twice: paid once.
         let balance = call(&shared, "get_balance", json!({}))["result"].clone();
         assert_eq!(balance["spendable_atoms"], 3 * ATOMS, "{balance}");
+        assert_eq!(balance["spendable_zka"], "3.000000", "{balance}");
         let withdrawal = json!({"request_id":"w-1","destination":customer_full,"amount_atoms":ATOMS});
         let first = {
             let (shared, withdrawal) = (shared.clone(), withdrawal.clone());
@@ -794,7 +1256,11 @@ mod tests {
         assert_eq!(first["fee_atoms"], conventional_fee(1, 2));
         let again = call(&shared, "transfer", withdrawal.clone())["result"].clone();
         assert_eq!(again["txid"], first["txid"], "the same request is the same withdrawal");
-        assert_eq!(shared.wallet.lock().unwrap().light.wallet.pendings().len(), 1);
+        let pendings = match &*shared.wallet.lock().unwrap() {
+            Server::Hot(wallet) => wallet.light.wallet.pendings().len(),
+            Server::Watch(_) => unreachable!("a hot wallet"),
+        };
+        assert_eq!(pendings, 1);
         let reused = call(
             &shared,
             "transfer",
@@ -819,6 +1285,66 @@ mod tests {
         let found = call(&shared, "get_deposits", json!({}))["result"].clone();
         assert_eq!(found["deposits"].as_array().unwrap().len(), 1, "{found}");
         assert_eq!(call(&shared, "no_such_method", json!({}))["error"]["code"], METHOD_NOT_FOUND);
+        let unknown = call(&shared, "get_withdrawal", json!({"request_id":"never-asked"}));
+        assert_eq!(unknown["error"]["code"], NOT_FOUND, "{unknown}");
+        assert_eq!(call(&shared, "get_withdrawal", json!({}))["error"]["code"], INVALID_PARAMS);
+
+        // One note left (the withdrawal's change): nothing to merge.
+        let alone = call(&shared, "consolidate", json!({}))["result"].clone();
+        assert_eq!(alone["merged"], false, "{alone}");
+        assert_eq!(call(&shared, "consolidate", json!({"max_inputs":9}))["error"]["code"], INVALID_PARAMS);
+        // Two coinbases of its own mature: three notes merge into one.
+        for _ in 0..4 {
+            stark_node::mine_once(&node, exchange_address.clone()).await.unwrap();
+        }
+        {
+            let shared = shared.clone();
+            blocking(move || {
+                sync(&shared);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        let before = call(&shared, "get_balance", json!({}))["result"].clone();
+        let merged = {
+            let shared = shared.clone();
+            blocking(move || Ok(call(&shared, "consolidate", json!({})))).await.unwrap()
+        };
+        let merged = merged["result"].clone();
+        assert_eq!((merged["merged"].as_bool(), merged["status"].as_str()), (Some(true), Some("pending")), "{merged}");
+        let inputs = merged["inputs"].as_u64().unwrap() as usize;
+        assert!(inputs >= 3, "{merged}");
+        assert_eq!(merged["fee_atoms"], conventional_fee(inputs, 2));
+        stark_node::mine_once(&node, customer_address.clone()).await.unwrap();
+        {
+            let shared = shared.clone();
+            blocking(move || {
+                sync(&shared);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        let after = call(&shared, "get_balance", json!({}))["result"].clone();
+        let total = |b: &Value| b["total_atoms"].as_u64().unwrap();
+        assert_eq!(total(&after), total(&before) - conventional_fee(inputs, 2), "{after}");
+        let found = call(&shared, "get_deposits", json!({}))["result"].clone();
+        assert_eq!(found["deposits"].as_array().unwrap().len(), 1, "a merge is not a deposit: {found}");
+        // Nor for the watch-only server, which sees no spends: the wallet
+        // marks the merged note as its own change.
+        {
+            let watch = watch.clone();
+            blocking(move || {
+                sync(&watch);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        }
+        let seen = call(&watch, "get_deposits", json!({}))["result"].clone();
+        assert_eq!(seen["wallet_height"], found["wallet_height"], "{seen}");
+        assert_eq!(seen["deposits"].as_array().unwrap().len(), 1, "{seen}");
 
         // Over HTTP: no token or a wrong one is refused; the right one answers.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -838,4 +1364,48 @@ mod tests {
         rpc_server.abort();
         api_server.abort();
     }
+
+    #[test]
+    fn a_wallet_is_synced_only_while_its_node_is_in_step_with_the_network() {
+        // 5.1.5 on: the node says it.
+        let behind = json!({"height":7072,"network_height":17960,"in_step":false,
+            "peers":{"outbound":2,"inbound":1,"best_height":17960}});
+        let view = node_view(&behind);
+        assert_eq!(view, NodeView { height: Some(7072), network_height: Some(17960), in_step: Some(false) });
+        let caught_up = json!({"height":17960,"network_height":17960,"in_step":true});
+        assert_eq!(node_view(&caught_up).in_step, Some(true));
+        // A 5.1.4 node: judged from its peers' best tip, with the same slack.
+        let old = |height: u64, best: u64, outbound: u64| json!({"height":height,
+            "peers":{"outbound":outbound,"inbound":0,"best_height":best}});
+        assert_eq!(node_view(&old(7072, 17960, 2)).in_step, Some(false));
+        assert_eq!(node_view(&old(17958, 17960, 2)).in_step, Some(true));
+        assert_eq!(node_view(&old(17960, 0, 0)).in_step, Some(false), "alone: not in step");
+        assert_eq!(node_view(&old(7072, 17960, 2)).network_height, Some(17960));
+        // A node that says nothing about its peers: unknown, as before.
+        assert_eq!(node_view(&json!({"height":5})).in_step, None);
+    }
+
+    #[test]
+    fn every_amount_in_atoms_also_comes_as_decimal_zka() {
+        assert_eq!(ATOMS, 1_000_000, "six decimals");
+        let reply = with_zka(json!({"fee_atoms":100,"tag":"7","deposits":[{"amount_atoms":3_500_000u64}],
+            "nested":{"max_sendable_atoms":23_000_000_000_000u64},"height":9}));
+        assert_eq!(reply["fee_zka"], "0.000100");
+        assert_eq!(reply["deposits"][0]["amount_zka"], "3.500000");
+        assert_eq!(reply["nested"]["max_sendable_zka"], "23000000.000000");
+        assert_eq!(reply["fee_atoms"], 100, "the whole numbers stay");
+        assert!(reply.get("height_zka").is_none() && reply.get("tag_zka").is_none());
+    }
+
+    #[test]
+    fn a_secret_file_gives_its_line_without_the_line_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "an exchange token of 32 characters or more\r\n").unwrap();
+        assert_eq!(secret_file(&path, "the RPC token").unwrap().as_str(), TOKEN);
+        std::fs::write(&path, "no line end").unwrap();
+        assert_eq!(secret_file(&path, "the RPC token").unwrap().as_str(), "no line end");
+        assert!(secret_file(&dir.path().join("missing"), "the RPC token").is_err());
+    }
+
 }
