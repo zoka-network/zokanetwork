@@ -1,6 +1,6 @@
 # Nodo 5.1.6: un checkpoint por bloque
 
-**Sin publicar** (rama `firma-cada-bloque`). La pidió el usuario el 7/12/2026:
+**Publicada y activa el 7/12/2026** (`v5.1.6`, Latest; ZSilent 5.1.8). La pidió el usuario el 7/12/2026:
 los depósitos en Bitnex tardaban en acreditarse. No es una actualización de
 red: los nodos verifican las firmas y el umbral de los checkpoints, no cada
 cuánto llegan, así que la 5.1.6 funciona con los nodos 5.1.0 a 5.1.5 y la
@@ -142,24 +142,43 @@ instalado en la PC); sus `zoka.exe`, `zokahd.exe` y `tor.exe` coinciden con
 los binarios comprobados. Firma híbrida del MSI verificada con
 `zoka release verify`; huella de la clave de releases `61c2afa5…`.
 
-## Activación pendiente del OK
+## Activación (7/12, con el OK del usuario)
 
-1. Integrar las ramas y publicar las releases del nodo 5.1.6 y ZSilent 5.1.8
-   con sus archivos firmados. Los cuerpos en inglés están preparados en
-   `target/cierre-checkpoints-2026-12-07/*-release-body.md`.
-2. Actualizar los dos VPS con `scripts/vps-actualizar-binario.ps1 -Binary
-   target/cli-miner/5.1.6/zoka-5.1.6-linux-x64 -Version 5.1.6`. El script
-   conserva el ejecutable anterior y comprueba que vuelvan como autoridad.
-3. Instalar ZSilent 5.1.8 cuando el usuario autorice la instalación y el
-   cierre de su aplicación. Volver a abrirla con `explorer.exe`.
-4. Verificar checkpoints sucesivos con dos firmas, progreso de la cadena y
-   sincronización. Esto comprueba la cadencia real: no reemplazarlo por mirar
-   solamente la versión del ejecutable o esperar seis minutos.
-5. Publicar zoka.network y ZokaScan después de que las descargas existan y
-   la cadencia nueva esté activa; comprobar hashes y enlaces públicos.
-6. Activar Bitnex local: aplicar las migraciones pendientes con el servidor
-   cerrado y reiniciarlo. La validación de envíos con fondos del usuario la
-   hace él. No se preparó ni se envió un anuncio de Discord.
+El usuario aprobó los seis pasos («ve por todo sin dejar nada pendiente»).
+
+1. **Releases publicadas, Latest y firmadas.** Nodo `v5.1.6` = `fabf6aec`
+   (`main` en GitHub y GitLab), con los dos binarios de Linux, el ZIP de
+   Windows y `SHA256SUMS.txt` + `.sig`; tamaños comprobados por la API y
+   sumas descargadas iguales a las locales. ZSilent `v5.1.8` = `f0144c5`
+   (`main` de zsilent-core en GitHub y GitLab), con MSI, manifiesto y sumas
+   firmadas. Las 5.1.5 y 5.1.7 llevan la nota «Superseded».
+2. **VPS 1 y 2: de la 5.1.4 a la 5.1.6** con el script; las dos semillas
+   volvieron como autoridad. La 5.1.4 quedó en `/usr/local/bin/zoka-5.1.4`.
+3. **ZSilent 5.1.8 instalada en la PC** (estaba cerrada): `msiexec /passive`
+   con salida 0, `zoka.exe` y `zokahd.exe` instalados iguales a los de la
+   tabla, y reabierta con `explorer.exe`. Su nodo quedó al día, autoridad,
+   con el Stratum en el 3333.
+4. **Cadencia comprobada en la red:** con la altura en 18.448 el checkpoint
+   vigente era el 18.445; después 18.447, 18.450, 18.451 y 18.452, cada uno
+   3 bloques por debajo de la punta. Antes era el 18.420 (múltiplo de 30).
+5. **Sitios publicados:** zoka.network `8bd5244` (descargas 5.1.6/5.1.8 y
+   papers 2.8; bundle `index-BIHB33m4.js` y PDF en vivo iguales a los
+   locales) y ZokaScan `32c8192` (`index-DJ8tvMNn.js` en vivo). Los dos con
+   `main` en GitHub y GitLab.
+6. **Bitnex activado:** copia de la base en
+   `apps/api/.data/respaldo-alamedacex-antes-0036-20261207` (560 MB, igual
+   al original); migraciones 0036 y 0037 aplicadas (Zoka con
+   `credit_confirmations = 1`; los 38 depósitos existentes siguen
+   `confirmed`). Su nodo pasó a la 5.1.6 publicada (`0d4e527`, firma de la
+   release verificada, en `bin-5.1.6`; la 5.1.5 queda para volver con
+   `ZOKA_EXE`). Nodo (9170), billetera (18090) y servidor (3001/5180)
+   abiertos en ventanas visibles; la billetera dijo «in sync» en 18.457
+   con checkpoint 18.454. La prueba de depósito con fondos la hace el
+   usuario.
+
+Aviso de Discord: preparado, sin enviar (`discord-bot/notice.release-node-5.1.6.json`,
+`draft: true`). El borrador para SafeTrade (`safetrade-mensaje.md`, fuera de
+git) se actualizó a la cadencia nueva y a la release 5.1.6.
 
 Volver a binarios anteriores no requiere reiniciar la cadena ni borrar
 datos. La cadencia vuelve a depender de las alturas que esos firmantes
