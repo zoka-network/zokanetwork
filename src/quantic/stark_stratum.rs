@@ -101,16 +101,12 @@ impl Backend for StarkBackend {
     }
 
     fn ready(&self) -> Result<(), String> {
-        // Regtest mina solo a propósito: es la cadena de las pruebas locales.
-        if self.state.profile == stark::Profile::REGTEST {
-            return Ok(());
-        }
         let height = self
             .state
             .storage
             .get_chain_height()
             .map_err(|e| format!("{e:?}"))?;
-        self.state.peers.ready_to_mine(height)
+        self.state.in_step(height)
     }
 
     fn template(&self, payout: &str) -> Result<(Block, u64), String> {
