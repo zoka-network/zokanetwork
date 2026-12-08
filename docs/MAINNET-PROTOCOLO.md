@@ -1,0 +1,96 @@
+# Protocolo de la mainnet de Zoka Quantic (etapa 0)
+
+Escrito el 8/12/2026 con el código de la rama `mainnet-red`. Es la etapa 0 de
+[HOJA-MAINNET.md](HOJA-MAINNET.md): lo que el génesis de la mainnet deja fijo.
+
+**Regla:** después del génesis nada de esta tabla cambia reiniciando la red.
+Cada cambio es una actualización por altura, como la prueba v4 de la testnet
+(`proof_version_allowed`). Primero se ensaya en la testnet y después se activa
+en la mainnet, a una altura anunciada con la release que la trae.
+
+## La red
+
+| Parámetro | Valor | Dónde |
+| --- | --- | --- |
+| Id de la cadena | `zoka-quantic-mainnet` (sin número de versión: no se reinicia) | `economics::QUANTIC_PQ_MAINNET_CHAIN_ID` |
+| Red del pool | 1 | `economics::stark_pool_network` |
+| Direcciones | `zq2…` (completa y corta) y `zqi2…` (integrada) | `zoka-pq-pool/src/wallet.rs` |
+| Génesis | Bloque 1, con el premine; su hash se fija el día del lanzamiento | `economics::QUANTIC_PQ_MAINNET_GENESIS` |
+| Manifiesto de red | `docs/quantic-pq-mainnet-network.v1.json`, compilado en el binario | `stark_peers::Manifest::builtin` |
+| Protocolo P2P | `/zoka/quantic-stark/3`; el saludo rechaza otra cadena | `stark_net` |
+| API local por omisión | `127.0.0.1:9240` (la testnet usa el 9140) | `Profile::default_api` |
+| Relays | Activados por omisión (los de Zoka y los de n0) | `stark_node::Options::relay` |
+
+## Bloques y tiempo
+
+| Parámetro | Valor | Dónde |
+| --- | --- | --- |
+| Tiempo de bloque | 120 s | `economics::TARGET_BLOCK_TIME_SECS` |
+| Prueba de trabajo | RandomX (XMRig), con la semilla derivada del id de la cadena | `mining::pow::epoch_seed` |
+| Dificultad | ASERT (`aserti3-2d`), vida media de 3.600 s | `quantic::difficulty` |
+| Dificultad inicial | 16 bits | `difficulty::MAINNET_INITIAL_DIFFICULTY_BITS` |
+| Dificultad mínima | 12 bits | `difficulty::MIN_DIFFICULTY_BITS` |
+| Ancla de la ASERT | El **bloque 2**. Los bloques 1, 2 y 3 piden la dificultad inicial, y desde el 3 cuenta el adelanto o atraso respecto de la hora del bloque 2 (decisión D2) | `quantic::asert_anchor_height` |
+| Hora de un bloque | Mayor que la mediana de los últimos 11 bloques y no más de 2 h adelantada | `quantic::MEDIAN_TIME_SPAN`, `MAX_FUTURE_SECS` |
+| Pagos por bloque | Hasta 16, además de la coinbase | `ledger::MAX_BLOCK_TRANSACTIONS` |
+| Tamaño de bloque | Hasta 32 MiB de transacciones | `ledger::MAX_BLOCK_BYTES` |
+
+El ancla en el bloque 2 permite crear el génesis días antes del lanzamiento sin
+que esa espera se convierta en bloques baratos. **El bloque 2 no se mina antes
+de abrir la red**: su hora es el punto de partida de la dificultad.
+
+## Pagos
+
+| Parámetro | Valor | Dónde |
+| --- | --- | --- |
+| Formas de pago | 2, 4 u 8 notas que entran (rellenadas con notas de valor cero) y 2 que salen | `zoka-pq-pool/src/model.rs` |
+| Comisión | Exacta: 100 atoms por nota de la forma (200, 400 u 800) | `ledger::conventional_fee` |
+| Memo | 512 bytes cifrados con la nota | `wallet::MEMO_BYTES` |
+| Ventana de anclas | 30 bloques (un pago vence si su ancla sale de la ventana) | `ledger::ANCHOR_WINDOW` |
+| Maduración de la coinbase | 60 bloques | `ledger::maturity` |
+| Prueba | Versión 4 (la angosta) desde el bloque 1; la versión 3 nunca vale | `ledger::proof_v4_height` |
+| Cifrado de las notas | X-Wing (ML-KEM-768 + X25519) | `zoka-pq-pool` |
+
+## Emisión (decisión D1)
+
+Por ahora es la misma de la testnet. Si el usuario decide otra antes del
+génesis, se cambia solo para la red 1, sin tocar la testnet.
+
+| Parámetro | Valor | Dónde |
+| --- | --- | --- |
+| Premine | 5.000.000 ZKA en el bloque 1, a la dirección fría | `ledger::PREMINE`, `ledger::subsidy` |
+| Subsidio | 12 ZKA por bloque del 2 al 1.051.201; 6 ZKA del 1.051.202 al 1.948.801; después, 0 | `ledger::subsidy` |
+| Tope | 23.000.000 ZKA | `ledger::MAX_SUPPLY` |
+| Unidad | 1 ZKA = 1.000.000 atoms | `ledger::ATOMS` |
+
+## Checkpoints
+
+| Parámetro | Valor | Dónde |
+| --- | --- | --- |
+| Firma | Híbrida (Ed25519 + ML-DSA-65); las de una sola mitad no valen | `checkpoint_authority::authority_policy` |
+| Autoridad | De k de n (versión 3), con las claves de la ceremonia y umbral de 2 | `crates/zoka-light/authority/quantic-mainnet.json` |
+| Ritmo | Un checkpoint por bloque, 3 bloques por debajo de la punta | `COSIGNED_SIGN_INTERVAL`, `COSIGNED_CONFIRMATIONS` |
+| Variables de entorno de la autoridad | Valen solo antes del génesis (para el ensayo). Con el génesis fijo, la mainnet las ignora | `checkpoint_authority::authority_env_allowed` |
+
+El archivo de la autoridad es uno solo, y lo compilan el nodo y las billeteras
+livianas (teléfono y web). Una prueba (`zoka_light_equivalence`) comprueba que
+los dos lean las mismas claves. Sin claves, la mainnet no tiene autoridad y
+rige solo el trabajo.
+
+## Archivos viejos
+
+`docs/quantic-mainnet-network.v1.json`, `docs/quantic-mainnet-genesis.v1.json`
+y `economics::QUANTIC_MAINNET_CHAIN_ID` (`zoka-quantic-v1`) son del diseño del
+21/10, con Ironwood y Halo 2. Esa red no arrancó nunca y estos archivos no la
+describen. El código de Orchard todavía los incluye, así que quedan donde
+están.
+
+## Lo que entra después, por altura
+
+Ninguno de estos puntos frena la mainnet. Se agregan después por altura,
+probados antes en la testnet:
+
+- la coinbase con varias salidas, para los pools;
+- la comisión según la ocupación del bloque;
+- la poda de pruebas debajo de un checkpoint, y más adelante la agregación;
+- el retiro de los checkpoints del equipo, con un criterio público.
