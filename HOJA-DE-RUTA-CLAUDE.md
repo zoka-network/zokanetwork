@@ -1,5 +1,17 @@
 # Zoka Quantic: hoja de ruta para continuar con Claude
 
+## 8/12: hoja de la mainnet
+
+El usuario quiere dejar toda la red lista para lanzar la mainnet. El plan, con
+el estado real, las decisiones que esperan al usuario (D1 a D8) y las etapas 0
+a 7, está en [docs/HOJA-MAINNET.md](docs/HOJA-MAINNET.md). Hallazgos al
+armarla:
+
+- el nodo todavía no tiene perfil de mainnet;
+- los archivos `docs/quantic-mainnet-*.v1.json` son del diseño viejo
+  (Ironwood, 21/10);
+- no hay alertas si la autoridad deja de firmar.
+
 ## 7/12 (tarde): nodo 5.1.6 y ZSilent 5.1.8 PUBLICADOS y ACTIVOS; Bitnex en dos etapas
 
 - **Todo activado con el OK del usuario** («ve por todo sin dejar nada

@@ -1,0 +1,259 @@
+# Hoja de la mainnet de Zoka Quantic
+
+Creada el 8/12/2026, con el nodo 5.1.6 y la testnet v3 en el bloque ~18.460.
+Es para el usuario y para los agentes que sigan (Claude, Codex). Cada punto se
+tacha al terminarlo, con su commit.
+
+**El objetivo:** dejar todo preparado y ensayado, para que lanzar la mainnet
+sea crear el génesis, publicar y encender. Eso abarca el código, las apps, los
+servidores, las claves, el kit para exchanges y la documentación.
+
+**Lo que no depende de nosotros:** la regla del usuario es que la mainnet sale
+solo si pasa una revisión externa (objetivo: Q4 2027). Todo lo demás se puede
+dejar listo antes. La revisión no se reemplaza con pruebas propias, y a los
+usuarios no se les promete una cantidad de bits de seguridad ni un nivel del
+NIST.
+
+Las claves privadas y las frases **nunca** van a este repositorio ni a ningún
+documento: solo sus partes públicas.
+
+## Dónde estamos
+
+**Ya está (y no cambia para la mainnet):**
+
+- **Pool privado STARK:**
+  - gasto autorizado dentro de la prueba;
+  - prueba v4 (160 consultas, blowup 8, Keccak en el Merkle de FRI y el
+    transcript);
+  - formas de pago 2, 4 y 8 → 2, con comisión exacta;
+  - la mainnet tiene la v4 desde el bloque 1 (`proof_v4_height`).
+- **Cifrado y transporte postcuánticos:** notas con X-Wing y TLS del P2P con
+  X25519MLKEM768.
+- **Checkpoints:** firmas híbridas (Ed25519 + ML-DSA-65), autoridad de k de n,
+  un checkpoint por bloque desde la 5.1.6, persistencia atómica.
+- **Billetera liviana** (teléfono y web): contrasta lo que baja con el
+  checkpoint firmado.
+- **Kit para exchanges:** direcciones integradas, `quantic-pq-wallet-rpc`,
+  `finalized`, crédito en dos etapas (probado en Bitnex).
+- **Releases firmadas** (clave `61c2afa5…`) y `zoka release verify`.
+- **Revisiones propias:** fuzzing (6 objetivos), barrido del circuito y
+  `cargo audit`.
+- **Documentos:** `SECURITY.md` y el alcance para la revisión externa
+  ([EXTERNAL-REVIEW.md](EXTERNAL-REVIEW.md)).
+- **Prefijos de la mainnet reservados en el pool:** red 1 = `zq2` (corta) y
+  `zqi2` (integrada).
+- **Actualizaciones por altura** (`proof_version_allowed`): la mainnet se
+  podrá mejorar sin reiniciarla.
+
+**No está:**
+
+- **El nodo no conoce la mainnet:** `Profile` tiene solo regtest y testnet
+  (`src/quantic/stark.rs`), y `--network mainnet` da error a propósito.
+- **Archivos viejos:** `docs/quantic-mainnet-network.v1.json`,
+  `docs/quantic-mainnet-genesis.v1.json` y la constante `QUANTIC_MAINNET_CHAIN_ID`
+  (`src/economics.rs`) son del diseño del 21/10 (Ironwood y Halo 2). Lo mismo
+  [HOJA-DE-RUTA-mainnet-postcuantica.md](HOJA-DE-RUTA-mainnet-postcuantica.md):
+  es historia, no plan.
+- **Las apps solo conocen la testnet:** ZSilent, ZKAPriv, la billetera web,
+  ZokaScan y los ids de cadena de `zoka-light` y del WASM.
+- **No hay semillas, claves de autoridad, billetera del premine ni génesis de
+  la mainnet.**
+- **No hay alertas:** si la autoridad deja de firmar, nadie se entera. Hoy
+  pesa más, porque Bitnex frena los retiros hasta que haya checkpoint.
+
+## Decisiones del usuario
+
+Cada una dice qué etapa frena. La recomendación va primero.
+
+| # | Decisión | Recomendación | Frena |
+| --- | --- | --- | --- |
+| D1 | **Economía de la mainnet:** premine de 5.000.000 ZKA y tope de 23.000.000 (12 ZKA por bloque y después 6), igual que la testnet, u otra | Decidirla antes de la etapa 1. Si es «un reflejo» de la testnet, no hay que cambiar código | 1 |
+| D2 | **Arranque de la dificultad.** La ASERT se ancla en la hora del génesis: cada hora entre el bloque 1 y la apertura son unos 30 bloques baratos para el primero que mine | Anclarla en el primer bloque después del génesis (es consenso, pero antes del génesis no cuesta nada) y ensayarlo en la etapa 2 | 1 |
+| D3 | **Apps por red:** una app por red (ZSilent y ZSilent Testnet, ZKAPriv y ZKAPriv Testnet) o un selector dentro de cada app | Una app por red, con la red fija al compilar. No hay riesgo de pagar en la red equivocada, ZKAPriv ya se compila en dos variantes con id de paquete distinto y el selector del 2/8 rompió lo que andaba | 3 |
+| D4 | **Servidores de la mainnet:** los dos VPS de hoy (4 CPU, 7 GB, más de 70 GB libres: alcanza) o dos VPS nuevos | Dos VPS nuevos solo para la mainnet. El VPS 2 compila y corre fuzzing, y una clave de autoridad de la mainnet no debería vivir en una máquina de compilación | 4 |
+| D5 | **Custodia de las claves:** autoridad de 2 de 3 (PC + 2 VPS, como en la testnet) y billetera del premine | Mismo esquema de 2 de 3 con claves nuevas, y una billetera del premine creada sin conexión, con la frase solo en papel; al génesis le alcanza su dirección | 4 |
+| D6 | **Revisión externa y recompensas:** quién la hace, presupuesto, y montos del programa de recompensas que promete `SECURITY.md` | Pedir presupuestos ya, con [EXTERNAL-REVIEW.md](EXTERNAL-REVIEW.md) actualizado. Es lo que más tarda y no depende del código | 5 |
+| D7 | **Asesoramiento legal y fiscal** del premine y del listado | Hacerlo en paralelo; no frena lo técnico | 7 |
+| D8 | **Día de lanzamiento** | Cuando pase la revisión externa y el ensayo de la etapa 2 salga limpio | 7 |
+
+## Etapas
+
+Cada etapa en su rama, con un commit por paso. Nada se publica sin el OK del
+usuario (releases, `main`, servidores, sitios).
+
+### Etapa 0: congelar el protocolo (sin código)
+
+Lo que no se puede cambiar después del génesis sin una actualización de red
+queda escrito con su valor y el lugar del código:
+
+- [ ] Prefijos (`zq2`, `zqi2`), memo de 512 bytes, comisión exacta (100 atoms
+      por nota de la forma), maduración, ventana de anclas (30 bloques).
+- [ ] Formato de transacción y de bloque, tope de 16 pagos por bloque
+      (decidido el 27/11), bloque de 120 s.
+- [ ] Emisión (D1), ASERT (vida media, dificultad inicial revisada con los
+      datos de la testnet) y su anclaje (D2).
+- [ ] Prueba v4 desde el bloque 1 y regla de autoridad (híbrida, k de n).
+- [ ] Documento `docs/MAINNET-PROTOCOLO.md` con la tabla. Cualquier cambio
+      posterior va por altura, como en la testnet.
+
+Las mejoras ya planeadas no frenan la mainnet: entran después, por altura.
+Son la coinbase con varias salidas para pools, la comisión según la ocupación
+y la poda de pruebas debajo de un checkpoint.
+
+### Etapa 1: la mainnet en el código (pide D1 y D2)
+
+- [ ] `Profile::MAINNET` en el nodo, con:
+  - chain id propio (propuesta: `zoka-quantic-mainnet-v1`);
+  - red 1 del pool y RandomX;
+  - puertos propios, para que las dos redes convivan en la misma PC;
+  - semillas y relays propios;
+  - claves de autoridad propias (vacías hasta la etapa 4);
+  - génesis sin fijar hasta el día L.
+- [ ] Ids de cadena de la mainnet en `zoka-light`, en el WASM de la billetera
+      y en `stark_pool_network`.
+- [ ] El anclaje de la ASERT según D2, con pruebas.
+- [ ] Pruebas de que las redes no se mezclan en ningún sentido:
+  - bloques, pagos, checkpoints y direcciones de una red rechazados en la otra;
+  - una billetera de testnet no abre en la mainnet;
+  - un nodo de testnet no sigue a uno de mainnet.
+- [ ] Pruebas de la emisión de la mainnet (premine, 12 → 6 ZKA, tope).
+- [ ] Reemplazar los archivos viejos de la mainnet, o marcarlos como
+      históricos (ver «No está»).
+- [ ] El comando que crea el bloque 1 de la mainnet con el premine a una
+      dirección dada (como se hizo con la testnet el 11/11) y lo fija en el
+      binario.
+
+Puede salir en una versión del nodo (5.2.0) con la mainnet «antes del
+génesis»: el binario la conoce, pero no se puede minar.
+
+### Etapa 2: ensayo general (pide la etapa 1)
+
+Una red privada con el mismo binario y un chain id de ensayo, que después se
+tira:
+
+- [ ] Génesis con premine a una billetera de ensayo; medir el arranque de la
+      ASERT (D2).
+- [ ] Dos semillas, tres claves de autoridad, un checkpoint por bloque.
+- [ ] Minería con XMRig desde la PC y pagos entre ZSilent, ZKAPriv y la
+      billetera web de ensayo.
+- [ ] Bitnex contra la red de ensayo: depósito, crédito, finalidad y retiro.
+- [ ] Fallas provocadas:
+  - una semilla caída;
+  - una autoridad caída (con 2 de 3 tiene que seguir) y dos caídas (se frena
+    la finalidad y suena la alerta);
+  - recuperar una semilla desde un respaldo.
+- [ ] Rotar una clave de autoridad por altura, sin reiniciar. Si hoy no hay
+      un camino para eso, construirlo es parte de esta etapa.
+- [ ] Informe con lo que falló y cómo se arregló.
+
+### Etapa 3: las apps para la mainnet (pide D3)
+
+- [ ] **ZSilent Mainnet:**
+  - instalador propio y carpeta de datos propia;
+  - puertos propios y Stratum;
+  - «Mainnet» o «Testnet» visible en toda pantalla con saldos o envíos.
+- [ ] **ZKAPriv Mainnet:** id de paquete y firma del APK propios, armeabi-v7a
+      y arm64, probada en el teléfono de 32 bits.
+- [ ] **Billetera web:** un sitio por red, por ejemplo `wallet.zoka.network`
+      para la mainnet y otro para la testnet.
+- [ ] **ZokaScan:**
+  - explorador y API de la mainnet;
+  - los totales de emisión que piden los sitios de precios (`/supply/total` y
+    el circulante, que descuenta el premine si se declara así).
+- [ ] **Minero CLI y kit para exchanges:** guía con los prefijos y los puertos
+      de la mainnet.
+- [ ] **zoka.network:**
+  - sección de la mainnet con parámetros, descargas y verificación;
+  - papers 3.0 con los parámetros congelados de la etapa 0.
+- [ ] **Faucet:** sigue solo en la testnet.
+
+### Etapa 4: servidores y claves (pide D4 y D5)
+
+- [ ] **Semillas de la mainnet** en los servidores de D4:
+  - servicios `systemd` propios;
+  - claves de autoridad cifradas, como en la testnet;
+  - SSH por el 2222, con firewall.
+- [ ] **Relays:** los de hoy (relay1 y relay2) sirven a las dos redes, porque
+      no dependen de la cadena. Confirmarlo en el ensayo.
+- [ ] **Nodo del explorador y túnel** de la API de la mainnet.
+- [ ] **Ceremonia de claves:**
+  - las tres claves de autoridad nuevas, con su respaldo fuera de línea (no
+    solo el disco D:);
+  - la billetera del premine creada sin conexión;
+  - en el repositorio, solo las partes públicas.
+- [ ] **Alertas:**
+  - checkpoint atrasado (más de 10 bloques);
+  - semilla caída;
+  - cadena quieta.
+
+  Avisar por un canal que el usuario vea (por ejemplo, un webhook de Discord
+  privado).
+- [ ] **Manuales de operación:**
+  - recuperar una semilla;
+  - clave de autoridad perdida o comprometida;
+  - actualizar por altura;
+  - qué hacer si la autoridad se frena con exchanges esperando.
+
+### Etapa 5: revisión externa (pide D6; no la hacemos nosotros)
+
+- [ ] Actualizar [EXTERNAL-REVIEW.md](EXTERNAL-REVIEW.md): 5.1.6, un
+      checkpoint por bloque y el perfil de la mainnet.
+- [ ] Contratar la revisión. El alcance mínimo es:
+  - el circuito y su solidez, clásica y frente a un adversario cuántico;
+  - el consenso y los checkpoints;
+  - las envolturas X-Wing y las claves de vista;
+  - la billetera liviana.
+- [ ] Abrir el programa de recompensas antes de la mainnet, como promete
+      `SECURITY.md`.
+- [ ] Corregir lo que encuentren, en la testnet por altura, y pedir la
+      verificación de las correcciones.
+- [ ] La testnet v3 andando sin problemas durante la revisión: es la otra
+      condición del 21/10.
+
+### Etapa 6: exchanges y listado
+
+- [ ] Kit de la mainnet probado de punta a punta con Bitnex.
+- [ ] SafeTrade: la integración técnica hoy en la testnet; el listado, con la
+      mainnet (ya acordado).
+- [ ] Datos para los sitios de precios: emisión, circulante, explorador,
+      contacto (`zokanetwork@proton.me`).
+
+### Etapa 7: el día del lanzamiento (pide todo lo anterior, D7 y D8)
+
+- [ ] **T−7:** binarios, MSI y APK armados y probados contra el ensayo, sin
+      el hash del génesis; anuncio escrito y aprobado.
+- [ ] **T−0:**
+  1. minar el bloque 1 con el premine a la dirección fría;
+  2. fijar su hash y compilar;
+  3. firmar las sumas;
+  4. publicar las releases;
+  5. encender las semillas y la autoridad;
+  6. desplegar los sitios;
+  7. enviar el anuncio.
+
+  Ese tiempo es la ventana que cubre D2.
+- [ ] **T+1 h:** checkpoints de a uno por bloque, pares externos conectados,
+      primeros pagos y explorador al día.
+- [ ] **El anuncio dice de frente:**
+  - el premine y su destino;
+  - que los checkpoints son del equipo y el criterio para retirarlos;
+  - que no hay cifras de seguridad prometidas.
+
+### Después del lanzamiento
+
+- Retirar los checkpoints del equipo a medida que crezca la cadena, con un
+  criterio público. Antes, darles a los exchanges otra regla de finalidad
+  (Bitnex hoy depende de ellos).
+- Pools: el RPC del estilo monerod (opción A), la coinbase con varias salidas
+  y la comisión según la ocupación, todo por altura.
+- La poda de pruebas debajo de un checkpoint y, más adelante, la agregación.
+- La testnet sigue para probar cada actualización antes que la mainnet.
+- iOS, según la adopción.
+
+## Orden sugerido
+
+1. Ya mismo, sin esperar nada: **D6** (pedir presupuestos de la revisión,
+   que es lo más lento) y la **etapa 0**.
+2. Con **D1 y D2:** la **etapa 1**, y enseguida el **ensayo (etapa 2)**.
+3. Con **D3, D4 y D5:** las **etapas 3 y 4**, en paralelo.
+4. Con el informe de la revisión: correcciones, **etapa 6** y **etapa 7**.
