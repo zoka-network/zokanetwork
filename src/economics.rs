@@ -499,9 +499,20 @@ pub const QUANTIC_PQ_TESTNET_V2_CHAIN_ID: &str = "zoka-quantic-testnet-v2";
 /// La regtest de la v2, por lo mismo.
 pub const QUANTIC_PQ_REGTEST_V2_CHAIN_ID: &str = "zoka-quantic-regtest-v2";
 
+/// La mainnet de Zoka Quantic (`docs/HOJA-MAINNET.md`): el protocolo de la
+/// testnet v3, con la prueba v4 desde su primer bloque, la red 1 del pool
+/// (direcciones `zq2…`, integradas `zqi2…`) y RandomX. No se reinicia nunca,
+/// así que su id no lleva número de versión.
+pub const QUANTIC_PQ_MAINNET_CHAIN_ID: &str = "zoka-quantic-mainnet";
+/// Su bloque 1, con el premine, lo crea `zoka quantic-pq-node genesis`
+/// (`docs/MAINNET-GENESIS.md`), y su hash se fija acá. Mientras sea `None` la mainnet está «antes del génesis»: el nodo
+/// no la sirve sin `--pre-genesis`.
+pub const QUANTIC_PQ_MAINNET_GENESIS: Option<&str> = None;
+
 /// El byte de red del pool STARK (`zoka-pq-pool`) de una cadena v2.
 pub fn stark_pool_network(chain_id: &str) -> Option<u8> {
     match chain_id {
+        QUANTIC_PQ_MAINNET_CHAIN_ID => Some(1),
         QUANTIC_PQ_TESTNET_CHAIN_ID => Some(2),
         QUANTIC_PQ_REGTEST_CHAIN_ID => Some(3),
         _ => None,
@@ -546,6 +557,7 @@ pub fn chain_uses_randomx(chain_id: &str) -> bool {
         || chain_id == QUANTIC_MAINNET_CHAIN_ID
         || chain_id == QUANTIC_TESTNET_CHAIN_ID
         || chain_id == QUANTIC_PQ_TESTNET_CHAIN_ID
+        || chain_id == QUANTIC_PQ_MAINNET_CHAIN_ID
 }
 
 pub fn pow_algorithm_for_chain(chain_id: &str) -> &'static str {

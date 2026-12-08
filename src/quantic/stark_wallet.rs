@@ -51,8 +51,17 @@ use super::{
 };
 use crate::economics::{format_zka_amount, parse_zka_amount};
 
-const USAGE: &str = "usage: zoka quantic-pq-wallet <new|generate-phrase|restore|address|addresses|new-address|publish-address|integrated-address|parse-address|list|balance|history|estimate-fee|send|show-phrase|show-view-key|change-password|backup|import-backup> --network testnet|regtest --dir DIR [--name WALLET | --address ITS_ADDRESS] [--password-env VAR | --password-file FILE | --password-stdin] [--api http://127.0.0.1:9140] [history: --limit N] [show-view-key: --incoming] [restore: --phrase-env VAR or the phrase on stdin] [estimate-fee and send: --amount ZKA] [send: --to FULL_SHORT_OR_INTEGRATED [--memo TEXT]] [integrated-address: --tag N] [parse-address: --address TEXT] [change-password: --new-password-env VAR] [backup: --out FILE] [import-backup: --file FILE] [--json]";
+const USAGE: &str = "usage: zoka quantic-pq-wallet <new|generate-phrase|restore|address|addresses|new-address|publish-address|integrated-address|parse-address|list|balance|history|estimate-fee|send|show-phrase|show-view-key|change-password|backup|import-backup> --network testnet|mainnet|regtest --dir DIR [--name WALLET | --address ITS_ADDRESS] [--password-env VAR | --password-file FILE | --password-stdin] [--api http://127.0.0.1:9140 (mainnet: 9240)] [history: --limit N] [show-view-key: --incoming] [restore: --phrase-env VAR or the phrase on stdin] [estimate-fee and send: --amount ZKA] [send: --to FULL_SHORT_OR_INTEGRATED [--memo TEXT]] [integrated-address: --tag N] [parse-address: --address TEXT] [change-password: --new-password-env VAR] [backup: --out FILE] [import-backup: --file FILE] [--json]";
 const DEFAULT_API: &str = "http://127.0.0.1:9140";
+/// The node API a wallet of `profile` asks without `--api`: 9140 on the
+/// testnet (and regtest), 9240 on the mainnet, as `Profile::default_api`.
+pub(crate) fn default_api(profile: Profile) -> String {
+    if profile.default_api() == "127.0.0.1:9140" {
+        DEFAULT_API.to_string()
+    } else {
+        format!("http://{}", profile.default_api())
+    }
+}
 const MAX_API_REPLY: usize = 1024 * 1024;
 const MAX_NAME: usize = 64;
 /// Pages of `/scan2` one call reads before it answers (100 blocks each): a
@@ -248,7 +257,12 @@ impl Light {
     /// (another chain, another format, damaged): it is only a cache.
     fn open(wallet: &Path, password: &str, profile: Profile) -> Result<Self, String> {
         let (_, _, seed) = stark_cli::open_wallet_seed(wallet, password)?;
-        let (file, _) = stark_cli::read_wallet(wallet)?;
+        let (file, found) = stark_cli::read_wallet(wallet)?;
+        // A testnet wallet never pays or reads on the mainnet, nor the other
+        // way around: the same seed would make it a wallet of the other chain.
+        if found != profile {
+            return Err(format!("that wallet belongs to {}", found.chain_id));
+        }
         let key = light_key(&seed, profile);
         let path = light_path(wallet);
         let mut light = match read_light(&path, &key, profile)
@@ -653,7 +667,7 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
         dir: PathBuf::from(required(args, "--dir")?),
         profile,
     };
-    let api = option(args, "--api").unwrap_or(DEFAULT_API).to_string();
+    let api = option(args, "--api").map_or_else(|| default_api(profile), str::to_string);
     match action {
         "new" | "restore" => {
             let name = option(args, "--name").unwrap_or("default").to_string();
@@ -1585,6 +1599,24 @@ mod tests {
         assert_eq!(theirs["spendable_atoms"], 7 * ATOMS, "{theirs}");
         assert_eq!(theirs["height"], REGTEST_PROOF_V4_HEIGHT, "{theirs}");
         server.abort();
+    }
+
+    /// A wallet file opens only on its own chain: a testnet wallet is not a
+    /// mainnet one with the same seed, nor the other way around.
+    #[test]
+    fn a_wallet_opens_only_on_its_own_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let testnet = dir.path().join("testnet.json");
+        stark_cli::create_wallet(&testnet, Profile::TESTNET, &[3; 32], "test password").unwrap();
+        let mainnet = dir.path().join("mainnet.json");
+        let address = stark_cli::create_wallet(&mainnet, Profile::MAINNET, &[3; 32], "test password").unwrap();
+        assert!(address.starts_with("zq2"), "{address}");
+        assert!(Light::open(&testnet, "test password", Profile::TESTNET).is_ok());
+        assert!(Light::open(&mainnet, "test password", Profile::MAINNET).is_ok());
+        for (file, other) in [(&testnet, Profile::MAINNET), (&mainnet, Profile::TESTNET)] {
+            let refused = Light::open(file, "test password", other).err().unwrap();
+            assert!(refused.contains("belongs to"), "{refused}");
+        }
     }
 
     #[test]

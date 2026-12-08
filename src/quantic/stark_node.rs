@@ -112,11 +112,11 @@ impl Options {
     fn network(&self) -> Result<Option<Profile>, String> {
         self.get("--network").map(Profile::named).transpose()
     }
-    /// On by default on the public testnet, where nobody has to open a port:
+    /// On by default on the public chains, where nobody has to open a port:
     /// relays carry what hole punching cannot. Regtest stays direct.
     fn relay(&self, profile: Profile) -> Result<bool, String> {
         match self.get("--relay") {
-            None => Ok(profile == Profile::TESTNET),
+            None => Ok(profile.is_public()),
             Some("none") => Ok(false),
             Some("N0") => Ok(true),
             _ => Err("--relay must be none or N0".into()),
@@ -1155,12 +1155,13 @@ async fn new_state(path: PathBuf, wanted: Option<Profile>) -> Result<NodeState, 
 async fn serve(options: Options) -> Result<(), String> {
     let db = PathBuf::from(options.required("--db")?);
     let identity_path = PathBuf::from(options.required("--identity")?);
-    let bind: std::net::SocketAddr = options
+    // Without --api, the chain's own port (`Profile::default_api`): known
+    // once the database says which chain it is.
+    let api_option: Option<std::net::SocketAddr> = options
         .get("--api")
-        .unwrap_or("127.0.0.1:9140")
-        .parse()
-        .map_err(err)?;
-    if !bind.ip().is_loopback() {
+        .map(|text| text.parse().map_err(err))
+        .transpose()?;
+    if api_option.is_some_and(|bind| !bind.ip().is_loopback()) {
         return Err("--api must bind a loopback address".into());
     }
     // The explorer's read-only API. ZOKA_PQ_PUBLIC_API lets the node a wallet
@@ -1179,9 +1180,6 @@ async fn serve(options: Options) -> Result<(), String> {
                     "--public-api must bind a loopback address; a tunnel publishes it".into(),
                 );
             }
-            if public.port() == bind.port() {
-                return Err("--public-api needs a port of its own, not the --api one".into());
-            }
             Some(public)
         }
         None => None,
@@ -1195,6 +1193,21 @@ async fn serve(options: Options) -> Result<(), String> {
         return Err("--interval must be 1..86400 seconds".into());
     }
     let network = options.network()?;
+    let pre_genesis = match options.get("--pre-genesis") {
+        None => false,
+        Some("yes") => true,
+        Some(_) => return Err("--pre-genesis must be yes".into()),
+    };
+    let refuse_pre_genesis = |profile: Profile| {
+        format!(
+            "{} has no genesis in this binary yet: only a rehearsal serves it, with --pre-genesis yes",
+            profile.chain_id
+        )
+    };
+    // Before a database is created for it.
+    if let Some(wanted) = network.filter(|p| p.is_pre_genesis_mainnet() && !pre_genesis) {
+        return Err(refuse_pre_genesis(wanted));
+    }
     let authority_dir = options.get("--authority").map(PathBuf::from);
     let announce = match options.get("--announce") {
         None | Some("yes") => true,
@@ -1221,6 +1234,22 @@ async fn serve(options: Options) -> Result<(), String> {
     }
     let state = new_state(db, network).await?;
     let profile = state.profile;
+    // A mainnet without its genesis in the binary is only for the rehearsal
+    // (`docs/MAINNET-GENESIS.md`): a node that serves it by mistake would
+    // follow whatever block 1 it is offered first.
+    if profile.is_pre_genesis_mainnet() && !pre_genesis {
+        return Err(refuse_pre_genesis(profile));
+    }
+    if pre_genesis && !profile.is_pre_genesis_mainnet() {
+        return Err("--pre-genesis is only for the mainnet before its genesis is fixed".into());
+    }
+    let bind = match api_option {
+        Some(bind) => bind,
+        None => profile.default_api().parse().map_err(err)?,
+    };
+    if public_bind.is_some_and(|public| public.port() == bind.port()) {
+        return Err("--public-api needs a port of its own, not the --api one".into());
+    }
     let relay = tor.is_none() && options.relay(profile)?;
     let seeds = options.seeds(profile)?;
     same_chain(&peers, profile)?;
@@ -1733,6 +1762,42 @@ fn encrypt_authority_keys(dir: &Path, password: &str) -> Result<serde_json::Valu
     }))
 }
 
+/// `authority-keygen`: one new checkpoint authority key, both halves, in a
+/// folder of its own (the one `serve --authority` will read), for the key
+/// ceremony of a chain (`docs/MAINNET-GENESIS.md`). It never overwrites a key
+/// and prints only the public halves, as the entry of the chain's authority
+/// file (`crates/zoka-light/authority/quantic-mainnet.json`).
+async fn authority_keygen(options: Options) -> Result<(), String> {
+    let dir = PathBuf::from(options.required("--authority")?);
+    let label = options.required("--label")?.to_string();
+    let profile = options
+        .network()?
+        .ok_or("authority-keygen needs --network (the chain the key is for)")?;
+    let entry = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let ed25519_path = dir.join(AUTHORITY_KEY_FILE);
+        let mldsa_path = dir.join(AUTHORITY_MLDSA_KEY_FILE);
+        if ed25519_path.exists() || mldsa_path.exists() {
+            return Err(format!("{} already holds an authority key", dir.display()));
+        }
+        let ed25519 = checkpoint_authority::generate_signing_key(&ed25519_path)?;
+        let mldsa65 = crate::hybrid_signature::generate_mldsa_seed(&mldsa_path)?;
+        // Read back what was written: the files are the key, not the output.
+        if authority_public_keys(&dir, None)? != (ed25519.clone(), mldsa65.clone()) {
+            return Err("the key files do not read back as the keys just made".into());
+        }
+        Ok(serde_json::json!({
+            "chain_id": profile.chain_id,
+            "folder": dir.display().to_string(),
+            "entry": {"label": label, "ed25519": ed25519, "mldsa65": mldsa65},
+            "next": "Back the folder up offline (authority-backup) and encrypt it (authority-encrypt). Only the entry goes into the chain's authority file."
+        }))
+    })
+    .await
+    .map_err(err)??;
+    println!("{}", serde_json::to_string_pretty(&entry).map_err(err)?);
+    Ok(())
+}
+
 async fn authority_encrypt(options: Options) -> Result<(), String> {
     let dir = PathBuf::from(options.required("--authority")?);
     let variable = checkpoint_authority::AUTHORITY_PASSWORD_ENV;
@@ -1831,6 +1896,9 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         "authority-encrypt" => {
             authority_encrypt(Options::parse(rest, &["--authority"])?).await
         }
+        "authority-keygen" => {
+            authority_keygen(Options::parse(rest, &["--authority", "--network", "--label"])?).await
+        }
         "serve" => {
             serve(Options::parse(
                 rest,
@@ -1854,6 +1922,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                     "--stream-listen",
                     "--stream-address",
                     "--bind",
+                    "--pre-genesis",
                 ],
             )?)
             .await
@@ -1888,9 +1957,12 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         }
         "identity" => identity(Options::parse(rest, &["--identity", "--network"])?).await,
         "help" | "--help" | "-h" => {
-            println!("Zoka Quantic node (STARK). --network regtest (default for a new --db: CPU test PoW)\n\
-or testnet (zoka-quantic-testnet-v3: RandomX, ASERT). An existing --db keeps its chain.\n\
-  serve --db DIR --identity FILE [--network NAME] [--api 127.0.0.1:9140] [--descriptor-out FILE]\n\
+            println!("Zoka Quantic node (STARK). --network regtest (default for a new --db: CPU test PoW),\n\
+testnet (zoka-quantic-testnet-v3: RandomX, ASERT) or mainnet (zoka-quantic-mainnet: RandomX,\n\
+ASERT from block 2; until its genesis is in the binary only a rehearsal serves it, with\n\
+--pre-genesis yes). An existing --db keeps its chain.\n\
+  serve --db DIR --identity FILE [--network NAME] [--api 127.0.0.1:9140 (mainnet: 9240)]\n\
+        [--descriptor-out FILE]\n\
         [--peer DESCRIPTOR ...] [--seeds builtin|none|MANIFEST] [--relay N0|none]\n\
         [--announce yes|no] [--authority DIR] [--mine-to ADDRESS] [--interval 120]\n\
         [--stratum 127.0.0.1:3333]   (testnet: XMRig logs in with its wallet's address, full or a\n\
@@ -1911,6 +1983,8 @@ or testnet (zoka-quantic-testnet-v3: RandomX, ASERT). An existing --db keeps its
         manifest pins; creates the identity if the file does not exist)\n\
   checkpoint-sign --authority DIR --network NAME --height H --hash HASH [--out FILE]\n\
         (signs by hand to correct the branch; POST the output to a node's /checkpoint)\n\
+  authority-keygen --authority NEW_DIR --network NAME --label TEXT   (a new authority key, both\n\
+        halves, for a key ceremony; prints only its public entry for the chain's authority file)\n\
   authority-encrypt --authority DIR   (encrypts the two key files in DIR with the password in\n\
         ZOKA_AUTHORITY_PASSWORD; each plain file stays next to its encrypted one as\n\
         *.plain-backup until you delete it)\n\
@@ -1928,7 +2002,7 @@ Set ZOKA_PQ_PASSWORD to create/open the encrypted node identity. Files are never
 Use a separate mirror database for wallet commands while the node database is open.\n\
 Seeds come from the manifest compiled in for the chain (none on regtest); without --peer,\n\
 sync and broadcast use them. The node learns more peers from its peers, dials each one and\n\
-shares only those that authenticated. Testnet uses relays by default (Zoka's relay1 and\n\
+shares only those that authenticated. Testnet and mainnet use relays by default (Zoka's relay1 and\n\
 relay2.zoka.network, and n0's; the node takes the fastest) and n0's address lookup: no open\n\
 port needed. --relay none keeps it direct; regtest is direct. Ctrl+C stops the node.");
             Ok(())
@@ -2034,6 +2108,7 @@ mod tests {
         let none = Options::parse(&args(&["--relay", "none"]), &["--relay"]).unwrap();
         assert!(!none.relay(Profile::TESTNET).unwrap());
         assert!(Options::default().relay(Profile::TESTNET).unwrap());
+        assert!(Options::default().relay(Profile::MAINNET).unwrap());
         assert!(!Options::default().relay(P).unwrap());
         assert!(Options::default().seeds(P).unwrap().is_empty());
         let none = Options::parse(&args(&["--seeds", "none"]), &["--seeds"]).unwrap();
@@ -2042,6 +2117,66 @@ mod tests {
             .flat_map(|_| ["--peer".to_string(), "peer.json".to_string()])
             .collect();
         assert!(Options::parse(&peers, &["--peer"]).is_err());
+    }
+
+    /// Before its genesis is fixed, a node serves the mainnet only for a
+    /// rehearsal, and says so before it creates a database for it.
+    #[tokio::test]
+    async fn a_pre_genesis_mainnet_is_served_only_for_a_rehearsal() {
+        if Profile::MAINNET.genesis.is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mainnet-db");
+        let args = |extra: &[&str]| {
+            let mut all = vec![
+                "--db".to_string(),
+                db.display().to_string(),
+                "--identity".to_string(),
+                dir.path().join("identity.json").display().to_string(),
+                "--network".to_string(),
+                "mainnet".to_string(),
+            ];
+            all.extend(extra.iter().map(|s| s.to_string()));
+            all
+        };
+        let allowed = ["--db", "--identity", "--network", "--pre-genesis"];
+        let refused = serve(Options::parse(&args(&[]), &allowed).unwrap()).await.err().unwrap();
+        assert!(refused.contains("--pre-genesis yes"), "{refused}");
+        assert!(!db.exists(), "no database is made for a refused chain");
+        let refused = serve(Options::parse(&args(&["--pre-genesis", "no"]), &allowed).unwrap())
+            .await
+            .err()
+            .unwrap();
+        assert!(refused.contains("must be yes"), "{refused}");
+    }
+
+    /// A key ceremony's key: both halves in a new folder, read back, never
+    /// overwritten, and its public entry fits the authority file.
+    #[tokio::test]
+    async fn authority_keygen_makes_one_key_per_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("seed1-authority");
+        let args = |network: &str| {
+            vec![
+                "--authority".to_string(),
+                folder.display().to_string(),
+                "--network".to_string(),
+                network.to_string(),
+                "--label".to_string(),
+                "seed1".to_string(),
+            ]
+        };
+        let allowed = ["--authority", "--network", "--label"];
+        authority_keygen(Options::parse(&args("mainnet"), &allowed).unwrap()).await.unwrap();
+        let (ed25519, mldsa) = authority_public_keys(&folder, None).unwrap();
+        assert!(zoka_light::checkpoint::AuthorityKey::from_hex(&ed25519, &mldsa).is_some());
+        let again = authority_keygen(Options::parse(&args("mainnet"), &allowed).unwrap())
+            .await
+            .err()
+            .unwrap();
+        assert!(again.contains("already holds"), "{again}");
+        assert_eq!(authority_public_keys(&folder, None).unwrap(), (ed25519, mldsa));
     }
 
     #[tokio::test]

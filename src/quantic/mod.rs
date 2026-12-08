@@ -236,6 +236,11 @@ struct QuanticBlockMeta {
     timestamp: u64,
     tree_root: String,
     coinbase_commitments: Vec<String>,
+    /// La hora del ancla de la ASERT de su rama ([`asert_anchor_height`]),
+    /// desde que la rama la tiene: así el objetivo del hijo sale sin recorrer
+    /// la cadena. Las fichas anteriores no la tienen y se recorren una vez.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    anchor_time: Option<u64>,
 }
 
 fn read_meta(storage: &RocksDbStorage, hash: &str) -> Result<Option<QuanticBlockMeta>, QuanticBlockError> {
@@ -493,9 +498,79 @@ pub fn median_time_past(storage: &RocksDbStorage, parent: &Block) -> Result<u64,
     Ok(times[times.len() / 2])
 }
 
+/// La altura del bloque en que se ancla la ASERT de cada red: el génesis en
+/// la testnet (como desde su lanzamiento) y el primer bloque después del
+/// génesis en la mainnet. Así el génesis de la mainnet se puede crear antes
+/// del lanzamiento sin que la espera se convierta en bloques baratos: el
+/// bloque 2 se mina a la dificultad inicial y la ASERT cuenta desde él
+/// (decisión D2 de `docs/HOJA-MAINNET.md`).
+pub fn asert_anchor_height(network: Network) -> u64 {
+    match network {
+        Network::Mainnet => GENESIS_HEIGHT + 1,
+        Network::Testnet | Network::Regtest => GENESIS_HEIGHT,
+    }
+}
+
+/// [`asert_anchor_height`] de una cadena; `None` si no es de Quantic.
+pub fn asert_anchor_height_for_chain(chain_id: &str) -> Option<u64> {
+    difficulty_network(chain_id).map(asert_anchor_height)
+}
+
+/// La hora del ancla de la ASERT de la rama que termina en el bloque
+/// `tip_hash` de altura `tip_height` (incluido), si la rama ya llegó a la
+/// altura del ancla. Lee la ficha de la punta; si es anterior a que las
+/// fichas guardaran la hora del ancla, recorre la rama una vez.
+fn branch_anchor_time(
+    storage: &RocksDbStorage,
+    anchor_height: u64,
+    tip_hash: &str,
+    tip_height: u64,
+) -> Result<Option<u64>, QuanticBlockError> {
+    if tip_height < anchor_height || tip_height < GENESIS_HEIGHT {
+        return Ok(None);
+    }
+    let walk = Ancestors {
+        storage,
+        next: Some(tip_hash.to_string()),
+    };
+    for ancestor in walk {
+        let (_, meta) = ancestor?;
+        if meta.height == anchor_height {
+            return Ok(Some(meta.timestamp));
+        }
+        if let Some(time) = meta.anchor_time {
+            return Ok(Some(time));
+        }
+    }
+    Err(QuanticBlockError::MissingAncestor(format!("block {anchor_height}")))
+}
+
+/// La hora del ancla que guarda la ficha de un bloque nuevo de la red del
+/// pool STARK `pool_network`: la suya si es el ancla, la de su rama después.
+pub(crate) fn anchor_time_for_new_block(
+    storage: &RocksDbStorage,
+    pool_network: u8,
+    block: &Block,
+) -> Result<Option<u64>, QuanticBlockError> {
+    let network = match pool_network {
+        1 => Network::Mainnet,
+        2 => Network::Testnet,
+        _ => Network::Regtest,
+    };
+    let anchor_height = asert_anchor_height(network);
+    let height = block.header.block_height;
+    if height < anchor_height {
+        return Ok(None);
+    }
+    if height == anchor_height {
+        return Ok(Some(block.header.timestamp));
+    }
+    branch_anchor_time(storage, anchor_height, &block.header.prev_hash, height - 1)
+}
+
 /// El objetivo de prueba de trabajo del hijo de `parent` (ver `difficulty`):
-/// fijo en regtest, el inicial para el génesis y ASERT anclado en el génesis
-/// después.
+/// fijo en regtest, el inicial hasta el ancla de la ASERT
+/// ([`asert_anchor_height`]) y ASERT anclada en ella después.
 pub fn target_for_child(
     storage: &RocksDbStorage,
     chain_id: &str,
@@ -505,40 +580,34 @@ pub fn target_for_child(
     if network == Network::Regtest {
         return Ok(difficulty::target_for_bits(crate::economics::QUANTIC_REGTEST_DIFFICULTY_BITS));
     }
-    let initial = difficulty::target_for_bits(difficulty::initial_difficulty_bits(network));
-    if parent.header.block_height < GENESIS_HEIGHT {
-        return Ok(initial);
-    }
-    // El génesis de la rama: el ancestro de altura 1 (en las redes públicas es
-    // uno solo, fijo en el binario).
-    let mut genesis = None;
-    for ancestor in ancestors(storage, parent) {
-        let (_, meta) = ancestor?;
-        if meta.height == GENESIS_HEIGHT {
-            genesis = Some(meta);
-        }
-    }
-    let genesis = genesis.ok_or_else(|| QuanticBlockError::MissingAncestor("genesis".to_string()))?;
-    target_for_child_after(chain_id, parent, genesis.timestamp)
+    let anchor_time = branch_anchor_time(
+        storage,
+        asert_anchor_height(network),
+        &parent.header.hash,
+        parent.header.block_height,
+    )?;
+    target_for_child_after(chain_id, parent, anchor_time.unwrap_or(0))
 }
 
-/// [`target_for_child`] cuando ya se sabe la hora del génesis de la rama (el
-/// bloque 1 canónico, por ejemplo): sin recorrer los ancestros para buscarlo.
+/// [`target_for_child`] cuando ya se sabe la hora del ancla de la ASERT de la
+/// rama (el bloque canónico de [`asert_anchor_height`], por ejemplo): sin
+/// leer la ficha del padre. Antes del ancla, `anchor_time` no se usa.
 pub fn target_for_child_after(
     chain_id: &str,
     parent: &Block,
-    genesis_timestamp: u64,
+    anchor_time: u64,
 ) -> Result<num_bigint::BigUint, QuanticBlockError> {
     let network = difficulty_network(chain_id).ok_or_else(|| QuanticBlockError::NotQuantic(chain_id.to_string()))?;
     if network == Network::Regtest {
         return Ok(difficulty::target_for_bits(crate::economics::QUANTIC_REGTEST_DIFFICULTY_BITS));
     }
     let initial = difficulty::target_for_bits(difficulty::initial_difficulty_bits(network));
-    if parent.header.block_height < GENESIS_HEIGHT {
+    let anchor_height = asert_anchor_height(network);
+    if parent.header.block_height < anchor_height || parent.header.block_height < GENESIS_HEIGHT {
         return Ok(initial);
     }
-    let time_delta = parent.header.timestamp as i64 - genesis_timestamp as i64;
-    let height_delta = (parent.header.block_height - GENESIS_HEIGHT) as i64;
+    let time_delta = parent.header.timestamp as i64 - anchor_time as i64;
+    let height_delta = (parent.header.block_height - anchor_height) as i64;
     Ok(difficulty::asert_target(&initial, time_delta, height_delta))
 }
 
@@ -670,6 +739,7 @@ pub fn store_block_state(
             .iter()
             .map(|c| hex::encode(c.to_bytes()))
             .collect(),
+        anchor_time: None,
     };
     storage
         .put_raw(

@@ -44,6 +44,7 @@ const MANIFEST_SCHEMA: &str = "zoka-quantic-stark-network-v1";
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_SEEDS: usize = 16;
 const TESTNET_MANIFEST: &str = include_str!("../../docs/quantic-testnet-v3-network.v1.json");
+const MAINNET_MANIFEST: &str = include_str!("../../docs/quantic-pq-mainnet-network.v1.json");
 
 fn err(value: impl std::fmt::Display) -> String {
     value.to_string()
@@ -574,6 +575,8 @@ impl Manifest {
     pub fn builtin(profile: Profile) -> Result<Option<Self>, String> {
         if profile == Profile::TESTNET {
             Self::parse(TESTNET_MANIFEST.as_bytes(), profile).map(Some)
+        } else if profile == Profile::MAINNET {
+            Self::parse(MAINNET_MANIFEST.as_bytes(), profile).map(Some)
         } else {
             Ok(None)
         }
@@ -779,6 +782,25 @@ mod tests {
         let labels = seed_labels(Profile::TESTNET);
         assert!(labels.values().any(|label| label == "seed1"), "{labels:?}");
         assert!(seed_labels(Profile::REGTEST).is_empty());
+    }
+
+    /// The mainnet's manifest is compiled in and says where the chain is:
+    /// pre-genesis while the binary fixes no block 1, active once it does,
+    /// and seeds only for an active one.
+    #[test]
+    fn the_mainnet_manifest_matches_its_genesis() {
+        let manifest = Manifest::builtin(Profile::MAINNET).unwrap().unwrap();
+        assert_eq!(manifest.chain_id, Profile::MAINNET.chain_id);
+        let seeds = manifest.seeds().unwrap();
+        if Profile::MAINNET.genesis.is_none() {
+            assert_eq!(manifest.status, "pre-genesis");
+        } else {
+            assert_eq!(manifest.status, "active");
+            assert!(!seeds.is_empty(), "a launched mainnet needs its seeds");
+        }
+        // Neither network's manifest opens on the other.
+        assert!(Manifest::parse(MAINNET_MANIFEST.as_bytes(), Profile::TESTNET).is_err());
+        assert!(Manifest::parse(TESTNET_MANIFEST.as_bytes(), Profile::MAINNET).is_err());
     }
 
     #[test]

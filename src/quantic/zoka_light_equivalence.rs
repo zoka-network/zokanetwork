@@ -25,6 +25,39 @@ fn the_light_crate_has_the_authority_the_node_compiles() {
     );
 }
 
+/// The mainnet authority is one file that both compile: the same chain id,
+/// the same keys in the same order and the same threshold, or no authority
+/// in either while the file has no keys.
+#[test]
+fn the_light_crate_has_the_mainnet_authority_the_node_compiles() {
+    use crate::economics::QUANTIC_PQ_MAINNET_CHAIN_ID;
+    assert_eq!(QUANTIC_PQ_MAINNET_CHAIN_ID, zoka_light::checkpoint::QUANTIC_PQ_MAINNET_CHAIN_ID);
+    assert_eq!(
+        crate::checkpoint_authority::MAINNET_AUTHORITY_FILE,
+        zoka_light::checkpoint::QUANTIC_MAINNET_AUTHORITY_FILE
+    );
+    let (light_keys, threshold) = zoka_light::checkpoint::mainnet_authority_keys().expect("a valid file");
+    let node = authority_keys_for_chain(QUANTIC_PQ_MAINNET_CHAIN_ID);
+    let light = zoka_light::checkpoint::Authority::for_chain(QUANTIC_PQ_MAINNET_CHAIN_ID);
+    if light_keys.is_empty() {
+        assert!(node.is_none() && light.is_none(), "no keys, no authority");
+        return;
+    }
+    let node = node.expect("node mainnet authority");
+    let light = light.expect("light mainnet authority");
+    let cosigners = node.cosigners.as_ref().expect("the mainnet is k of n");
+    assert!(light.is_cosigned());
+    assert_eq!((cosigners.threshold(), light.threshold()), (threshold, threshold));
+    let node_keys: Vec<_> = cosigners
+        .keys()
+        .iter()
+        .map(|key| (hex::encode(key.ed25519().as_bytes()), hex::encode(key.mldsa().to_bytes())))
+        .collect();
+    let light_keys: Vec<_> = light.keys().iter().map(|key| key.to_hex()).collect();
+    assert_eq!(node_keys, light_keys);
+    assert!(threshold >= 2, "one key alone must not finalize the mainnet");
+}
+
 #[test]
 fn the_real_checkpoint_verifies_in_both() {
     let node: SignedCheckpoint = serde_json::from_str(REAL).unwrap();

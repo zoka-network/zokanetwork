@@ -26,16 +26,19 @@ fn js(error: impl std::fmt::Display) -> JsError {
     JsError::new(&error.to_string())
 }
 
-/// La cadena de cada red que una billetera web sigue: 2 es la testnet v2.
+/// La cadena de cada red que una billetera web sigue: 2 es la testnet v3 y 1
+/// la mainnet (`zq2…`). Cada sitio abre una sola red (decisión D3 de
+/// `docs/HOJA-MAINNET.md`): la elige al compilar, no la persona.
 fn chain_id(network: u8) -> Option<&'static str> {
     match network {
+        1 => Some(zoka_light::checkpoint::QUANTIC_PQ_MAINNET_CHAIN_ID),
         2 => Some(zoka_light::checkpoint::QUANTIC_PQ_TESTNET_CHAIN_ID),
         _ => None,
     }
 }
 
-/// Las redes que abre: la testnet v2 y regtest (3, la cadena local de las
-/// pruebas, sin checkpoints firmados).
+/// Las redes que abre: la mainnet, la testnet y regtest (3, la cadena local
+/// de las pruebas, sin checkpoints firmados).
 fn supported(network: u8) -> bool {
     chain_id(network).is_some() || network == 3
 }

@@ -663,6 +663,75 @@ impl SignedCheckpoint {
     }
 }
 
+/// La autoridad de la mainnet de Zoka Quantic: un solo archivo, que compilan
+/// el nodo y las billeteras livianas (`zoka-light`), con las partes públicas
+/// de las claves de la ceremonia (etapa 4 de `docs/HOJA-MAINNET.md`). Sin
+/// claves, la mainnet no tiene autoridad y rige solo el trabajo.
+pub const MAINNET_AUTHORITY_FILE: &str =
+    include_str!("../crates/zoka-light/authority/quantic-mainnet.json");
+const AUTHORITY_FILE_SCHEMA: &str = "zoka-quantic-checkpoint-authority-v1";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorityFile {
+    schema: String,
+    chain_id: String,
+    threshold: usize,
+    keys: Vec<AuthorityFileKey>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    notes: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorityFileKey {
+    #[allow(dead_code)]
+    label: String,
+    ed25519: String,
+    mldsa65: String,
+}
+
+/// Lo compilado para una cadena en un archivo de autoridad: la primera clave
+/// (Ed25519, ML-DSA), el umbral y las demás. `None` si la cadena no tiene uno
+/// o todavía no tiene claves; `Err` si el archivo está mal (entonces la
+/// cadena no acepta checkpoints: mejor que aceptar los de una clave errónea).
+type CompiledAuthority = ((String, String), usize, Vec<(String, String)>);
+
+fn authority_from_file(chain_id: &str) -> Result<Option<CompiledAuthority>, String> {
+    if chain_id != crate::economics::QUANTIC_PQ_MAINNET_CHAIN_ID {
+        return Ok(None);
+    }
+    let file: AuthorityFile = serde_json::from_str(MAINNET_AUTHORITY_FILE).map_err(|e| e.to_string())?;
+    if file.schema != AUTHORITY_FILE_SCHEMA || file.chain_id != chain_id {
+        return Err("the compiled mainnet authority file is for another chain".into());
+    }
+    let mut keys = file
+        .keys
+        .into_iter()
+        .map(|key| (key.ed25519.trim().to_string(), key.mldsa65.trim().to_string()));
+    let Some(first) = keys.next() else {
+        return Ok(None);
+    };
+    Ok(Some((first, file.threshold, keys.collect())))
+}
+
+/// Si las variables de entorno de la autoridad valen para `chain_id`. Son para
+/// redes locales de prueba y para el ensayo de la mainnet antes de su génesis;
+/// con el génesis fijo en el binario, la mainnet solo cree en sus claves
+/// compiladas, aunque alguien ponga las variables en la PC de un usuario.
+pub fn authority_env_allowed(chain_id: &str) -> bool {
+    chain_id != crate::economics::QUANTIC_PQ_MAINNET_CHAIN_ID
+        || crate::economics::QUANTIC_PQ_MAINNET_GENESIS.is_none()
+}
+
+fn authority_env(name: &str, chain_id: &str) -> Option<String> {
+    if !authority_env_allowed(chain_id) {
+        return None;
+    }
+    std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
 pub fn parse_public_key(hex_key: &str) -> Option<VerifyingKey> {
     let bytes = hex::decode(hex_key.trim()).ok()?;
     let bytes: [u8; 32] = bytes.try_into().ok()?;
@@ -673,10 +742,11 @@ pub fn parse_public_key(hex_key: &str) -> Option<VerifyingKey> {
 /// [`AUTHORITY_PUBKEY_ENV`] si está puesta (redes locales de prueba), o la
 /// compilada en `economics::CHECKPOINT_AUTHORITY_KEYS`.
 pub fn authority_key_for_chain(chain_id: &str) -> Option<VerifyingKey> {
-    if let Ok(value) = std::env::var(AUTHORITY_PUBKEY_ENV) {
-        if !value.trim().is_empty() {
-            return parse_public_key(&value);
-        }
+    if let Some(value) = authority_env(AUTHORITY_PUBKEY_ENV, chain_id) {
+        return parse_public_key(&value);
+    }
+    if let Some(((ed25519, _), _, _)) = authority_from_file(chain_id).ok()? {
+        return parse_public_key(&ed25519);
     }
     crate::economics::CHECKPOINT_AUTHORITY_KEYS
         .iter()
@@ -692,10 +762,9 @@ pub fn authority_keys_for_chain(chain_id: &str) -> Option<AuthorityKeys> {
     let ed25519 = authority_key_for_chain(chain_id)?;
     #[cfg(feature = "pq-experimental")]
     {
-        let configured = std::env::var(AUTHORITY_MLDSA_PUBKEY_ENV)
-            .ok()
-            .filter(|value| !value.trim().is_empty());
-        let hex_key = match configured {
+        let configured = authority_env(AUTHORITY_MLDSA_PUBKEY_ENV, chain_id);
+        let from_file = authority_from_file(chain_id).ok()?.map(|((_, mldsa), _, _)| mldsa);
+        let hex_key = match configured.or(from_file) {
             Some(value) => Some(value),
             None => crate::economics::CHECKPOINT_AUTHORITY_MLDSA_KEYS
                 .iter()
@@ -728,12 +797,11 @@ pub fn authority_keys_for_chain(chain_id: &str) -> Option<AuthorityKeys> {
 /// con menos firmas por un error.
 #[cfg(feature = "pq-experimental")]
 fn cosigners_for_chain(chain_id: &str, first: &AuthorityKeys) -> Result<Option<Cosigners>, ()> {
-    let configured = std::env::var(AUTHORITY_THRESHOLD_ENV)
-        .ok()
-        .filter(|value| !value.trim().is_empty());
+    let configured = authority_env(AUTHORITY_THRESHOLD_ENV, chain_id);
+    let from_file = authority_from_file(chain_id).map_err(drop)?;
     let (threshold, others): (usize, Vec<(String, String)>) = match configured {
         Some(threshold) => {
-            let others = std::env::var(AUTHORITY_COSIGNERS_ENV).unwrap_or_default();
+            let others = authority_env(AUTHORITY_COSIGNERS_ENV, chain_id).unwrap_or_default();
             let others = others
                 .split(',')
                 .filter(|pair| !pair.trim().is_empty())
@@ -744,6 +812,11 @@ fn cosigners_for_chain(chain_id: &str, first: &AuthorityKeys) -> Result<Option<C
                 })
                 .collect::<Result<_, _>>()?;
             (threshold.trim().parse().map_err(drop)?, others)
+        }
+        // La mainnet es siempre de k de n (versión 3), aunque tenga una clave.
+        None if from_file.is_some() => {
+            let (_, threshold, others) = from_file.expect("checked");
+            (threshold, others)
         }
         None => match crate::economics::CHECKPOINT_AUTHORITY_COSIGNERS
             .iter()
@@ -1343,6 +1416,33 @@ mod tests {
     use super::*;
 
     const CHAIN: &str = "zoka-test-checkpoints";
+
+    /// The authority variables are for local networks and the mainnet
+    /// rehearsal: once the mainnet genesis is in the binary, they no longer
+    /// reach the mainnet. The testnet keeps the behavior it had.
+    #[test]
+    fn the_launched_mainnet_ignores_the_authority_variables() {
+        use crate::economics::{
+            QUANTIC_PQ_MAINNET_CHAIN_ID, QUANTIC_PQ_MAINNET_GENESIS, QUANTIC_PQ_TESTNET_CHAIN_ID,
+        };
+        assert!(authority_env_allowed(QUANTIC_PQ_TESTNET_CHAIN_ID));
+        assert!(authority_env_allowed(CHAIN));
+        assert_eq!(
+            authority_env_allowed(QUANTIC_PQ_MAINNET_CHAIN_ID),
+            QUANTIC_PQ_MAINNET_GENESIS.is_none()
+        );
+        if QUANTIC_PQ_MAINNET_GENESIS.is_some() {
+            let stranger = hex::encode(key(77).verifying_key().to_bytes());
+            std::env::set_var(AUTHORITY_PUBKEY_ENV, &stranger);
+            let mainnet = authority_key_for_chain(QUANTIC_PQ_MAINNET_CHAIN_ID)
+                .map(|k| hex::encode(k.to_bytes()));
+            let testnet = authority_key_for_chain(QUANTIC_PQ_TESTNET_CHAIN_ID)
+                .map(|k| hex::encode(k.to_bytes()));
+            std::env::remove_var(AUTHORITY_PUBKEY_ENV);
+            assert_ne!(mainnet.as_deref(), Some(stranger.as_str()));
+            assert_eq!(testnet.as_deref(), Some(stranger.as_str()));
+        }
+    }
 
     fn key(byte: u8) -> SigningKey {
         SigningKey::from_bytes(&[byte; 32])

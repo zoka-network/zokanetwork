@@ -1,0 +1,11 @@
+{
+  "schema": "zoka-quantic-checkpoint-authority-v1",
+  "chain_id": "zoka-quantic-mainnet",
+  "threshold": 2,
+  "keys": [],
+  "notes": [
+    "The checkpoint authority of Zoka Quantic Mainnet: hybrid keys (Ed25519 + ML-DSA-65), k of n. The node and the light wallets (zoka-light: the phone and the web wallet) compile this one file.",
+    "Empty until the key ceremony (stage 4 of docs/HOJA-MAINNET.md): with no keys the chain has no authority and only work counts. Each key is printed by its node with `quantic-pq-node authority-public --authority DIR`; only the public halves go here.",
+    "Once the mainnet genesis is fixed in the binary, the authority environment variables (ZOKA_CHECKPOINT_AUTHORITY_*) are ignored for this chain: only these keys count."
+  ]
+}
