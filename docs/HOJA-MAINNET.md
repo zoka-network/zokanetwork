@@ -45,17 +45,19 @@ documento: solo sus partes públicas.
 - **Actualizaciones por altura** (`proof_version_allowed`): la mainnet se
   podrá mejorar sin reiniciarla.
 
+**Avance del 8/12 (rama `mainnet-red`):** la mainnet ya está en el código,
+como «antes del génesis». Lo hecho está tachado en las etapas 0 y 1, y el
+manual del día L es [MAINNET-GENESIS.md](MAINNET-GENESIS.md).
+
 **No está:**
 
-- **El nodo no conoce la mainnet:** `Profile` tiene solo regtest y testnet
-  (`src/quantic/stark.rs`), y `--network mainnet` da error a propósito.
 - **Archivos viejos:** `docs/quantic-mainnet-network.v1.json`,
   `docs/quantic-mainnet-genesis.v1.json` y la constante `QUANTIC_MAINNET_CHAIN_ID`
   (`src/economics.rs`) son del diseño del 21/10 (Ironwood y Halo 2). Lo mismo
   [HOJA-DE-RUTA-mainnet-postcuantica.md](HOJA-DE-RUTA-mainnet-postcuantica.md):
   es historia, no plan.
-- **Las apps solo conocen la testnet:** ZSilent, ZKAPriv, la billetera web,
-  ZokaScan y los ids de cadena de `zoka-light` y del WASM.
+- **Las apps solo conocen la testnet:** ZSilent, ZKAPriv, la billetera web y
+  ZokaScan. Los ids de `zoka-light` y del WASM ya están, desde el 8/12.
 - **No hay semillas, claves de autoridad, billetera del premine ni génesis de
   la mainnet.**
 - **No hay alertas:** si la autoridad deja de firmar, nadie se entera. Hoy
@@ -86,15 +88,17 @@ usuario (releases, `main`, servidores, sitios).
 Lo que no se puede cambiar después del génesis sin una actualización de red
 queda escrito con su valor y el lugar del código:
 
-- [ ] Prefijos (`zq2`, `zqi2`), memo de 512 bytes, comisión exacta (100 atoms
+- [x] Prefijos (`zq2`, `zqi2`), memo de 512 bytes, comisión exacta (100 atoms
       por nota de la forma), maduración, ventana de anclas (30 bloques).
-- [ ] Formato de transacción y de bloque, tope de 16 pagos por bloque
+- [x] Formato de transacción y de bloque, tope de 16 pagos por bloque
       (decidido el 27/11), bloque de 120 s.
 - [ ] Emisión (D1), ASERT (vida media, dificultad inicial revisada con los
-      datos de la testnet) y su anclaje (D2).
-- [ ] Prueba v4 desde el bloque 1 y regla de autoridad (híbrida, k de n).
-- [ ] Documento `docs/MAINNET-PROTOCOLO.md` con la tabla. Cualquier cambio
-      posterior va por altura, como en la testnet.
+      datos de la testnet) y su anclaje (D2). El anclaje (D2) ya está. La
+      emisión queda igual a la de la testnet hasta que el usuario decida D1.
+      La dificultad inicial (16 bits) se revisa con el ensayo.
+- [x] Prueba v4 desde el bloque 1 y regla de autoridad (híbrida, k de n).
+- [x] Documento [MAINNET-PROTOCOLO.md](MAINNET-PROTOCOLO.md) con la tabla.
+      Cualquier cambio posterior va por altura, como en la testnet.
 
 Las mejoras ya planeadas no frenan la mainnet: entran después, por altura.
 Son la coinbase con varias salidas para pools, la comisión según la ocupación
@@ -102,29 +106,44 @@ y la poda de pruebas debajo de un checkpoint.
 
 ### Etapa 1: la mainnet en el código (pide D1 y D2)
 
-- [ ] `Profile::MAINNET` en el nodo, con:
-  - chain id propio (propuesta: `zoka-quantic-mainnet-v1`);
+- [x] `Profile::MAINNET` en el nodo, con:
+  - chain id propio: `zoka-quantic-mainnet` (sin número: no se reinicia);
   - red 1 del pool y RandomX;
-  - puertos propios, para que las dos redes convivan en la misma PC;
-  - semillas y relays propios;
-  - claves de autoridad propias (vacías hasta la etapa 4);
-  - génesis sin fijar hasta el día L.
-- [ ] Ids de cadena de la mainnet en `zoka-light`, en el WASM de la billetera
-      y en `stark_pool_network`.
-- [ ] El anclaje de la ASERT según D2, con pruebas.
-- [ ] Pruebas de que las redes no se mezclan en ningún sentido:
-  - bloques, pagos, checkpoints y direcciones de una red rechazados en la otra;
-  - una billetera de testnet no abre en la mainnet;
-  - un nodo de testnet no sigue a uno de mainnet.
-- [ ] Pruebas de la emisión de la mainnet (premine, 12 → 6 ZKA, tope).
-- [ ] Reemplazar los archivos viejos de la mainnet, o marcarlos como
-      históricos (ver «No está»).
-- [ ] El comando que crea el bloque 1 de la mainnet con el premine a una
-      dirección dada (como se hizo con la testnet el 11/11) y lo fija en el
-      binario.
+  - API en el 9240 (la testnet usa el 9140), para que las dos redes convivan
+    en la misma PC; Stratum y P2P se eligen al arrancar;
+  - manifiesto propio (`docs/quantic-pq-mainnet-network.v1.json`, sin
+    semillas hasta la etapa 4) y relays activados;
+  - claves de autoridad en un solo archivo, que compilan el nodo y
+    `zoka-light` (`crates/zoka-light/authority/quantic-mainnet.json`, vacío
+    hasta la etapa 4). Con el génesis fijo, las variables de entorno de la
+    autoridad no valen para la mainnet;
+  - génesis sin fijar hasta el día L. Mientras tanto, el nodo la sirve solo con
+    `--pre-genesis yes` (el ensayo).
+- [x] Ids de cadena de la mainnet en `zoka-light`, en el WASM de la billetera
+      y en `stark_pool_network`. El motor del teléfono elige la red por nombre
+      y ya la conoce.
+- [x] El anclaje de la ASERT según D2, con pruebas. Ancla en el bloque 2. De
+      paso, el objetivo de cada bloque ya no recorre toda la cadena: cada
+      bloque guarda la hora del ancla. La testnet sigue con su regla, y una
+      prueba compara con la fórmula de la 5.1.x.
+- [x] Pruebas de que las redes no se mezclan:
+  - bloques, direcciones, manifiestos y checkpoints de una red rechazados en
+    la otra;
+  - una billetera de testnet no abre en la mainnet, ni al revés;
+  - el saludo P2P ya rechazaba otra cadena.
+- [x] Emisión: el bloque 1 lleva el premine a la dirección dada. El
+      subsidio y el tope son los de la testnet, con sus pruebas (D1).
+- [x] Archivos viejos: quedan donde están, porque el código de Orchard los
+      incluye. [MAINNET-PROTOCOLO.md](MAINNET-PROTOCOLO.md) dice que son del
+      diseño del 21/10.
+- [x] El comando que crea el bloque 1: `zoka quantic-pq genesis`. Y
+      `scripts/mainnet-genesis.py`, que además fija el hash y activa el
+      manifiesto. Para la ceremonia está
+      `zoka quantic-pq-node authority-keygen`.
 
 Puede salir en una versión del nodo (5.2.0) con la mainnet «antes del
-génesis»: el binario la conoce, pero no se puede minar.
+génesis»: el binario la conoce, pero solo la sirve para un ensayo. Para la
+testnet no cambia nada.
 
 ### Etapa 2: ensayo general (pide la etapa 1)
 
@@ -217,6 +236,11 @@ tira:
       mainnet (ya acordado).
 - [ ] Datos para los sitios de precios: emisión, circulante, explorador,
       contacto (`zokanetwork@proton.me`).
+- [ ] Referencia completa de `quantic-pq-wallet-rpc` en la guía para
+      exchanges, con ejemplos cortos en TypeScript y Python: depósito,
+      confirmación (`finalized`) y retiro. No hace falta un SDK por lenguaje:
+      el RPC con JSON se llama desde cualquiera, como `monero-wallet-rpc`
+      (decidido el 8/12).
 
 ### Etapa 7: el día del lanzamiento (pide todo lo anterior, D7 y D8)
 
@@ -249,6 +273,9 @@ tira:
 - La poda de pruebas debajo de un checkpoint y, más adelante, la agregación.
 - La testnet sigue para probar cada actualización antes que la mainnet.
 - iOS, según la adopción.
+- Si aparecen billeteras de terceros: publicar en npm el WASM de la billetera
+  web (`zoka-pq-wallet-wasm`) como paquete. Va fuera de la cadena, así que no
+  pide ninguna actualización de red.
 
 ## Orden sugerido
 
