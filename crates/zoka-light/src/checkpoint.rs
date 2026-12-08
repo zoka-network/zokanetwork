@@ -16,6 +16,12 @@ const SIGNING_DOMAIN_V3: &[u8] = b"zoka-signed-checkpoint-v3";
 
 /// La cadena de la testnet v3.
 pub const QUANTIC_PQ_TESTNET_CHAIN_ID: &str = "zoka-quantic-testnet-v3";
+/// La cadena de la mainnet (`zoka-quantic-mainnet`, como en el nodo).
+pub const QUANTIC_PQ_MAINNET_CHAIN_ID: &str = "zoka-quantic-mainnet";
+/// Su autoridad: el mismo archivo que compila el nodo
+/// (`checkpoint_authority::MAINNET_AUTHORITY_FILE`). Sin claves todavía, la
+/// mainnet no tiene autoridad y una billetera liviana no la sigue.
+pub const QUANTIC_MAINNET_AUTHORITY_FILE: &str = include_str!("../authority/quantic-mainnet.json");
 /// La testnet v2: misma autoridad, con la versión 2. Sus checkpoints reales se
 /// guardan como vectores de prueba.
 pub const QUANTIC_PQ_TESTNET_V2_CHAIN_ID: &str = "zoka-quantic-testnet-v2";
@@ -122,6 +128,9 @@ impl AuthorityKey {
     /// cadena de Quantic que una billetera liviana sigue. La autoridad entera
     /// (con las demás claves de un k de n) es [`Authority::for_chain`].
     pub fn for_chain(chain_id: &str) -> Option<Self> {
+        if chain_id == QUANTIC_PQ_MAINNET_CHAIN_ID {
+            return mainnet_authority_keys().ok()?.0.into_iter().next();
+        }
         (chain_id == QUANTIC_PQ_TESTNET_CHAIN_ID || chain_id == QUANTIC_PQ_TESTNET_V2_CHAIN_ID)
             .then(|| Self::from_hex(QUANTIC_TESTNET_AUTHORITY, QUANTIC_TESTNET_AUTHORITY_MLDSA))
             .flatten()
@@ -195,6 +204,11 @@ impl Authority {
     /// La compilada para `chain_id`: la testnet v2 con su clave, la v3 con su
     /// conjunto de k de n.
     pub fn for_chain(chain_id: &str) -> Option<Self> {
+        if chain_id == QUANTIC_PQ_MAINNET_CHAIN_ID {
+            // Siempre de k de n (versión 3), como en el nodo.
+            let (keys, threshold) = mainnet_authority_keys().ok()?;
+            return (!keys.is_empty()).then(|| Self::cosigned(keys, threshold)).flatten();
+        }
         let first =
             AuthorityKey::from_hex(QUANTIC_TESTNET_AUTHORITY, QUANTIC_TESTNET_AUTHORITY_MLDSA)?;
         match chain_id {
@@ -221,6 +235,44 @@ impl Authority {
     pub fn keys(&self) -> &[AuthorityKey] {
         &self.keys
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorityFile {
+    schema: String,
+    chain_id: String,
+    threshold: usize,
+    keys: Vec<AuthorityFileKey>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    notes: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorityFileKey {
+    #[allow(dead_code)]
+    label: String,
+    ed25519: String,
+    mldsa65: String,
+}
+
+/// Las claves y el umbral de [`QUANTIC_MAINNET_AUTHORITY_FILE`]. `Err` si el
+/// archivo está mal o tiene una clave que no lo es: entonces no hay autoridad.
+pub fn mainnet_authority_keys() -> Result<(Vec<AuthorityKey>, usize), String> {
+    let file: AuthorityFile =
+        serde_json::from_str(QUANTIC_MAINNET_AUTHORITY_FILE).map_err(|e| e.to_string())?;
+    if file.schema != "zoka-quantic-checkpoint-authority-v1" || file.chain_id != QUANTIC_PQ_MAINNET_CHAIN_ID {
+        return Err("the compiled mainnet authority file is for another chain".into());
+    }
+    let keys = file
+        .keys
+        .iter()
+        .map(|key| AuthorityKey::from_hex(&key.ed25519, &key.mldsa65))
+        .collect::<Option<Vec<_>>>()
+        .ok_or("a mainnet authority key is not a valid hybrid key")?;
+    Ok((keys, file.threshold))
 }
 
 fn checkpoint_body(chain_id: &str, height: u64, block_hash: &str) -> Vec<u8> {

@@ -1101,8 +1101,8 @@ fn summary_response(state: &NodeState, block: &Block) -> ApiResult<Response> {
 }
 
 /// The target `block` had to meet: [`super::target_for_child`] of its parent,
-/// reading block 1 directly instead of walking back to it (a public chain has
-/// a single block 1, fixed in the binary).
+/// reading the canonical ASERT anchor directly instead of walking back to it
+/// (a public chain's anchor is buried under its checkpoints).
 fn target_of(state: &NodeState, block: &Block) -> ApiResult<num_bigint::BigUint> {
     if block.header.block_height <= super::GENESIS_HEIGHT {
         return child_target(state, &state.profile.genesis_parent());
@@ -1117,27 +1117,32 @@ fn target_of(state: &NodeState, block: &Block) -> ApiResult<num_bigint::BigUint>
 
 /// The target of the block after `parent`.
 fn child_target(state: &NodeState, parent: &Block) -> ApiResult<num_bigint::BigUint> {
-    let genesis_time = if parent.header.block_height < super::GENESIS_HEIGHT {
-        0
-    } else {
-        genesis_time(state)?
-    };
-    target_after(state, parent, genesis_time)
+    let anchor = anchor_time(state)?;
+    target_after(state, parent, anchor)
 }
 
-fn genesis_time(state: &NodeState) -> ApiResult<u64> {
+/// The time of the canonical block the ASERT is anchored on
+/// ([`super::asert_anchor_height`]): block 1 on the testnet, block 2 on the
+/// mainnet. `None` while the chain is below it.
+fn anchor_time(state: &NodeState) -> ApiResult<Option<u64>> {
+    let height = super::asert_anchor_height_for_chain(state.profile.chain_id)
+        .ok_or_else(|| ApiError::internal("not a Quantic chain"))?;
     Ok(state
         .storage
-        .get_canonical_block_by_height(super::GENESIS_HEIGHT)
+        .get_canonical_block_by_height(height)
         .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::internal("block 1 is missing"))?
-        .header
-        .timestamp)
+        .map(|block| block.header.timestamp))
 }
 
-/// [`child_target`] with block 1's time already read.
-fn target_after(state: &NodeState, parent: &Block, genesis_time: u64) -> ApiResult<num_bigint::BigUint> {
-    let anchor = if parent.header.block_height < super::GENESIS_HEIGHT { 0 } else { genesis_time };
+/// [`child_target`] with the anchor's time already read.
+fn target_after(state: &NodeState, parent: &Block, anchor: Option<u64>) -> ApiResult<num_bigint::BigUint> {
+    let anchor_height = super::asert_anchor_height_for_chain(state.profile.chain_id)
+        .ok_or_else(|| ApiError::internal("not a Quantic chain"))?;
+    let anchor = if parent.header.block_height < anchor_height.max(super::GENESIS_HEIGHT) {
+        0
+    } else {
+        anchor.ok_or_else(|| ApiError::internal("the ASERT anchor block is missing"))?
+    };
     super::target_for_child_after(state.profile.chain_id, parent, anchor).map_err(ApiError::internal)
 }
 
@@ -1197,7 +1202,7 @@ async fn block_stats(
             return Ok(cached(json_response(StatusCode::OK, &body)?, "public, max-age=30"));
         }
         let start = end.saturating_sub(count - 1).max(super::GENESIS_HEIGHT);
-        let genesis = genesis_time(&state)?;
+        let anchor = anchor_time(&state)?;
         let mut parent = if start == super::GENESIS_HEIGHT {
             state.profile.genesis_parent()
         } else {
@@ -1214,7 +1219,7 @@ async fn block_stats(
                 .get_canonical_block_by_height(height)
                 .map_err(ApiError::internal)?
                 .ok_or_else(|| ApiError::internal("a canonical block is missing"))?;
-            let target = target_after(&state, &parent, genesis)?;
+            let target = target_after(&state, &parent, anchor)?;
             let interval = (height > super::GENESIS_HEIGHT)
                 .then(|| block.header.timestamp.saturating_sub(parent.header.timestamp));
             entries.push(serde_json::json!({

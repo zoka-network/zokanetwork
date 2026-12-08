@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     economics::{
-        chain_uses_randomx, pow_algorithm_for_chain, QUANTIC_PQ_REGTEST_CHAIN_ID,
-        QUANTIC_PQ_TESTNET_CHAIN_ID, QUANTIC_PQ_TESTNET_GENESIS,
+        chain_uses_randomx, pow_algorithm_for_chain, QUANTIC_PQ_MAINNET_CHAIN_ID,
+        QUANTIC_PQ_MAINNET_GENESIS, QUANTIC_PQ_REGTEST_CHAIN_ID, QUANTIC_PQ_TESTNET_CHAIN_ID,
+        QUANTIC_PQ_TESTNET_GENESIS,
     },
     state::chain::genesis_parent_for,
     storage::RocksDbStorage,
@@ -54,7 +55,17 @@ impl Profile {
         name: "testnet",
         genesis: QUANTIC_PQ_TESTNET_GENESIS,
     };
-    pub const ALL: [Self; 2] = [Self::REGTEST, Self::TESTNET];
+    /// The mainnet (`docs/HOJA-MAINNET.md`): RandomX, network 1 (`zq2…`).
+    /// Its ASERT is anchored on block 2 (`super::asert_anchor_height`), so
+    /// the genesis can be made ahead of the launch. Without a fixed genesis
+    /// it is pre-genesis.
+    pub const MAINNET: Self = Self {
+        chain_id: QUANTIC_PQ_MAINNET_CHAIN_ID,
+        network: 1,
+        name: "mainnet",
+        genesis: QUANTIC_PQ_MAINNET_GENESIS,
+    };
+    pub const ALL: [Self; 3] = [Self::REGTEST, Self::TESTNET, Self::MAINNET];
 
     pub fn for_chain(chain_id: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|p| p.chain_id == chain_id)
@@ -73,7 +84,24 @@ impl Profile {
         Self::ALL
             .into_iter()
             .find(|p| p.name == name)
-            .ok_or_else(|| format!("unknown STARK network {name}; use regtest or testnet"))
+            .ok_or_else(|| format!("unknown STARK network {name}; use regtest, testnet or mainnet"))
+    }
+    /// A chain anyone can join: built-in seeds, relays on by default.
+    pub fn is_public(&self) -> bool {
+        *self == Self::TESTNET || *self == Self::MAINNET
+    }
+    /// The mainnet before its block 1 is fixed in the binary.
+    pub fn is_pre_genesis_mainnet(&self) -> bool {
+        *self == Self::MAINNET && self.genesis.is_none()
+    }
+    /// Where the node's local API listens by default: the mainnet has its
+    /// own port, so a testnet node and a mainnet node can share a computer.
+    pub fn default_api(&self) -> &'static str {
+        if *self == Self::MAINNET {
+            "127.0.0.1:9240"
+        } else {
+            "127.0.0.1:9140"
+        }
     }
     pub fn genesis_parent(&self) -> Block {
         genesis_parent_for(self.chain_id)
@@ -440,13 +468,17 @@ pub fn store(storage: &RocksDbStorage, block: &Block, validated: &Validated) -> 
             postcard::to_allocvec(&validated.record).map_err(err)?,
         )
         .map_err(err)?;
-    // The shared difficulty/timestamp walker only needs these common fields.
+    // The shared difficulty/timestamp walker only needs these common fields,
+    // plus the time of the branch's ASERT anchor so the next target is read,
+    // not walked for.
     let meta = super::QuanticBlockMeta {
         height: block.header.block_height,
         prev_hash: block.header.prev_hash.clone(),
         timestamp: block.header.timestamp,
         tree_root: digest_hex(&validated.record.state.root),
         coinbase_commitments: vec![],
+        anchor_time: super::anchor_time_for_new_block(storage, validated.record.state.network, block)
+            .map_err(err)?,
     };
     storage
         .put_raw(
@@ -766,7 +798,8 @@ mod tests {
     fn profiles_keep_testnet_and_regtest_chains_apart() {
         assert_eq!(Profile::for_chain(CHAIN), Some(P));
         assert_eq!(Profile::named("testnet").unwrap(), Profile::TESTNET);
-        assert!(Profile::named("mainnet").is_err());
+        assert_eq!(Profile::named("mainnet").unwrap(), Profile::MAINNET);
+        assert!(Profile::named("zenith").is_err());
         assert!(!P.xmrig_compatible());
         assert!(Profile::TESTNET.xmrig_compatible());
         assert_eq!(Profile::TESTNET.pow_algorithm(), "zoka-randomx-v1");
@@ -808,6 +841,190 @@ mod tests {
         assert!(Profile::TESTNET.chain_id.ends_with("-v3"));
         let err = validate(&db, Profile::TESTNET, &block, &parent).err().unwrap();
         assert!(err.contains("genesis"), "{err}");
+    }
+
+    /// The mainnet is a chain of its own: its id, network byte, addresses,
+    /// blocks and API port are not the testnet's, and its block 1 pays the
+    /// premine to the address it is given.
+    #[test]
+    fn the_mainnet_is_its_own_chain() {
+        assert_eq!(Profile::for_chain("zoka-quantic-mainnet"), Some(Profile::MAINNET));
+        assert_eq!(Profile::MAINNET.network, 1);
+        assert!(Profile::MAINNET.is_public() && Profile::TESTNET.is_public() && !P.is_public());
+        assert!(Profile::MAINNET.xmrig_compatible());
+        assert_eq!(Profile::MAINNET.pow_algorithm(), "zoka-randomx-v1");
+        assert_eq!(Profile::MAINNET.is_pre_genesis_mainnet(), Profile::MAINNET.genesis.is_none());
+        assert!(!Profile::TESTNET.is_pre_genesis_mainnet() && !P.is_pre_genesis_mainnet());
+        assert_ne!(Profile::MAINNET.default_api(), Profile::TESTNET.default_api());
+        assert_ne!(
+            Profile::MAINNET.genesis_parent().header.hash,
+            Profile::TESTNET.genesis_parent().header.hash
+        );
+        let ids: BTreeSet<_> = Profile::ALL.iter().map(|p| p.chain_id).collect();
+        let networks: BTreeSet<_> = Profile::ALL.iter().map(|p| p.network).collect();
+        assert_eq!((ids.len(), networks.len()), (Profile::ALL.len(), Profile::ALL.len()));
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        // The rules as they will be on launch day, before the hash is fixed.
+        let mainnet = Profile {
+            genesis: None,
+            ..Profile::MAINNET
+        };
+        let testnet = Profile {
+            genesis: None,
+            ..Profile::TESTNET
+        };
+        let cold = Account::from_seed(&[6; 32], 1, 0).unwrap();
+        assert!(cold.address().encode().unwrap().starts_with("zq2"));
+        let tester = Account::from_seed(&[6; 32], 2, 0).unwrap();
+        assert!(tester.address().encode().unwrap().starts_with("zqtest2"));
+        // Each chain pays only its own addresses...
+        let parent = mainnet.genesis_parent();
+        let test_parent = testnet.genesis_parent();
+        assert!(template(&db, mainnet, &parent, &tester.address(), vec![], 1_700_000_000).is_err());
+        assert!(template(&db, testnet, &test_parent, &cold.address(), vec![], 1_700_000_000).is_err());
+        // ...and takes only its own blocks.
+        let block = template(&db, mainnet, &parent, &cold.address(), vec![], 1_700_000_000).unwrap();
+        validate(&db, mainnet, &block, &parent).unwrap();
+        assert!(validate(&db, testnet, &block, &parent).is_err());
+        let test_block =
+            template(&db, testnet, &test_parent, &tester.address(), vec![], 1_700_000_000).unwrap();
+        assert!(validate(&db, mainnet, &test_block, &test_parent).is_err());
+        assert_ne!(block.header.prev_hash, test_block.header.prev_hash);
+        // Block 1 is the premine, to the cold address and nobody else.
+        let txs = decode(&block).unwrap();
+        assert_eq!(txs.len(), 1);
+        let (note, _) = cold
+            .receive(txs[0].statement.commitments[0], &txs[0].envelopes[0])
+            .unwrap();
+        assert_eq!(note.value, PREMINE);
+        assert!(tester
+            .receive(txs[0].statement.commitments[0], &txs[0].envelopes[0])
+            .is_err());
+        // Once its hash is fixed, no other block 1 is the mainnet's.
+        let launched = Profile {
+            genesis: Some("00"),
+            ..mainnet
+        };
+        let err = validate(&db, launched, &block, &parent).err().unwrap();
+        assert!(err.contains("genesis"), "{err}");
+    }
+
+    /// The mainnet's ASERT counts from block 2: a genesis made days before
+    /// the launch does not make the first blocks cheap. Until block 2 and for
+    /// its child the target is the starting one, whatever the clock says.
+    #[test]
+    fn the_mainnet_difficulty_starts_at_block_2() {
+        use super::super::difficulty::{asert_target, initial_difficulty_bits, target_for_bits};
+        use zoka_quantic::Network;
+        let mainnet = Profile::MAINNET.chain_id;
+        assert_eq!(super::super::asert_anchor_height(Network::Mainnet), 2);
+        assert_eq!(super::super::asert_anchor_height(Network::Testnet), 1);
+        let initial = target_for_bits(initial_difficulty_bits(Network::Mainnet));
+        let at = |height: u64, timestamp: u64| {
+            let mut block = Profile::MAINNET.genesis_parent();
+            block.header.block_height = height;
+            block.header.timestamp = timestamp;
+            block
+        };
+        let genesis_time = 1_700_000_000;
+        let launch = genesis_time + 3 * 86_400;
+        let target = |parent: &Block, anchor: u64| {
+            super::super::target_for_child_after(mainnet, parent, anchor).unwrap()
+        };
+        // Block 1 and block 2: the starting target.
+        assert_eq!(target(&Profile::MAINNET.genesis_parent(), 0), initial);
+        assert_eq!(target(&at(1, genesis_time), 0), initial);
+        // Block 3, three days after the genesis: still the starting target
+        // (anchored on the testnet's rule it would be the easiest one).
+        assert_eq!(target(&at(2, launch), launch), initial);
+        assert_eq!(asert_target(&initial, launch as i64 - genesis_time as i64, 1), super::super::difficulty::max_target());
+        // From there on, ASERT from block 2: on schedule it stays, ahead of
+        // it the target falls (harder), behind it the target rises (easier).
+        assert_eq!(target(&at(12, launch + 1_200), launch), initial);
+        assert!(target(&at(12, launch + 600), launch) < initial);
+        assert!(target(&at(12, launch + 7_200), launch) > initial);
+        assert_eq!(
+            target(&at(12, launch + 600), launch),
+            asert_target(&initial, 600, 10)
+        );
+    }
+
+    /// The testnet keeps the rule it launched with: ASERT from block 1, the
+    /// same target as before the mainnet's anchor existed.
+    #[test]
+    fn the_testnet_difficulty_is_unchanged() {
+        use super::super::difficulty::{asert_target, initial_difficulty_bits, target_for_bits};
+        let testnet = Profile::TESTNET.chain_id;
+        let initial = target_for_bits(initial_difficulty_bits(zoka_quantic::Network::Testnet));
+        let genesis_time = 1_762_840_000u64;
+        // The rule of the 5.1.x nodes, written out.
+        let before = |height: u64, timestamp: u64| {
+            if height < 1 {
+                initial.clone()
+            } else {
+                asert_target(&initial, timestamp as i64 - genesis_time as i64, (height - 1) as i64)
+            }
+        };
+        for (height, timestamp) in [
+            (0, 0),
+            (1, genesis_time),
+            (2, genesis_time + 30),
+            (100, genesis_time + 120 * 99),
+            (10_000, genesis_time + 120 * 9_999 - 4_000),
+            (18_460, genesis_time + 120 * 18_459 + 9_000),
+        ] {
+            let mut parent = Profile::TESTNET.genesis_parent();
+            parent.header.block_height = height;
+            parent.header.timestamp = timestamp;
+            let now = super::super::target_for_child_after(testnet, &parent, genesis_time).unwrap();
+            assert_eq!(now, before(height, timestamp), "height {height}");
+        }
+    }
+
+    /// Each block's record keeps the time of its branch's ASERT anchor, so
+    /// the next target is read instead of walked for; a record from before
+    /// that (5.1.x) makes the node walk the branch once, to the same answer.
+    #[test]
+    fn the_anchor_time_is_read_from_the_tip_and_walked_for_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let miner = Account::from_seed(&[9; 32], 3, 0).unwrap().address();
+        let mut parent = P.genesis_parent();
+        let mut blocks = vec![];
+        for step in 0..5u64 {
+            let block = mine(&db, P, &parent, &miner, vec![], 1_700_000_000 + 120 * step).unwrap();
+            apply_block(&db, CHAIN, &block).unwrap();
+            parent = block.clone();
+            blocks.push(block);
+        }
+        let genesis_time = blocks[0].header.timestamp;
+        let meta = |block: &Block| super::super::read_meta(&db, &block.header.hash).unwrap().unwrap();
+        for block in &blocks {
+            assert_eq!(meta(block).anchor_time, Some(genesis_time), "block {}", block.header.block_height);
+        }
+        let anchor = |block: &Block| {
+            super::super::branch_anchor_time(&db, 1, &block.header.hash, block.header.block_height).unwrap()
+        };
+        assert_eq!(anchor(&blocks[4]), Some(genesis_time));
+        // Records written by 5.1.x nodes have no anchor time.
+        for block in &blocks[1..] {
+            let mut old = meta(block);
+            old.anchor_time = None;
+            db.put_raw(
+                &format!("{}{}", super::super::META_KEY_PREFIX, block.header.hash),
+                serde_json::to_vec(&old).unwrap(),
+            )
+            .unwrap();
+            assert!(!String::from_utf8(serde_json::to_vec(&old).unwrap()).unwrap().contains("anchor_time"));
+        }
+        assert_eq!(anchor(&blocks[4]), Some(genesis_time));
+        // The next block stores it again, and below the anchor there is none.
+        let next = mine(&db, P, &blocks[4], &miner, vec![], 1_700_000_600).unwrap();
+        apply_block(&db, CHAIN, &next).unwrap();
+        assert_eq!(meta(&next).anchor_time, Some(genesis_time));
+        assert_eq!(anchor(&P.genesis_parent()), None);
     }
 
     /// Light wallets recompute what a header commits to with

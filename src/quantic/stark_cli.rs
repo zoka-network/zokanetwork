@@ -299,6 +299,56 @@ pub(crate) fn open_db(
     Ok((db, profile))
 }
 
+/// `genesis`: block 1 of the mainnet, with the premine to `--to` (a full
+/// `zq2…` address, from a wallet made offline), mined at the starting
+/// difficulty on a new database and written to `--out`. Only while this
+/// binary has no mainnet genesis: once its hash is fixed there is no other.
+fn mainnet_genesis(args: &[String]) -> Result<Block, String> {
+    if network_option(args)? != Some(Profile::MAINNET) {
+        return Err("genesis is only for --network mainnet".into());
+    }
+    if let Some(hash) = Profile::MAINNET.genesis {
+        return Err(format!("this binary already fixes the mainnet genesis {hash}"));
+    }
+    let out = path(args, "--out")?;
+    if out.exists() {
+        return Err("output already exists".into());
+    }
+    let db_path = path(args, "--db")?;
+    if db_path.exists() && fs::read_dir(&db_path).map_err(error)?.next().is_some() {
+        return Err("genesis needs a new, empty --db directory".into());
+    }
+    let to = recipient(args, Profile::MAINNET)?;
+    let (db, profile) = open_db(&db_path, Some(Profile::MAINNET))?;
+    let parent = profile.genesis_parent();
+    let mut block = stark::template(&db, profile, &parent, &to, vec![], super::now_secs())?;
+    // RandomX at the starting difficulty: on every core but one, so the
+    // launch waits minutes, not an hour.
+    let target = super::compact_target_for_child(&db, profile.chain_id, &parent).map_err(error)?;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().saturating_sub(1))
+        .unwrap_or(1)
+        .max(1);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    match super::miner::solve_pow_parallel(
+        profile.chain_id,
+        &mut block,
+        target,
+        threads,
+        std::time::Duration::MAX,
+        &stop,
+    )? {
+        super::miner::PowOutcome::Solved => {}
+        super::miner::PowOutcome::Interrupted => return Err("mining block 1 stopped".into()),
+    }
+    let result = apply_block(&db, profile.chain_id, &block).map_err(error)?;
+    if result.height != 1 {
+        return Err(format!("expected block 1, applied block {}", result.height));
+    }
+    write_new(&out, &serde_json::to_vec(&block).map_err(error)?)?;
+    Ok(block)
+}
+
 pub(crate) fn tip(db: &RocksDbStorage, profile: Profile) -> Result<Block, String> {
     if db.get_chain_height().map_err(error)? == 0 {
         return Ok(profile.genesis_parent());
@@ -612,6 +662,9 @@ balance --db DIR --wallet FILE [--password-stdin]\n\
 send --db DIR --wallet FILE --to ADDRESS --amount-atoms N --out FILE [--memo TEXT]\n\
 pending-export --wallet FILE --out FILE | abandon --wallet FILE\n\
 mine --db DIR --to ADDRESS [--tx FILE] [--out FILE] [--network NAME]\n\
+genesis --db NEW_DIR --network mainnet --to ZQ2_ADDRESS --out FILE   (block 1 of the mainnet:\n\
+  the premine to a cold address, mined once, before its hash is fixed in the binary;\n\
+  docs/MAINNET-GENESIS.md)\n\
 import-block --db DIR --in FILE | export-block --db DIR --height N --out FILE\n\
 status --db DIR\n\
 A new --db takes --network (regtest if omitted); an existing one keeps its chain.\n\
@@ -754,6 +807,23 @@ One atom = 0.000001 ZKA. No public chain or wallet path is selected automaticall
             println!(
                 "{}",
                 serde_json::json!({"height":result.height,"hash":result.hash,"chain_id":profile.chain_id})
+            );
+        }
+        "genesis" => {
+            let block = mainnet_genesis(args)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "chain_id": Profile::MAINNET.chain_id,
+                    "height": block.header.block_height,
+                    "hash": block.header.hash,
+                    "timestamp": block.header.timestamp,
+                    "premine_atoms": stark::protocol::ledger::PREMINE,
+                    "to": required(args, "--to")?.trim(),
+                    "out": required(args, "--out")?,
+                    "next": "Fix this hash in economics::QUANTIC_PQ_MAINNET_GENESIS and set the mainnet manifest to active (scripts/mainnet-genesis.py does both), build, import the block on a fresh --db with the new binary, then sign and publish."
+                }))
+                .map_err(error)?
             );
         }
         "import-block" => {
@@ -924,7 +994,30 @@ mod tests {
         let args = |values: &[&str]| values.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         assert_eq!(network_option(&args(&["--network", "testnet"])).unwrap(), Some(Profile::TESTNET));
         assert_eq!(network_option(&args(&[])).unwrap(), None);
-        assert!(network_option(&args(&["--network", "mainnet"])).is_err());
+        assert_eq!(network_option(&args(&["--network", "mainnet"])).unwrap(), Some(Profile::MAINNET));
+        assert!(network_option(&args(&["--network", "zenith"])).is_err());
+        // The mainnet genesis command: only for the mainnet, only before its
+        // genesis is fixed, only on a new database, only to a mainnet address.
+        let genesis_args = |network: &str, to: &str| {
+            args(&[
+                "genesis",
+                "--db",
+                dir.path().join("genesis-db").to_str().unwrap(),
+                "--network",
+                network,
+                "--to",
+                to,
+                "--out",
+                dir.path().join("genesis.json").to_str().unwrap(),
+            ])
+        };
+        let refused = mainnet_genesis(&genesis_args("testnet", &address)).err().unwrap();
+        assert!(refused.contains("only for --network mainnet"), "{refused}");
+        if Profile::MAINNET.genesis.is_none() {
+            let refused = mainnet_genesis(&genesis_args("mainnet", &address)).err().unwrap();
+            assert!(!refused.contains("only for"), "{refused}");
+            assert!(!dir.path().join("genesis.json").exists());
+        }
         // `--to` takes a full address; a short one is named as such.
         let full = Address::decode(&address, P.network).unwrap();
         assert_eq!(recipient(&args(&["--to", &address]), P).unwrap(), full);

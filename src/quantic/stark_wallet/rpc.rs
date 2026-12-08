@@ -51,7 +51,7 @@ use zeroize::Zeroizing;
 use super::{
     api_bytes, api_json, api_ok, blocking, error, flag, option, parse_address, password, required,
     required_password, resolve, secret_file, stark_cli, Address, IntegratedAddress, Light, Profile,
-    ShortAddress, Store, DEFAULT_API,
+    ShortAddress, Store,
 };
 use crate::quantic::{
     stark::protocol::{
@@ -64,7 +64,7 @@ use crate::quantic::{
     stark_peers::MINING_SYNC_SLACK,
 };
 
-pub const USAGE: &str = "usage: zoka quantic-pq-wallet-rpc --network testnet|regtest (--dir DIR [--name WALLET] --password-env VAR|--password-file FILE | --view-key-env VAR|--view-key-file FILE) --rpc-token-env VAR|--rpc-token-file FILE [--api http://127.0.0.1:9140] [--rpc-bind 127.0.0.1:18090] [--allow-remote]
+pub const USAGE: &str = "usage: zoka quantic-pq-wallet-rpc --network testnet|mainnet|regtest (--dir DIR [--name WALLET] --password-env VAR|--password-file FILE | --view-key-env VAR|--view-key-file FILE) --rpc-token-env VAR|--rpc-token-file FILE [--api http://127.0.0.1:9140 (mainnet: 9240)] [--rpc-bind 127.0.0.1:18090] [--allow-remote]
   With an incoming view key (zoka quantic-pq-wallet show-view-key --incoming) instead of a wallet, the server watches deposits only: it holds no spending key and cannot pay.";
 const DEFAULT_BIND: &str = "127.0.0.1:18090";
 const MIN_TOKEN_CHARS: usize = 32;
@@ -1004,7 +1004,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             return Err("the RPC token is required: --rpc-token-env VAR or --rpc-token-file FILE".into())
         }
     };
-    let api = option(args, "--api").unwrap_or(DEFAULT_API).to_string();
+    let api = option(args, "--api").map_or_else(|| super::default_api(profile), str::to_string);
     let view_key = match (option(args, "--view-key-env"), option(args, "--view-key-file")) {
         (Some(variable), None) => Some(Zeroizing::new(
             std::env::var(variable).map_err(|_| format!("{variable} is not set"))?,
