@@ -10,6 +10,7 @@ use super::{
     stark::{
         self,
         protocol::{
+            integrated::IntegratedAddress,
             ledger::subsidy,
             wallet::{Address, ShortAddress},
         },
@@ -20,9 +21,10 @@ use super::{
 };
 use crate::{storage::RocksDbStorage, types::Block};
 
-/// `zq2`, `zqtest2`, `zqregtest2`: a v2 address of some network.
+/// `ZQ` (mainnet), `zqtest2`, `zqregtest2`, or the `zq2` the mainnet had
+/// before its addresses were fixed: a v2 address of some network.
 fn looks_like_v2_address(login: &str) -> bool {
-    ["zq2", "zqtest2", "zqregtest2"]
+    ["ZQ", "zq2", "zqtest2", "zqregtest2"]
         .iter()
         .any(|prefix| login.starts_with(prefix))
 }
@@ -82,6 +84,15 @@ impl Backend for StarkBackend {
                 )),
                 Err(error) => Err(error.to_string()),
             };
+        }
+        // A deposit address of an exchange: its customer code would be lost,
+        // because a block reward carries no memo.
+        if IntegratedAddress::decode(login, profile.network).is_ok() {
+            return Err(format!(
+                "that is a deposit address with a customer code: mining pays no code, so log in \
+                 with your own wallet's {} address",
+                profile.name
+            ));
         }
         // An address of another network, a v1 address or a mistyped one:
         // paying the node's default instead would mine for someone else

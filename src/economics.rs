@@ -5,6 +5,20 @@
 
 pub const ECONOMICS_VERSION: &str = "zoka-economics-v2-atoms";
 pub const TOKEN_SYMBOL: &str = "ZKA";
+/// The coin's name on Zoka Quantic Mainnet. Only what people read changes:
+/// the protocol counts atoms, and JSON fields keep their `_zka` names, which
+/// exchanges already read. The testnet keeps `ZKA`, so a test coin never
+/// looks like a real one.
+pub const QUANTIC_PQ_MAINNET_TOKEN_SYMBOL: &str = "ZOKA";
+
+/// The coin's symbol on `chain_id`: `ZOKA` on the mainnet, `ZKA` elsewhere.
+pub fn token_symbol_for_chain(chain_id: &str) -> &'static str {
+    if chain_id == QUANTIC_PQ_MAINNET_CHAIN_ID {
+        QUANTIC_PQ_MAINNET_TOKEN_SYMBOL
+    } else {
+        TOKEN_SYMBOL
+    }
+}
 // Bumped for the Zenith relaunch genesis reset: the synthetic genesis hash
 // (genesis_pow_hash_for_chain) is derived directly from this id, so a stale
 // pre-relaunch chain is cryptographically incompatible with the new one —
@@ -696,6 +710,9 @@ mod tests {
     #[test]
     fn emission_v1_maturity_and_timing_are_frozen() {
         assert_eq!(TOKEN_SYMBOL, "ZKA");
+        assert_eq!(token_symbol_for_chain(QUANTIC_PQ_MAINNET_CHAIN_ID), "ZOKA");
+        assert_eq!(token_symbol_for_chain(QUANTIC_PQ_TESTNET_CHAIN_ID), "ZKA");
+        assert_eq!(token_symbol_for_chain(QUANTIC_PQ_REGTEST_CHAIN_ID), "ZKA");
         assert_eq!(ATOMS_PER_ZKA, 1_000_000);
         assert_eq!(MAX_SUPPLY_ZKA, 23_000_000);
         assert_eq!(MAX_SUPPLY_ATOMS, 23_000_000_000_000);

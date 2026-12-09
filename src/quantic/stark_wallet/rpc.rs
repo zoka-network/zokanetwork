@@ -43,7 +43,6 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -55,7 +54,7 @@ use super::{
 };
 use crate::quantic::{
     stark::protocol::{
-        integrated::{memo_tag, tag_memo},
+        integrated::{memo_tag, random_tag, tag_allowed, tag_memo},
         ledger::ATOMS,
         model::MAX_INPUTS,
         scan::{IncomingViewer, ScanPage, MAX_SCAN_BLOCKS, MAX_SCAN_PAGE_BYTES},
@@ -588,12 +587,20 @@ impl Wallet {
 }
 
 /// Una dirección de depósito para un cliente: la dirección corta de la
-/// billetera y su código (`tag`, o uno al azar).
+/// billetera y su código (`tag`, o uno al azar). En la mainnet el código 0 es
+/// la dirección de la billetera, así que un cliente recibe 1 o más.
 fn integrated_address(short: ShortAddress, params: &Value) -> RpcResult {
+    let network = short.network;
     let tag = match u64_param(params, "tag")? {
         Some(tag) => tag,
-        None => rand::rngs::OsRng.next_u64(),
+        None => random_tag(network).map_err(|e| (INTERNAL, e.to_string()))?,
     };
+    if !tag_allowed(network, tag) {
+        return Err((
+            INVALID_PARAMS,
+            "tag 0 is the wallet's own address on the mainnet: give customers 1 or more".into(),
+        ));
+    }
     Ok(json!({"integrated_address":IntegratedAddress::new(short, tag).encode(),
         "tag":tag.to_string(),"address":short.encode()}))
 }

@@ -55,7 +55,7 @@ impl Profile {
         name: "testnet",
         genesis: QUANTIC_PQ_TESTNET_GENESIS,
     };
-    /// The mainnet (`docs/HOJA-MAINNET.md`): RandomX, network 1 (`zq2…`).
+    /// The mainnet (`docs/HOJA-MAINNET.md`): RandomX, network 1 (`ZQ…`, coin `ZOKA`).
     /// Its ASERT is anchored on block 2 (`super::asert_anchor_height`), so
     /// the genesis can be made ahead of the launch. Without a fixed genesis
     /// it is pre-genesis.
@@ -112,6 +112,11 @@ impl Profile {
     /// XMRig computes RandomX (`rx/0`): only those chains can use the Stratum.
     pub fn xmrig_compatible(&self) -> bool {
         chain_uses_randomx(self.chain_id)
+    }
+    /// What the coin is called on this chain: `ZOKA` on the mainnet, `ZKA`
+    /// on the testnet.
+    pub fn ticker(&self) -> &'static str {
+        crate::economics::token_symbol_for_chain(self.chain_id)
     }
 }
 
@@ -876,7 +881,7 @@ mod tests {
             ..Profile::TESTNET
         };
         let cold = Account::from_seed(&[6; 32], 1, 0).unwrap();
-        assert!(cold.address().encode().unwrap().starts_with("zq2"));
+        assert!(cold.address().encode().unwrap().starts_with("ZQKEY"));
         let tester = Account::from_seed(&[6; 32], 2, 0).unwrap();
         assert!(tester.address().encode().unwrap().starts_with("zqtest2"));
         // Each chain pays only its own addresses...

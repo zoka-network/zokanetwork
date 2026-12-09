@@ -38,7 +38,7 @@ use zeroize::Zeroizing;
 use super::{
     stark::{
         protocol::{
-            integrated::{tag_memo, IntegratedAddress},
+            integrated::{random_tag, tag_allowed, tag_memo, zoka_id_input, IntegratedAddress},
             light::LightWallet,
             scan::{ScanPage2, MAX_SCAN_BLOCKS, MAX_SCAN_PAGE_BYTES},
             transaction::Transaction,
@@ -51,7 +51,7 @@ use super::{
 };
 use crate::economics::{format_zka_amount, parse_zka_amount};
 
-const USAGE: &str = "usage: zoka quantic-pq-wallet <new|generate-phrase|restore|address|addresses|new-address|publish-address|integrated-address|parse-address|list|balance|history|estimate-fee|send|show-phrase|show-view-key|change-password|backup|import-backup> --network testnet|mainnet|regtest --dir DIR [--name WALLET | --address ITS_ADDRESS] [--password-env VAR | --password-file FILE | --password-stdin] [--api http://127.0.0.1:9140 (mainnet: 9240)] [history: --limit N] [show-view-key: --incoming] [restore: --phrase-env VAR or the phrase on stdin] [estimate-fee and send: --amount ZKA] [send: --to FULL_SHORT_OR_INTEGRATED [--memo TEXT]] [integrated-address: --tag N] [parse-address: --address TEXT] [change-password: --new-password-env VAR] [backup: --out FILE] [import-backup: --file FILE] [--json]";
+const USAGE: &str = "usage: zoka quantic-pq-wallet <new|generate-phrase|restore|address|addresses|new-address|publish-address|integrated-address|parse-address|list|balance|history|estimate-fee|send|show-phrase|show-view-key|change-password|backup|import-backup> --network testnet|mainnet|regtest --dir DIR [--name WALLET | --address ITS_ADDRESS] [--password-env VAR | --password-file FILE | --password-stdin] [--api http://127.0.0.1:9140 (mainnet: 9240)] [history: --limit N] [show-view-key: --incoming] [restore: --phrase-env VAR or the phrase on stdin] [estimate-fee and send: --amount COINS (ZKA; ZOKA on the mainnet)] [send: --to FULL_SHORT_OR_INTEGRATED [--memo TEXT]] [integrated-address: --tag N] [parse-address: --address TEXT] [change-password: --new-password-env VAR] [backup: --out FILE] [import-backup: --file FILE] [--json]";
 const DEFAULT_API: &str = "http://127.0.0.1:9140";
 /// The node API a wallet of `profile` asks without `--api`: 9140 on the
 /// testnet (and regtest), 9240 on the mainnet, as `Profile::default_api`.
@@ -641,15 +641,20 @@ fn resolve(text: &str, profile: Profile, api: &str) -> Result<(Address, Option<u
 /// integrated (with its tag). `None` if it is none of them on `profile`.
 fn parse_address(text: &str, profile: Profile) -> Option<Value> {
     let text = text.trim();
+    // What the Zoka ID is computed from (docs/ZOKA-ID.md): on the mainnet
+    // the address with its customer code, elsewhere the short one.
+    let id = zoka_id_input(text, profile.network);
     if let Ok(full) = Address::decode(text, profile.network) {
-        return Some(json!({"valid":true,"kind":"full","short_address":full.short().ok(),"tag":null}));
+        return Some(json!({"valid":true,"kind":"full","short_address":full.short().ok(),"tag":null,
+            "zoka_id_input":id}));
     }
     if let Ok(short) = ShortAddress::decode(text, profile.network) {
-        return Some(json!({"valid":true,"kind":"short","short_address":short.encode(),"tag":null}));
+        return Some(json!({"valid":true,"kind":"short","short_address":short.encode(),"tag":null,
+            "zoka_id_input":id}));
     }
     IntegratedAddress::decode(text, profile.network).ok().map(|integrated| {
         json!({"valid":true,"kind":"integrated","short_address":integrated.short.encode(),
-            "tag":integrated.tag.to_string()})
+            "tag":integrated.tag.to_string(),"zoka_id_input":id})
     })
 }
 
@@ -746,8 +751,11 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
                 Some(text) => text
                     .parse::<u64>()
                     .map_err(|_| "--tag must be a whole number from 0 to 18446744073709551615")?,
-                None => rand::rngs::OsRng.next_u64(),
+                None => random_tag(profile.network).map_err(error)?,
             };
+            if !tag_allowed(profile.network, tag) {
+                return Err("--tag 0 is the wallet's own address on the mainnet: give customers 1 or more".into());
+            }
             let short = full.short_address().map_err(error)?;
             Ok(json!({"name":name,"integrated_address":IntegratedAddress::new(short, tag).encode(),
                 "tag":tag.to_string(),"short_address":short.encode(),
@@ -926,6 +934,7 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
                         "reserved_atoms":figures.reserved_atoms,
                         "spendable":format_zka_amount(figures.spendable_atoms),
                         "immature":format_zka_amount(figures.immature_atoms),
+                        "ticker":profile.ticker(),
                         "max_sendable_atoms":figures.max_sendable_atoms,"notes":figures.notes,
                         "pending_payment":figures.pending,
                     }),
@@ -1138,10 +1147,11 @@ fn human(action: &str, reply: &Value) -> String {
             .unwrap_or_default(),
         "balance" => {
             let mut text = format!(
-                "Spendable: {} ZKA\nImmature: {} ZKA\nHeight: {}",
+                "Spendable: {} {ticker}\nImmature: {} {ticker}\nHeight: {}",
                 field("spendable"),
                 field("immature"),
-                reply["height"]
+                reply["height"],
+                ticker = reply["ticker"].as_str().unwrap_or("ZKA"),
             );
             if let Some(reason) = reply["sync_error"].as_str() {
                 text.push_str(&format!("\nThe wallet may be behind: {reason}"));
@@ -1610,7 +1620,7 @@ mod tests {
         stark_cli::create_wallet(&testnet, Profile::TESTNET, &[3; 32], "test password").unwrap();
         let mainnet = dir.path().join("mainnet.json");
         let address = stark_cli::create_wallet(&mainnet, Profile::MAINNET, &[3; 32], "test password").unwrap();
-        assert!(address.starts_with("zq2"), "{address}");
+        assert!(address.starts_with("ZQKEY"), "{address}");
         assert!(Light::open(&testnet, "test password", Profile::TESTNET).is_ok());
         assert!(Light::open(&mainnet, "test password", Profile::MAINNET).is_ok());
         for (file, other) in [(&testnet, Profile::MAINNET), (&mainnet, Profile::TESTNET)] {

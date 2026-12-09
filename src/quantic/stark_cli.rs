@@ -19,11 +19,12 @@ use super::stark::{
     Profile,
     protocol::{
         crypto::Digest,
+        integrated::IntegratedAddress,
         ledger::{conventional_fee, Ledger},
         light::MAX_ADDRESSES,
         model::{Input, Note, MAX_INPUTS},
         transaction::{self, Payment, Transaction, MAX_TRANSACTION_BYTES},
-        wallet::{Account, Address, ShortAddress, MEMO_BYTES},
+        wallet::{full_prefix, Account, Address, ShortAddress, MEMO_BYTES},
     },
 };
 use crate::{state::chain::apply_block, storage::RocksDbStorage, types::Block};
@@ -54,10 +55,30 @@ fn path(args: &[String], name: &str) -> Result<PathBuf, String> {
 }
 /// `--to`: a full address. A short one is resolved by a node first.
 fn recipient(args: &[String], profile: Profile) -> Result<Address, String> {
-    let text = required(args, "--to")?.trim();
+    full_address(required(args, "--to")?, "--to", profile)
+}
+
+/// A full address of `profile` given as `option`, or an error that says what
+/// was given instead: a short address, a deposit address or another network's.
+pub(crate) fn full_address(text: &str, option: &str, profile: Profile) -> Result<Address, String> {
+    let text = text.trim();
     Address::decode(text, profile.network).map_err(|e| {
         if ShortAddress::decode(text, profile.network).is_ok() {
-            format!("{text} is a short address: resolve it with GET /address/{text} on your node and pay the full address")
+            format!(
+                "{text} is a short address: {option} takes the full one, which \
+                 GET /address/{text} on your node gives"
+            )
+        } else if IntegratedAddress::decode(text, profile.network).is_ok() {
+            format!(
+                "{text} is a deposit address with a customer code: pay it with \
+                 `zoka quantic-pq-wallet send`, which writes the code in the memo"
+            )
+        } else if !text.starts_with(full_prefix(profile.network)) {
+            format!(
+                "{option} is not a full {} address: those start with {}",
+                profile.name,
+                full_prefix(profile.network)
+            )
         } else {
             error(e)
         }
@@ -300,7 +321,7 @@ pub(crate) fn open_db(
 }
 
 /// `genesis`: block 1 of the mainnet, with the premine to `--to` (a full
-/// `zq2…` address, from a wallet made offline), mined at the starting
+/// `ZQKEY…` address, from a wallet made offline), mined at the starting
 /// difficulty on a new database and written to `--out`. Only while this
 /// binary has no mainnet genesis: once its hash is fixed there is no other.
 fn mainnet_genesis(args: &[String]) -> Result<Block, String> {
@@ -662,7 +683,7 @@ balance --db DIR --wallet FILE [--password-stdin]\n\
 send --db DIR --wallet FILE --to ADDRESS --amount-atoms N --out FILE [--memo TEXT]\n\
 pending-export --wallet FILE --out FILE | abandon --wallet FILE\n\
 mine --db DIR --to ADDRESS [--tx FILE] [--out FILE] [--network NAME]\n\
-genesis --db NEW_DIR --network mainnet --to ZQ2_ADDRESS --out FILE   (block 1 of the mainnet:\n\
+genesis --db NEW_DIR --network mainnet --to ZQKEY_FULL_ADDRESS --out FILE   (block 1 of the mainnet:\n\
   the premine to a cold address, mined once, before its hash is fixed in the binary;\n\
   docs/MAINNET-GENESIS.md)\n\
 import-block --db DIR --in FILE | export-block --db DIR --height N --out FILE\n\
@@ -1025,6 +1046,11 @@ mod tests {
         let refused = recipient(&args(&["--to", &short]), P).err().unwrap();
         assert!(refused.contains("is a short address"), "{refused}");
         assert!(recipient(&args(&["--to", "zqregtest2abc"]), P).is_err());
+        let coded = IntegratedAddress::new(full.short_address().unwrap(), 5).encode();
+        let refused = recipient(&args(&["--to", &coded]), P).err().unwrap();
+        assert!(refused.contains("customer code"), "{refused}");
+        let refused = recipient(&args(&["--to", "zqtest2abc"]), P).err().unwrap();
+        assert!(refused.contains("start with zqregtest2"), "{refused}");
     }
 
     #[test]

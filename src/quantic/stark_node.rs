@@ -1267,7 +1267,7 @@ async fn serve(options: Options) -> Result<(), String> {
     let announce = announce && tor.is_none();
     let miner = options
         .get("--mine-to")
-        .map(|v| Address::decode(v, profile.network).map_err(err))
+        .map(|v| super::stark_cli::full_address(v, "--mine-to", profile))
         .transpose()?;
     let stratum: Option<std::net::SocketAddr> = options
         .get("--stratum")
