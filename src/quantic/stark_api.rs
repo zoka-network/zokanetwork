@@ -766,7 +766,8 @@ async fn public_status(
         let peers = state.peers.status();
         let addresses = stark_directory::count(&state.storage).map_err(directory_error)?;
         json_response(StatusCode::OK, &serde_json::json!({
-            "chain_id":state.profile.chain_id,"node_version":env!("CARGO_PKG_VERSION"),"pool_version":2,
+            "chain_id":state.profile.chain_id,"ticker":state.profile.ticker(),
+            "node_version":env!("CARGO_PKG_VERSION"),"pool_version":2,
             "height":ledger.height,"hash":tip.header.hash,"tip_timestamp":tip.header.timestamp,
             "issued_atoms":ledger.issued,"notes":ledger.notes,"mempool_transactions":count,
             "pow_algorithm":state.profile.pow_algorithm(),
@@ -831,7 +832,8 @@ async fn status(
         let peers = state.peers.status();
         let network_height = peers["best_height"].as_u64().unwrap_or(0).max(height);
         json_response(StatusCode::OK, &serde_json::json!({
-            "chain_id":state.profile.chain_id,"pool_version":2,"height":ledger.height,"hash":tip.header.hash,
+            "chain_id":state.profile.chain_id,"ticker":state.profile.ticker(),"pool_version":2,
+            "height":ledger.height,"hash":tip.header.hash,
             "network_height":network_height,"in_step":state.in_step(height).is_ok(),
             "tip_timestamp":tip.header.timestamp,
             "issued_atoms":ledger.issued,"notes":ledger.notes,"mempool_transactions":count,
@@ -1156,7 +1158,8 @@ fn cached(mut response: Response, policy: &'static str) -> Response {
 /// What the public API answers, so that a client finds its way without docs.
 async fn public_index(State(state): State<NodeState>) -> ApiResult<Response> {
     let response = json_response(StatusCode::OK, &serde_json::json!({
-        "chain_id":state.profile.chain_id,"node_version":env!("CARGO_PKG_VERSION"),
+        "chain_id":state.profile.chain_id,"ticker":state.profile.ticker(),
+        "node_version":env!("CARGO_PKG_VERSION"),
         "endpoints":{
             "/status":"chain tip, supply, difficulty, peers",
             "/blocks/recent?count=N":"the latest N block summaries (N <= 25)",
@@ -1166,7 +1169,7 @@ async fn public_index(State(state): State<NodeState>) -> ApiResult<Response> {
             "/scan?from=H&count=N":"up to 100 blocks of encrypted outputs (postcard), for view-key scanners",
             "/scan2?from=H&count=N":"the same with block parents and nullifiers (postcard), for light wallets that spend",
             "/supply":"issued and maximum supply (JSON)",
-            "/supply/total":"issued supply in ZKA (plain text)",
+            "/supply/total":"issued supply in coins (ZKA; ZOKA on the mainnet), plain text",
             "/network/history":"this node's peers and the network's work, every 5 minutes for 24 hours",
             "/address/{short}":"the full address behind a short one, if this node knows it",
             "/checkpoint":"the latest checkpoint signed by the network's authority",

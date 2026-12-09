@@ -57,7 +57,7 @@ impl Address {
         Ok(())
     }
     fn prefix(&self) -> &'static str {
-        address_prefix(self.network)
+        full_prefix(self.network)
     }
     pub fn encode(&self) -> Result<String, Error> {
         self.validate()?;
@@ -76,7 +76,7 @@ impl Address {
     }
     pub fn decode(text: &str, network: u8) -> Result<Self, Error> {
         check_network(network)?;
-        let prefix = address_prefix(network);
+        let prefix = full_prefix(network);
         let body = text.strip_prefix(prefix).ok_or(Error::Network)?;
         if body.len() > 2100 {
             return Err(Error::Encoding);
@@ -112,13 +112,81 @@ impl Address {
     }
 }
 
-/// `zq2`, `zqtest2` or `zqregtest2`: what both address forms start with.
+/// The mainnet's network number.
+pub const MAINNET: u8 = 1;
+
+/// `ZQ`, `zqtest2` or `zqregtest2`: what every address form of the network
+/// starts with.
 pub fn address_prefix(network: u8) -> &'static str {
     match network {
-        1 => "zq2",
+        MAINNET => "ZQ",
         2 => "zqtest2",
         _ => "zqregtest2",
     }
+}
+
+/// What a full address starts with: `ZQKEY` on the mainnet, so nobody takes
+/// it for the address to share; the same as the short form elsewhere.
+pub fn full_prefix(network: u8) -> &'static str {
+    match network {
+        MAINNET => "ZQKEY",
+        other => address_prefix(other),
+    }
+}
+
+/// Whether `network` writes its short and integrated addresses as one
+/// public form of fixed length ([`PUBLIC_ADDRESS_CHARS`]): only the mainnet.
+/// The testnet keeps the forms its wallets already show.
+pub fn has_public_form(network: u8) -> bool {
+    network == MAINNET
+}
+
+/// Characters of every mainnet public address: `ZQ` and 61 of Base58. The
+/// version byte in front keeps the Base58 part at 61 characters for any
+/// digest and code.
+pub const PUBLIC_ADDRESS_CHARS: usize = 63;
+const PUBLIC_VERSION: u8 = 1;
+const PUBLIC_BYTES: usize = 1 + 32 + 8 + 4;
+const PUBLIC_CHECK: &[u8; 16] = b"ZokaPQPublicZQ1_";
+
+/// The mainnet public address: `ZQ`, then in Base58 a version byte, the
+/// 32-byte digest of the full address, the 8-byte customer code (0 when there
+/// is none) and a 4-byte checksum. A wallet's own address has code 0; an
+/// exchange gives each customer the same digest with its own code.
+pub(crate) fn encode_public(network: u8, digest: &[u8; 32], tag: u64) -> String {
+    let prefix = address_prefix(network);
+    let mut data = Vec::with_capacity(PUBLIC_BYTES);
+    data.push(PUBLIC_VERSION);
+    data.extend(digest);
+    data.extend(tag.to_be_bytes());
+    let check = self::digest(PUBLIC_CHECK, &[prefix.as_bytes(), &data]);
+    data.extend(&check[..4]);
+    format!("{prefix}{}", bs58::encode(data).into_string())
+}
+
+/// The digest and code of a mainnet public address.
+pub(crate) fn decode_public(text: &str, network: u8) -> Result<([u8; 32], u64), Error> {
+    check_network(network)?;
+    if !has_public_form(network) {
+        return Err(Error::Network);
+    }
+    let prefix = address_prefix(network);
+    let body = text.strip_prefix(prefix).ok_or(Error::Network)?;
+    if body.len() != PUBLIC_ADDRESS_CHARS - prefix.len() {
+        return Err(Error::Encoding);
+    }
+    let raw = bs58::decode(body).into_vec().map_err(|_| Error::Encoding)?;
+    if raw.len() != PUBLIC_BYTES || raw[0] != PUBLIC_VERSION {
+        return Err(Error::Encoding);
+    }
+    let check = self::digest(PUBLIC_CHECK, &[prefix.as_bytes(), &raw[..41]]);
+    if raw[41..] != check[..4] {
+        return Err(Error::Encoding);
+    }
+    Ok((
+        raw[1..33].try_into().map_err(|_| Error::Encoding)?,
+        u64::from_be_bytes(raw[33..41].try_into().map_err(|_| Error::Encoding)?),
+    ))
 }
 
 /// The digest of a full address string. Paying to it needs the full address,
@@ -130,15 +198,28 @@ pub struct ShortAddress {
     pub digest: [u8; 32],
 }
 impl ShortAddress {
+    /// On the mainnet, the public address with code 0.
     pub fn encode(&self) -> String {
+        if has_public_form(self.network) {
+            return encode_public(self.network, &self.digest, 0);
+        }
         let prefix = address_prefix(self.network);
         let check = digest(b"ZokaPQShortSum2_", &[prefix.as_bytes(), &self.digest]);
         let mut data = self.digest.to_vec();
         data.extend(&check[..4]);
         format!("{prefix}{}", bs58::encode(data).into_string())
     }
+    /// On the mainnet, only a public address with code 0: one with a
+    /// customer code is an [`crate::integrated::IntegratedAddress`].
     pub fn decode(text: &str, network: u8) -> Result<Self, Error> {
         check_network(network)?;
+        if has_public_form(network) {
+            let (digest, tag) = decode_public(text, network)?;
+            if tag != 0 {
+                return Err(Error::Encoding);
+            }
+            return Ok(Self { network, digest });
+        }
         let prefix = address_prefix(network);
         let body = text.strip_prefix(prefix).ok_or(Error::Network)?;
         if body.len() > 64 {

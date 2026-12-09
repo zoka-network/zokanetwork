@@ -15,7 +15,7 @@ use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 use zoka_light::{checkpoint::SignedCheckpoint, directory::AddressRecord};
 use zoka_pq_pool::{
-    integrated::{tag_memo, IntegratedAddress},
+    integrated::{tag_memo, zoka_id_input, IntegratedAddress},
     light::{LightWallet, Movement},
     scan::ScanPage2,
     transaction::Transaction,
@@ -27,7 +27,7 @@ fn js(error: impl std::fmt::Display) -> JsError {
 }
 
 /// La cadena de cada red que una billetera web sigue: 2 es la testnet v3 y 1
-/// la mainnet (`zq2…`). Cada sitio abre una sola red (decisión D3 de
+/// la mainnet (`ZQ…`, moneda `ZOKA`). Cada sitio abre una sola red (decisión D3 de
 /// `docs/HOJA-MAINNET.md`): la elige al compilar, no la persona.
 fn chain_id(network: u8) -> Option<&'static str> {
     match network {
@@ -91,6 +91,21 @@ pub fn address_kind(text: &str, network: u8) -> String {
     } else {
         String::new()
     }
+}
+
+/// El texto del que sale el Zoka ID de `text` (`docs/ZOKA-ID.md`): en la
+/// mainnet la dirección entera, con su código de cliente; en las otras redes
+/// la corta. `""` si no es una dirección de `network`.
+#[wasm_bindgen(js_name = zokaIdInput)]
+pub fn zoka_id_input_of(text: &str, network: u8) -> String {
+    zoka_id_input(text, network).unwrap_or_default()
+}
+
+/// Cómo se llama la moneda en `network`: `ZOKA` en la mainnet, `ZKA` en las
+/// otras. Los montos son los mismos; cambia solo lo que se lee.
+#[wasm_bindgen(js_name = ticker)]
+pub fn ticker(network: u8) -> String {
+    if network == 1 { "ZOKA" } else { "ZKA" }.into()
 }
 
 /// La corta que lleva una dirección integrada (la de un exchange), para
@@ -539,6 +554,33 @@ mod tests {
         assert_eq!(tag_memo_of("42", "").unwrap(), "zoka-tag:42");
         assert_eq!(tag_memo_of("42", "order 7").unwrap(), "zoka-tag:42\norder 7");
         assert_eq!(tag_memo_of("18446744073709551615", "").unwrap(), "zoka-tag:18446744073709551615");
+    }
+
+    /// El vector de la mainnet del nodo: la misma semilla de prueba 2, con
+    /// `ZQ` y 63 caracteres siempre, con código o sin él.
+    #[test]
+    fn a_mainnet_address_has_one_form_and_its_zoka_id_covers_the_code() {
+        let plain = "ZQ2ywrjCmqnKp8qSKRny1NtswTYki31scU9nqPJCKZuvzHvpP4AHbwYzSNheS9c";
+        let coded = "ZQ2ywrjCmqnKp8qSKRny1NtswTYki31scU9nqPJCKZuvzHvpP4AHbwYzX6arr8v";
+        assert_eq!((plain.len(), coded.len()), (63, 63));
+        assert_eq!(address_kind(plain, 1), "short");
+        assert_eq!(address_kind(coded, 1), "integrated");
+        assert_eq!(integrated_short(coded, 1), plain);
+        assert_eq!(integrated_tag(coded, 1), "42");
+        assert_eq!(address_kind(plain, 2), "");
+        assert_eq!(zoka_id_input_of(plain, 1), plain);
+        assert_eq!(zoka_id_input_of(coded, 1), coded);
+        assert_eq!(
+            zoka_id_input_of("zqtesti23jYjdoHfKWvz5DDUPwYYXACN7eAWX8qdEVQRw5uAGAeCskj7rGtZtrKFb16E2", 2),
+            "zqtest22m1iDEYKpaemBFZMVj2k1SAzEV9BGL1uFXRZVABUrvAYuHQRbj"
+        );
+        let full = Account::from_seed(&[2; 32], 1, 0).unwrap().address().encode().unwrap();
+        assert!(full.starts_with("ZQKEY"));
+        assert_eq!(address_kind(&full, 1), "full");
+        assert_eq!(short_of(&full, 1), plain);
+        assert!(matches_short(&full, plain, 1));
+        assert_eq!(zoka_id_input_of(&full, 1), plain);
+        assert_eq!((ticker(1).as_str(), ticker(2).as_str()), ("ZOKA", "ZKA"));
     }
 
     #[test]

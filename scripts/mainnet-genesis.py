@@ -6,7 +6,7 @@ Mina el bloque 1 (el premine a la dirección fría) con el binario de este
 «active». No compila, no firma, no publica y no hace commits: eso sigue a mano
 (docs/MAINNET-GENESIS.md).
 
-    python scripts/mainnet-genesis.py --zoka target/release/zoka.exe --to zq2...
+    python scripts/mainnet-genesis.py --zoka target/release/zoka.exe --to ZQKEY...
 
 Se corre una sola vez. Si algo falla antes de fijar el hash, se vuelve a correr
 con otra --workdir; una vez fijado, el génesis es ese y no hay otro.
@@ -36,7 +36,7 @@ def main():
             stream.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--zoka", required=True, help="zoka.exe compilado de este árbol, sin el génesis fijo")
-    parser.add_argument("--to", required=True, help="dirección completa zq2... de la billetera fría del premine")
+    parser.add_argument("--to", required=True, help="dirección completa ZQKEY... (unos 1.760 caracteres) de la billetera fría del premine")
     parser.add_argument("--workdir", help="carpeta nueva para la base y el bloque (por omisión, mainnet-genesis-AAAAMMDD-HHMM)")
     parser.add_argument("--root", default=str(REPO), help="raíz del árbol a modificar (por omisión, este repositorio)")
     args = parser.parse_args()
@@ -50,8 +50,8 @@ def main():
         fail(f"src/economics.rs ya fija el génesis de la mainnet ({SET.search(economics).group(1)})")
     if economics.count(UNSET) != 1:
         fail("no encuentro la línea de QUANTIC_PQ_MAINNET_GENESIS en src/economics.rs")
-    if not args.to.startswith("zq2") or args.to.startswith("zqtest") or len(args.to) < 40:
-        fail("--to tiene que ser la dirección completa zq2... de la mainnet (no una corta ni de la testnet)")
+    if not args.to.startswith("ZQKEY") or len(args.to) < 1000:
+        fail("--to tiene que ser la dirección completa ZQKEY... de la mainnet (no la ZQ... de 63 caracteres ni una de la testnet)")
 
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     if manifest.get("status") != "pre-genesis":
