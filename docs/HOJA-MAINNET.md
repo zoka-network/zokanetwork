@@ -40,14 +40,23 @@ documento: solo sus partes públicas.
   `cargo audit`.
 - **Documentos:** `SECURITY.md` y el alcance para la revisión externa
   ([EXTERNAL-REVIEW.md](EXTERNAL-REVIEW.md)).
-- **Prefijos de la mainnet reservados en el pool:** red 1 = `zq2` (corta) y
-  `zqi2` (integrada).
+- **Direcciones y moneda de la mainnet (9/12):** una sola forma pública `ZQ…`
+  de 63 caracteres con el código de cliente adentro (0 = la billetera), la
+  completa `ZQKEY…`, Zoka ID con el código incluido y la moneda **ZOKA** (la
+  testnet sigue con `zqtest2`, `zqtesti2` y ZKA).
 - **Actualizaciones por altura** (`proof_version_allowed`): la mainnet se
   podrá mejorar sin reiniciarla.
 
 **Avance del 8/12 (rama `mainnet-red`):** la mainnet ya está en el código,
 como «antes del génesis». Lo hecho está tachado en las etapas 0 y 1, y el
 manual del día L es [MAINNET-GENESIS.md](MAINNET-GENESIS.md).
+
+**Avance del 9/12 (misma rama):** las direcciones y la moneda de la mainnet,
+decididas por el usuario: `ZQ…` de 63 caracteres para todas las billeteras y
+exchanges, `ZQKEY…` para la completa, Zoka ID sobre la dirección entera y
+ZOKA. Está en `zoka-pq-pool` (de ahí lo toman el nodo, el teléfono y el WASM),
+con vectores fijos en `integrated.rs` y en [ZOKA-ID.md](ZOKA-ID.md). El API dice
+el símbolo de su red (`ticker`). Las apps lo muestran en la etapa 3.
 
 **No está:**
 
@@ -69,7 +78,7 @@ Cada una dice qué etapa frena. La recomendación va primero.
 
 | # | Decisión | Recomendación | Frena |
 | --- | --- | --- | --- |
-| D1 | **Economía de la mainnet:** premine de 5.000.000 ZKA y tope de 23.000.000 (12 ZKA por bloque y después 6), igual que la testnet, u otra | Decidirla antes de la etapa 1. Si es «un reflejo» de la testnet, no hay que cambiar código | 1 |
+| D1 | **Economía de la mainnet:** premine de 5.000.000 ZOKA y tope de 23.000.000 (12 ZOKA por bloque y después 6), igual que la testnet, u otra | Decidirla antes de la etapa 1. Si es «un reflejo» de la testnet, no hay que cambiar código | 1 |
 | D2 | **Arranque de la dificultad.** La ASERT se ancla en la hora del génesis: cada hora entre el bloque 1 y la apertura son unos 30 bloques baratos para el primero que mine | Anclarla en el primer bloque después del génesis (es consenso, pero antes del génesis no cuesta nada) y ensayarlo en la etapa 2 | 1 |
 | D3 | **Apps por red:** una app por red (ZSilent y ZSilent Testnet, ZKAPriv y ZKAPriv Testnet) o un selector dentro de cada app | Una app por red, con la red fija al compilar. No hay riesgo de pagar en la red equivocada, ZKAPriv ya se compila en dos variantes con id de paquete distinto y el selector del 2/8 rompió lo que andaba | 3 |
 | D4 | **Servidores de la mainnet:** los dos VPS de hoy (4 CPU, 7 GB, más de 70 GB libres: alcanza) o dos VPS nuevos | Dos VPS nuevos solo para la mainnet. El VPS 2 compila y corre fuzzing, y una clave de autoridad de la mainnet no debería vivir en una máquina de compilación | 4 |
@@ -88,8 +97,11 @@ usuario (releases, `main`, servidores, sitios).
 Lo que no se puede cambiar después del génesis sin una actualización de red
 queda escrito con su valor y el lugar del código:
 
-- [x] Prefijos (`zq2`, `zqi2`), memo de 512 bytes, comisión exacta (100 atoms
-      por nota de la forma), maduración, ventana de anclas (30 bloques).
+- [x] Memo de 512 bytes, comisión exacta (100 atoms por nota de la forma),
+      maduración, ventana de anclas (30 bloques).
+- [x] Direcciones (9/12): una sola forma pública `ZQ…` de 63 caracteres, con
+      el código de cliente adentro (0 = la billetera); la completa `ZQKEY…`;
+      Zoka ID sobre la dirección entera. Moneda: ZOKA.
 - [x] Formato de transacción y de bloque, tope de 16 pagos por bloque
       (decidido el 27/11), bloque de 120 s.
 - [ ] Emisión (D1), ASERT (vida media, dificultad inicial revisada con los
@@ -167,6 +179,22 @@ tira:
 
 ### Etapa 3: las apps para la mainnet (pide D3)
 
+En todas, para la mainnet (decidido el 9/12):
+
+- [ ] La moneda se llama **ZOKA**: tomarla del campo `ticker` del API (o de
+      `ticker()` del WASM), no escribirla a mano.
+- [ ] Una sola «dirección»: la `ZQ…` de 63 caracteres. La completa (`ZQKEY…`)
+      queda en «avanzado», con otro nombre («clave de pago completa»). La de
+      un exchange se muestra como cualquier dirección, con su código aparte si
+      hace falta.
+- [ ] Zoka ID con la regla de la mainnet: calcularlo sobre `zoka_id_input`
+      (nodo, teléfono) o `zokaIdInput` (WASM), que incluye el código. Probar
+      contra los vectores de [ZOKA-ID.md](ZOKA-ID.md).
+- [ ] Revisar los lugares que reconocen direcciones por su prefijo (`zq…` en
+      minúscula): en la mainnet empiezan con `ZQ`.
+- [ ] Bitnex: códigos de depósito desde 1 (el 0 es la dirección de la
+      billetera y el RPC lo rechaza).
+
 - [ ] **ZSilent Mainnet:**
   - instalador propio y carpeta de datos propia;
   - puertos propios y Stratum;
@@ -236,6 +264,8 @@ tira:
       mainnet (ya acordado).
 - [ ] Datos para los sitios de precios: emisión, circulante, explorador,
       contacto (`zokanetwork@proton.me`).
+- [ ] Avisar a Blockspot (hoy lista «Zoka Quantic (ZKA)») que la moneda de la
+      mainnet es ZOKA, y usar ZOKA en webs, papers y anuncios de la mainnet.
 - [ ] Referencia completa de `quantic-pq-wallet-rpc` en la guía para
       exchanges, con ejemplos cortos en TypeScript y Python: depósito,
       confirmación (`finalized`) y retiro. No hace falta un SDK por lenguaje:

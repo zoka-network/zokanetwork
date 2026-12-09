@@ -1,6 +1,7 @@
 # Protocolo de la mainnet de Zoka Quantic (etapa 0)
 
-Escrito el 8/12/2026 con el código de la rama `mainnet-red`. Es la etapa 0 de
+Escrito el 8/12/2026 con el código de la rama `mainnet-red`; direcciones y
+moneda agregadas el 9/12. Es la etapa 0 de
 [HOJA-MAINNET.md](HOJA-MAINNET.md): lo que el génesis de la mainnet deja fijo.
 
 **Regla:** después del génesis nada de esta tabla cambia reiniciando la red.
@@ -14,12 +15,36 @@ en la mainnet, a una altura anunciada con la release que la trae.
 | --- | --- | --- |
 | Id de la cadena | `zoka-quantic-mainnet` (sin número de versión: no se reinicia) | `economics::QUANTIC_PQ_MAINNET_CHAIN_ID` |
 | Red del pool | 1 | `economics::stark_pool_network` |
-| Direcciones | `zq2…` (completa y corta) y `zqi2…` (integrada) | `zoka-pq-pool/src/wallet.rs` |
+| Moneda | **ZOKA** (la testnet sigue con ZKA). Solo cambia lo que se lee: los campos JSON siguen con `_zka` | `economics::token_symbol_for_chain`, `Profile::ticker` |
+| Direcciones | Una sola forma pública: `ZQ…`, 63 caracteres siempre (ver abajo) | `zoka-pq-pool/src/wallet.rs` |
+| Dirección completa | `ZQKEY…` (unos 1.760 caracteres): la clave de cifrado, para el directorio y "avanzado" | `wallet::full_prefix` |
 | Génesis | Bloque 1, con el premine; su hash se fija el día del lanzamiento | `economics::QUANTIC_PQ_MAINNET_GENESIS` |
 | Manifiesto de red | `docs/quantic-pq-mainnet-network.v1.json`, compilado en el binario | `stark_peers::Manifest::builtin` |
 | Protocolo P2P | `/zoka/quantic-stark/3`; el saludo rechaza otra cadena | `stark_net` |
 | API local por omisión | `127.0.0.1:9240` (la testnet usa el 9140) | `Profile::default_api` |
 | Relays | Activados por omisión (los de Zoka y los de n0) | `stark_node::Options::relay` |
+
+## Direcciones (decidido el 9/12)
+
+Las direcciones no son de consenso, pero quedan fijas con el génesis: la del
+premine se crea antes, y la forma pública sale de un resumen del texto de la
+completa. Cambiarlas después cambiaría todas las direcciones.
+
+| Forma | Cómo es | Para qué |
+| --- | --- | --- |
+| Pública | `ZQ` y 61 caracteres Base58: versión (1 byte), resumen de la completa (32), código de cliente (8) y control (4). **Siempre 63 caracteres** | La que se comparte, en todas las billeteras y exchanges |
+| Pública con código 0 | La dirección de una billetera | Recibir |
+| Pública con código distinto de 0 | La de un cliente de un exchange (o una factura): la billetera que paga escribe `zoka-tag:<código>` en el memo cifrado | Depósitos |
+| Completa | `ZQKEY…`, unos 1.760 caracteres: dueño y clave X-Wing (1.216 bytes) | La publica la billetera en el directorio de los nodos; quien paga la busca y comprueba que coincida con el resumen |
+
+- La integrada no es una forma aparte: en la mainnet no existe `zqi2`. El
+  código 0 nunca es de un cliente (`integrated::tag_allowed`).
+- Dos direcciones con distinto código de la misma billetera empiezan igual y
+  cambian al final; cualquiera ve que son del mismo dueño, como en Monero.
+- **Zoka ID** se calcula sobre la dirección pública entera, con el código: cada
+  dirección de depósito tiene el suyo (`docs/ZOKA-ID.md`). La testnet sigue
+  con su regla de antes.
+- La testnet no cambia: `zqtest2…` (completa y corta) y `zqtesti2…`.
 
 ## Bloques y tiempo
 
@@ -58,10 +83,10 @@ génesis, se cambia solo para la red 1, sin tocar la testnet.
 
 | Parámetro | Valor | Dónde |
 | --- | --- | --- |
-| Premine | 5.000.000 ZKA en el bloque 1, a la dirección fría | `ledger::PREMINE`, `ledger::subsidy` |
-| Subsidio | 12 ZKA por bloque del 2 al 1.051.201; 6 ZKA del 1.051.202 al 1.948.801; después, 0 | `ledger::subsidy` |
-| Tope | 23.000.000 ZKA | `ledger::MAX_SUPPLY` |
-| Unidad | 1 ZKA = 1.000.000 atoms | `ledger::ATOMS` |
+| Premine | 5.000.000 ZOKA en el bloque 1, a la dirección fría | `ledger::PREMINE`, `ledger::subsidy` |
+| Subsidio | 12 ZOKA por bloque del 2 al 1.051.201; 6 ZOKA del 1.051.202 al 1.948.801; después, 0 | `ledger::subsidy` |
+| Tope | 23.000.000 ZOKA | `ledger::MAX_SUPPLY` |
+| Unidad | 1 ZOKA = 1.000.000 atoms | `ledger::ATOMS` |
 
 ## Checkpoints
 

@@ -23,7 +23,9 @@ además:
 
 La opción A, llevada al nodo v2. Rama `quantic-v2-direcciones-cortas`.
 
-- **Formato:** `zqtest2…`, 57 caracteres (`zq2…` en la mainnet). Es el resumen
+- **Formato:** `zqtest2…`, 57 caracteres. En la mainnet es otra forma (9/12):
+  `ZQ…` de 63 caracteres con el código de cliente adentro, y la completa
+  `ZQKEY…` ([MAINNET-PROTOCOLO.md](MAINNET-PROTOCOLO.md)). Es el resumen
   BLAKE2b-256 de la dirección completa tal como se escribe, más un checksum de
   4 bytes que cubre el prefijo. No lleva byte de versión: la versión la da el
   prefijo. Un vector fijo en `crates/zoka-pq-pool/src/wallet.rs` impide
