@@ -1,6 +1,7 @@
 # Zoka ID: a visual fingerprint for every address
 
-Status: code version 2 and mosaic version 1, 27 November 2026.
+Status: code version 2 and mosaic version 1, 27 November 2026. Input rule for
+Zoka Quantic Mainnet added on 9 December 2026, before its genesis.
 
 Every Zoka Quantic address has a **Zoka ID**: a 9 × 9 mosaic and a code such as
 `F4A4-595C-AF1B-A80B-914F`. Both come from the address itself, so anyone can
@@ -13,16 +14,39 @@ you send. Malware that swaps a copied address cannot keep the same code.
 The ID identifies an **address**, not a person. It does not prove who controls
 the address, and it reveals nothing that the address does not already show.
 
-## Input: the short address
+## Input
 
-The ID is computed from the canonical **short address** (`zq2…`, `zqtest2…`,
-`zqregtest2…`) as the exact ASCII string of its encoding, case-sensitive.
+The ID is computed from an exact ASCII string, case-sensitive. Which string
+depends on the network. `zoka_id_input` in `zoka-pq-pool` (`integrated.rs`)
+gives it, and so do the web wallet's `zokaIdInput` and the `zoka_id_input`
+field of `quantic-pq-wallet parse-address`; an app should take it from there
+rather than rebuild the rule.
+
+### Mainnet: the address as written, customer code included
+
+Every public mainnet address has one form: `ZQ` and 61 Base58 characters,
+63 in all, with a customer code inside (0 for a wallet's own address).
+
+- A public address (`ZQ…`) is used as it is, with its code. Every deposit
+  address of an exchange therefore has its own ID.
+- A full address (`ZQKEY…`) is first turned into its public address with
+  code 0 (`Address::short`).
+
+The code is part of the ID because malware could otherwise keep an
+exchange's ID while changing only the customer code to the attacker's own
+account at the same exchange.
+
+### Testnet and regtest: the short address
+
+The ID is computed from the canonical **short address** (`zqtest2…`,
+`zqregtest2…`):
 
 - A short address is used as it is.
 - A full address is first turned into its short address (`Address::short`).
-- An exchange's integrated address (`zqi2…`, `zqtesti2…`) is turned into the
-  short address it contains. The customer code is not part of the ID: all the
-  deposit addresses of one exchange wallet share that wallet's ID.
+- An exchange's integrated address (`zqtesti2…`) is turned into the short
+  address it contains. The customer code is not part of the ID: all the
+  deposit addresses of one exchange wallet share that wallet's ID. This rule
+  stays for the testnet so the IDs already shown do not change.
 
 A wallet shows its own ID, on its card, from its **main** address (index 0).
 Each extra address of the same wallet has its own ID.
@@ -66,8 +90,14 @@ it should show all five when confirming a payment.
 | --- | --- | --- |
 | `public-account:alice` | `F4A4-595C-AF1B-A80B-914F` | `432401304002143331324404132221311134034044240240320441133232224123324403241422013` |
 | `zqtest2ZokaIdExampleShortAddressForTheSpecVectors0000000` | `7E6B-EFD1-09F3-E0AC-979C` | `344213322211120313430011324432441024221440333433223012304030433043022104420412341` |
+| `ZQ2ywrjCmqnKp8qSKRny1NtswTYki31scU9nqPJCKZuvzHvpP4AHbwYzSNheS9c` | `7521-C977-34C2-35AA-C4E3` | `130010022014134140431133243203213430220103324404121230330214341444333414041001420` |
+| `ZQ2ywrjCmqnKp8qSKRny1NtswTYki31scU9nqPJCKZuvzHvpP4AHbwYzX6arr8v` | `20D9-670E-C010-1EC9-784D` | `223121300301331124333032122030041141032301242032033204030204034322341301234010202` |
 
-The inputs only exercise the function; the second one is not a real address.
+The first two inputs only exercise the function; the second one is not a real
+address. The last two are real mainnet addresses of test seed 2 (32 bytes of
+`0x02`, the seed of the node's shared vectors): the wallet's own address
+(code 0) and the same wallet with customer code 42. They differ only at the
+end, yet their IDs share nothing.
 A reference implementation in Python:
 
 ```python

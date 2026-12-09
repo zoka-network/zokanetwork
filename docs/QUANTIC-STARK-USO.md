@@ -105,8 +105,9 @@ Las wallets usan el esquema `zoka-quantic-stark-wallet-v2`; las identidades de
 nodo usan `zoka-quantic-stark-node-identity-v2`. Son archivos diferentes. Las
 direcciones completas comienzan por `zqregtest2` (regtest) o `zqtest2`
 (testnet) y contienen las claves públicas necesarias para cifrar. Una versión
-abreviada de la dirección no sirve como destinatario. El prefijo `zq2` de la
-mainnet existe en la biblioteca, pero ningún comando abre esa cadena. Para una
+abreviada de la dirección no sirve como destinatario. En la mainnet la
+completa empieza por `ZQKEY` y la que se comparte por `ZQ` (63 caracteres); el
+nodo la abre solo para un ensayo hasta que tenga génesis. Para una
 wallet de la testnet:
 
 ```powershell

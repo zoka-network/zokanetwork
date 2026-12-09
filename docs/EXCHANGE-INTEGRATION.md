@@ -132,10 +132,15 @@ not see spends). It refuses `transfer`, `consolidate`, `get_balance`,
 from the start when it starts and keeps nothing on disk. Whoever holds the key
 sees every payment the wallet receives, but cannot spend.
 
-A deposit address looks like `zqtesti2…` on the testnet and `zqi2…` on the
-mainnet, about 70 characters. All the integrated addresses of one wallet share
-its short address, so anyone can see they belong to the same wallet, as with
-Monero's integrated addresses. Customers do not learn each other's deposits.
+A deposit address looks like `zqtesti2…` on the testnet, about 70
+characters. On the mainnet every public address has one form, `ZQ…`, always
+63 characters, with the customer code inside: the wallet's own address has
+code 0 and each deposit address a code from 1 up (`make_integrated_address`
+refuses 0 there). All the integrated addresses of one wallet share its short
+address, so anyone can see they belong to the same wallet, as with Monero's
+integrated addresses. Customers do not learn each other's deposits. The coin
+is called ZKA on the testnet and ZOKA on the mainnet; the node's `/status`
+says which (`ticker`), and the JSON fields keep their names.
 
 ## 5. Withdrawals
 

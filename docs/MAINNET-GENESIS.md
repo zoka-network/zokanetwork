@@ -19,9 +19,9 @@ En el repositorio van solo sus partes públicas.
 | --- | --- |
 | Una clave de la autoridad (las dos mitades) | `zoka quantic-pq-node authority-keygen --authority CARPETA_NUEVA --network mainnet --label seed1` |
 | La identidad P2P de una semilla | `zoka quantic-pq-node identity --identity ARCHIVO --network mainnet` (imprime el `endpoint_id` y el `ml_dsa_key_id`) |
-| La billetera fría del premine | `zoka quantic-pq-wallet new --network mainnet --dir CARPETA --name premine --json` (muestra la frase una sola vez; `address` es la dirección completa que pide el génesis) |
-| El bloque 1 | `zoka quantic-pq genesis --db CARPETA_NUEVA --network mainnet --to zq2… --out genesis-block.json` |
-| Fijar el génesis en el código | `python scripts/mainnet-genesis.py --zoka target/release/zoka.exe --to zq2…` (mina el bloque 1, fija el hash y pasa el manifiesto a `active`) |
+| La billetera fría del premine | `zoka quantic-pq-wallet new --network mainnet --dir CARPETA --name premine --json` (muestra la frase una sola vez; `address` es la dirección completa `ZQKEY…` que pide el génesis, y `short_address` la `ZQ…` de 63 caracteres que se comparte) |
+| El bloque 1 | `zoka quantic-pq genesis --db CARPETA_NUEVA --network mainnet --to ZQKEY… --out genesis-block.json` |
+| Fijar el génesis en el código | `python scripts/mainnet-genesis.py --zoka target/release/zoka.exe --to ZQKEY…` (mina el bloque 1, fija el hash y pasa el manifiesto a `active`) |
 | Un nodo de ensayo | `zoka quantic-pq-node serve --network mainnet --pre-genesis yes --seeds none …` |
 
 ## Antes del día L
@@ -61,7 +61,7 @@ hasta el día L.
 ### 3. La billetera del premine (D5)
 
 Se crea en una PC sin conexión. La frase de 24 palabras va solo en papel. Al
-génesis le alcanza la dirección completa `zq2…`; la billetera no vuelve a
+génesis le alcanza la dirección completa `ZQKEY…`; la billetera no vuelve a
 conectarse hasta que haga falta gastar.
 
 ### 4. Ensayo (etapa 2)
@@ -69,7 +69,7 @@ conectarse hasta que haga falta gastar.
 Con el binario de antes del génesis y una base nueva:
 
 ```text
-zoka quantic-pq genesis --db ensayo\db --network mainnet --to <zq2 de ensayo> --out ensayo\genesis-block.json
+zoka quantic-pq genesis --db ensayo\db --network mainnet --to <ZQKEY de ensayo> --out ensayo\genesis-block.json
 zoka quantic-pq-node serve --db ensayo\db --identity ensayo\nodo.json --network mainnet --pre-genesis yes --seeds none --stratum 127.0.0.1:3343
 ```
 
@@ -98,19 +98,19 @@ escribe el anuncio y se aprueba.
    ```
 
 2. **Génesis.** Mina el bloque 1 a 16 bits con RandomX, en todos los núcleos
-   menos uno (en el ensayo tardó segundos), con el premine a la dirección
-   fría. Después fija el hash en
+   menos uno, con el premine a la dirección fría. Es cuestión de suerte: en
+   la PC tardó 6 s el 8/12 y 5 minutos el 9/12 (se esperan unos 5 minutos). Después fija el hash en
    `economics::QUANTIC_PQ_MAINNET_GENESIS` y pasa el manifiesto a `active`:
 
    ```text
-   python scripts/mainnet-genesis.py --zoka target\release\zoka.exe --to zq2…
+   python scripts/mainnet-genesis.py --zoka target\release\zoka.exe --to ZQKEY…
    ```
 
    El script se niega a seguir en estos casos:
    - el génesis ya está fijo;
    - el manifiesto no tiene semillas;
    - la autoridad no tiene al menos dos claves;
-   - la dirección no es `zq2…`.
+   - la dirección no es una completa `ZQKEY…`.
 
    Deja `genesis-block.json` y `genesis.json` en su carpeta de trabajo.
 
@@ -165,8 +165,9 @@ borraron. Las claves, la semilla y la billetera eran desechables.
 
 - **Antes del génesis:**
   - `serve` se niega sin `--pre-genesis` y no crea la base;
-  - `genesis` minó un bloque 1 en 6 s con 3 hilos, con 5.000.000 ZKA a la
-    dirección `zq2…`;
+  - `genesis` minó un bloque 1 en 6 s con 3 hilos, con el premine de
+    5.000.000 a la dirección completa (entonces `zq2…`; desde el 9/12 la
+    completa es `ZQKEY…` y la pública `ZQ…`);
   - el bloque entró en una base nueva y la testnet lo rechazó;
   - `genesis` no corre sobre una base usada.
 - **El script del día L,** sobre una copia del árbol con dos claves de ensayo y
@@ -183,6 +184,20 @@ borraron. Las claves, la semilla y la billetera eran desechables.
 
   Después se restauraron los archivos (se comprobaron sus sumas) y se
   recompiló.
+
+## Prueba del 9/12: direcciones y moneda
+
+Con el binario de la rama y billeteras desechables, en una carpeta temporal:
+
+- la billetera de mainnet da la completa `ZQKEY…` (1.761 caracteres) y la
+  pública `ZQ…` de 63; con código 42, o con uno al azar, también 63;
+- el código 0 se rechaza en la mainnet; la testnet sigue con `zqtest2…`,
+  `zqtesti2…` y el código 0;
+- `parse-address` reconoce las tres formas y da el texto del Zoka ID (con el
+  código en la mainnet); la testnet no reconoce una `ZQ…`;
+- `genesis` rechaza la `ZQ…` y la dirección con código, y acepta la `ZQKEY…`;
+- un nodo de ensayo sobre ese bloque 1 dice `"ticker":"ZOKA"` y la billetera
+  muestra `Spendable: 5000000 ZOKA`.
 
 ## Si algo sale mal
 
