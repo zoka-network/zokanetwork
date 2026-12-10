@@ -199,6 +199,87 @@ Con el binario de la rama y billeteras desechables, en una carpeta temporal:
 - un nodo de ensayo sobre ese bloque 1 dice `"ticker":"ZOKA"` y la billetera
   muestra `Spendable: 5000000 ZOKA`.
 
+## Ensayo general del 10/12 (etapa 2)
+
+Se hizo en la PC, con el binario de la rama (`851ec9ee`) y todo desechable,
+en una carpeta temporal. Al terminar no quedó nada corriendo.
+
+- **Armado:**
+  - cuatro claves de autoridad: a1, a2 y a3 desde el génesis (2 de 3), y a4,
+    que entra por rotación;
+  - tres billeteras y el bloque 1 con el premine (1 min 29 s);
+  - cuatro nodos con `--pre-genesis yes --seeds none --relay none` y la
+    autoridad en `ZOKA_CHECKPOINT_AUTHORITY_FILE`;
+  - XMRig 6.25.0 con 2 hilos contra el Stratum del nodo 1.
+- **Dificultad (D2):** con 16 bits y unos 620 H/s, el intervalo medio fue de
+  94 s desde el bloque 2 (de 4 a 292 s). La ASERT ajustó el objetivo en 22 de
+  25 bloques. Una sola PC con 2 hilos ya mina cerca de los 120 s. Con más
+  potencia al abrir, los primeros bloques salen más rápido hasta que la ASERT
+  sube la dificultad (vida media de 1 h). Recomendación: dejar los 16 bits.
+  Un arranque bajo cuesta poco y se corrige solo; uno alto podría dejar la
+  cadena quieta el día L.
+- **Premine:** se puede gastar desde el bloque 2. El bloque 1 lo mete en el
+  árbol en el acto; la maduración de 60 bloques es para la coinbase minada.
+  Es a propósito: el génesis queda fijo en el binario y no se reorganiza.
+- **Pagos:**
+  - 1.000 ZOKA del premine a la `ZQ…` corta de Alice, confirmado en el
+    bloque 3 (la billetera armó la prueba en 1,4 s);
+  - 250 a la misma corta;
+  - 250 a su dirección de exchange con el código 4242, que llegó con
+    `tag: 4242`.
+
+  La anotación en el directorio hecha en un nodo llegó a los cuatro.
+- **Checkpoints:** uno por bloque, 3 debajo de la punta, con 2 de 3 firmas.
+- **Rotación:**
+  - Como en una actualización: archivo nuevo con la rotación en el bloque 12,
+    y los nodos reiniciados de a uno.
+  - a1 firmó hasta el 11 y paró sin errores.
+  - Desde el 12 firmaron a2 y a3, con los lugares del conjunto nuevo.
+  - Con el nodo 2 apagado, a3 y a4 cerraron el 17: a4 firma desde su altura.
+- **Fallas provocadas:**
+  - **Una autoridad caída:** con 2 de 3, sigue.
+  - **Dos caídas:** la minería sigue y la finalidad se frena (checkpoint 17
+    con la punta en el 23). Las alertas (`tools/alerts-worker`, con el límite
+    bajado a 4 bloques) lo avisaron. Al volver las claves, mandaron el
+    «resuelto».
+  - **Semilla recuperada:** con una base vacía y la clave a3 restaurada del
+    respaldo cifrado (`authority-backup` y `authority-restore`; con otra
+    contraseña se rechaza). Bajó los 23 bloques en segundos y volvió a
+    firmar.
+  - **Reinicio de toda la red:** los cuatro nodos a la vez. La cadena siguió
+    desde donde estaba.
+- **Totales:** `/supply/total` 5.000.264, `/supply/circulating` 264 (22
+  bloques por 12) y `/supply/max` 23.000.000.
+
+**Lo que falló y cómo quedó:**
+
+1. **XMRig colgado.** Un nodo recién arrancado, todavía sin pares, rechazó el
+   inicio de sesión. XMRig no lo toma como fatal y se quedó esperando para
+   siempre. Arreglado en `ed321dfd`: el nodo contesta el error y cierra, y
+   XMRig reintenta a los 5 s. Lo mismo pasaba en la testnet cada vez que
+   ZSilent reinicia su nodo.
+2. **Firmas parciales trabadas del 12 al 14.** Un nodo empuja sus parciales
+   solo por sus conexiones salientes, y no le pide a un par las que tiene. En
+   el ensayo, los nodos usaban puertos al azar que cambiaban al reiniciarse, y
+   quedaron apuntando a direcciones viejas. Con puertos fijos (`--bind`), como
+   tienen las semillas, se destrabó solo.
+   - Para la mainnet: cada autoridad necesita conexión saliente con las otras
+     dos.
+   - Queda para revisar que un nodo también pida las parciales a sus pares.
+3. **`--descriptor-out` no pisa el archivo anterior.** Al reiniciar un nodo,
+   hay que moverlo antes. Es a propósito; los guiones lo tienen en cuenta.
+4. **Detalles menores:**
+   - con el cambio del pago anterior todavía sin confirmar, `send` dice «not
+     enough mature funds»;
+   - el JSON de `/supply` usa `issued_zka` y `circulating_zka` también en la
+     mainnet, donde la moneda es ZOKA. Se dejan así por compatibilidad.
+
+**No entró en este ensayo:**
+
+- las apps (ZSilent, ZKAPriv y la billetera web): piden sus builds de mainnet
+  apuntando al ensayo y van en T−7;
+- Bitnex: etapa 6.
+
 ## Si algo sale mal
 
 - **Antes de publicar:** si falla algo antes de publicar las releases, no hay
