@@ -71,6 +71,11 @@ pub const PLAIN_BACKUP_SUFFIX: &str = ".plain-backup";
 pub const AUTHORITY_PUBKEY_ENV: &str = "ZOKA_CHECKPOINT_AUTHORITY_PUBKEY";
 /// Igual, para la mitad ML-DSA (hex de 1.952 bytes).
 pub const AUTHORITY_MLDSA_PUBKEY_ENV: &str = "ZOKA_CHECKPOINT_AUTHORITY_MLDSA_PUBKEY";
+/// Un archivo de autoridad entero (el mismo formato que el compilado de la
+/// mainnet, con sus rotaciones) en lugar de las claves compiladas. Con él no
+/// cuentan las otras variables. Solo para redes locales de prueba y el ensayo
+/// de la mainnet antes de su génesis ([`authority_env_allowed`]).
+pub const AUTHORITY_FILE_ENV: &str = "ZOKA_CHECKPOINT_AUTHORITY_FILE";
 /// Largo en hex de la mitad ML-DSA de una firma de la versión 2.
 #[cfg(feature = "pq-experimental")]
 const MLDSA_SIGNATURE_HEX_LEN: usize = zoka_pq::ML_DSA_65_SIGNATURE_BYTES * 2;
@@ -216,11 +221,15 @@ pub enum Acceptance {
 
 /// Una autoridad de k de n: sus claves, en el orden compilado, y cuántas
 /// firmas distintas hacen falta. Ninguna clave sola mueve los checkpoints.
+/// Puede rotar por altura: desde cada altura de `rotations` firma otro
+/// conjunto, sin reiniciar la cadena (con un binario nuevo que lo conozca).
 #[cfg(feature = "pq-experimental")]
 #[derive(Clone, PartialEq, Eq)]
 pub struct Cosigners {
     keys: Vec<crate::hybrid_signature::HybridVerifyingKey>,
     threshold: usize,
+    /// De menor a mayor altura; cada conjunto, sin rotaciones propias.
+    rotations: Vec<(u64, Cosigners)>,
 }
 
 #[cfg(feature = "pq-experimental")]
@@ -237,16 +246,59 @@ impl Cosigners {
                     && other.mldsa().to_bytes() != key.mldsa().to_bytes()
             })
         });
-        (distinct && (1..=keys.len()).contains(&threshold) && keys.len() <= MAX_COSIGNERS)
-            .then_some(Self { keys, threshold })
+        (distinct && (1..=keys.len()).contains(&threshold) && keys.len() <= MAX_COSIGNERS).then_some(
+            Self {
+                keys,
+                threshold,
+                rotations: Vec::new(),
+            },
+        )
     }
 
+    /// Desde el bloque `from_height` firman `keys`, `threshold` de ellas. Cada
+    /// rotación va más alta que la anterior, y después del bloque 1.
+    pub fn rotated_at(
+        mut self,
+        from_height: u64,
+        keys: Vec<crate::hybrid_signature::HybridVerifyingKey>,
+        threshold: usize,
+    ) -> Option<Self> {
+        let set = Self::new(keys, threshold)?;
+        let after = self.rotations.last().map_or(1, |(height, _)| *height);
+        (from_height > after).then(|| {
+            self.rotations.push((from_height, set));
+            self
+        })
+    }
+
+    /// El conjunto que firma el bloque `height`.
+    pub fn at(&self, height: u64) -> &Self {
+        self.rotations
+            .iter()
+            .rev()
+            .find(|(from, _)| *from <= height)
+            .map_or(self, |(_, set)| set)
+    }
+
+    /// Las rotaciones: desde qué altura y qué conjunto.
+    pub fn rotations(&self) -> &[(u64, Cosigners)] {
+        &self.rotations
+    }
+
+    /// Las claves del primer conjunto (las del génesis).
     pub fn keys(&self) -> &[crate::hybrid_signature::HybridVerifyingKey] {
         &self.keys
     }
 
     pub fn threshold(&self) -> usize {
         self.threshold
+    }
+
+    fn position(&self, key: &crate::hybrid_signature::HybridVerifyingKey) -> Option<u8> {
+        self.keys
+            .iter()
+            .position(|candidate| candidate == key)
+            .and_then(|index| u8::try_from(index).ok())
     }
 }
 
@@ -300,14 +352,34 @@ impl AuthorityKeys {
     /// autoridad de k de n, 0 si es la clave híbrida única.
     #[cfg(feature = "pq-experimental")]
     pub fn member(&self, key: &crate::hybrid_signature::HybridVerifyingKey) -> Option<u8> {
+        self.member_at(key, 1)
+    }
+
+    /// Lo mismo en el conjunto que firma el bloque `height`: después de una
+    /// rotación, una clave cambia de lugar o deja de firmar.
+    #[cfg(feature = "pq-experimental")]
+    pub fn member_at(
+        &self,
+        key: &crate::hybrid_signature::HybridVerifyingKey,
+        height: u64,
+    ) -> Option<u8> {
         match &self.cosigners {
-            Some(cosigners) => cosigners
-                .keys
-                .iter()
-                .position(|candidate| candidate == key)
-                .and_then(|index| u8::try_from(index).ok()),
+            Some(cosigners) => cosigners.at(height).position(key),
             None => (self.hybrid().as_ref() == Some(key)).then_some(0),
         }
+    }
+
+    /// Si `key` firma en algún conjunto: el primero o el de una rotación. Una
+    /// clave nueva puede cargarse antes de su altura y esperar.
+    #[cfg(feature = "pq-experimental")]
+    pub fn member_anywhere(&self, key: &crate::hybrid_signature::HybridVerifyingKey) -> bool {
+        self.member(key).is_some()
+            || self.cosigners.as_ref().is_some_and(|cosigners| {
+                cosigners
+                    .rotations
+                    .iter()
+                    .any(|(_, set)| set.position(key).is_some())
+            })
     }
 
     pub fn is_cosigned(&self) -> bool {
@@ -575,7 +647,8 @@ impl SignedCheckpoint {
             let cosigners = authority
                 .cosigners
                 .as_ref()
-                .ok_or(CheckpointError::NotCosigned)?;
+                .ok_or(CheckpointError::NotCosigned)?
+                .at(self.height);
             let body = checkpoint_body(&self.chain_id, self.height, &self.block_hash);
             for cosignature in &self.cosignatures {
                 let key = cosigners
@@ -601,13 +674,11 @@ impl SignedCheckpoint {
         #[cfg(feature = "pq-experimental")]
         if let Some(cosigners) = &authority.cosigners {
             let have = self.verify_cosignatures(authority)?;
-            return if have >= cosigners.threshold {
+            let need = cosigners.at(self.height).threshold;
+            return if have >= need {
                 Ok(())
             } else {
-                Err(CheckpointError::Incomplete {
-                    have,
-                    need: cosigners.threshold,
-                })
+                Err(CheckpointError::Incomplete { have, need })
             };
         }
         if self.version == SIGNED_CHECKPOINT_COSIGNED_VERSION {
@@ -679,6 +750,8 @@ struct AuthorityFile {
     threshold: usize,
     keys: Vec<AuthorityFileKey>,
     #[serde(default)]
+    rotations: Vec<AuthorityFileRotation>,
+    #[serde(default)]
     #[allow(dead_code)]
     notes: Vec<String>,
 }
@@ -692,28 +765,84 @@ struct AuthorityFileKey {
     mldsa65: String,
 }
 
-/// Lo compilado para una cadena en un archivo de autoridad: la primera clave
-/// (Ed25519, ML-DSA), el umbral y las demás. `None` si la cadena no tiene uno
-/// o todavía no tiene claves; `Err` si el archivo está mal (entonces la
-/// cadena no acepta checkpoints: mejor que aceptar los de una clave errónea).
-type CompiledAuthority = ((String, String), usize, Vec<(String, String)>);
+/// Desde `from_height`, el conjunto entero que firma: las claves que siguen y
+/// las nuevas, en su orden, con su umbral.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorityFileRotation {
+    from_height: u64,
+    threshold: usize,
+    keys: Vec<AuthorityFileKey>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    note: String,
+}
+
+/// Una clave del archivo: (Ed25519, ML-DSA) en hex.
+type FileKey = (String, String);
+
+/// Lo que dice un archivo de autoridad para una cadena: la primera clave, el
+/// umbral, las demás y las rotaciones (altura, umbral, claves). `None` si la
+/// cadena no tiene uno o todavía no tiene claves; `Err` si el archivo está mal
+/// (entonces la cadena no acepta checkpoints: mejor que aceptar los de una
+/// clave errónea).
+#[cfg_attr(not(feature = "pq-experimental"), allow(dead_code))]
+struct CompiledAuthority {
+    first: FileKey,
+    threshold: usize,
+    others: Vec<FileKey>,
+    rotations: Vec<(u64, usize, Vec<FileKey>)>,
+}
+
+fn file_keys(keys: Vec<AuthorityFileKey>) -> Vec<FileKey> {
+    keys.into_iter()
+        .map(|key| (key.ed25519.trim().to_string(), key.mldsa65.trim().to_string()))
+        .collect()
+}
+
+/// El texto del archivo de autoridad de `chain_id`: el de
+/// [`AUTHORITY_FILE_ENV`] si está puesta (el ensayo), o el compilado de la
+/// mainnet.
+fn authority_file_text(chain_id: &str) -> Result<Option<std::borrow::Cow<'static, str>>, String> {
+    if let Some(path) = authority_env(AUTHORITY_FILE_ENV, chain_id) {
+        return std::fs::read_to_string(path.trim())
+            .map(|text| Some(text.into()))
+            .map_err(|e| format!("cannot read the authority file {}: {e}", path.trim()));
+    }
+    Ok((chain_id == crate::economics::QUANTIC_PQ_MAINNET_CHAIN_ID).then_some(MAINNET_AUTHORITY_FILE.into()))
+}
 
 fn authority_from_file(chain_id: &str) -> Result<Option<CompiledAuthority>, String> {
-    if chain_id != crate::economics::QUANTIC_PQ_MAINNET_CHAIN_ID {
-        return Ok(None);
+    match authority_file_text(chain_id)? {
+        Some(text) => compiled_from_text(&text, chain_id),
+        None => Ok(None),
     }
-    let file: AuthorityFile = serde_json::from_str(MAINNET_AUTHORITY_FILE).map_err(|e| e.to_string())?;
+}
+
+fn compiled_from_text(text: &str, chain_id: &str) -> Result<Option<CompiledAuthority>, String> {
+    let file: AuthorityFile = serde_json::from_str(text).map_err(|e| e.to_string())?;
     if file.schema != AUTHORITY_FILE_SCHEMA || file.chain_id != chain_id {
-        return Err("the compiled mainnet authority file is for another chain".into());
+        return Err("the authority file is for another chain".into());
     }
-    let mut keys = file
-        .keys
-        .into_iter()
-        .map(|key| (key.ed25519.trim().to_string(), key.mldsa65.trim().to_string()));
+    let mut keys = file_keys(file.keys).into_iter();
     let Some(first) = keys.next() else {
-        return Ok(None);
+        return if file.rotations.is_empty() {
+            Ok(None)
+        } else {
+            Err("an authority file with rotations needs its first keys".into())
+        };
     };
-    Ok(Some((first, file.threshold, keys.collect())))
+    let rotations = file
+        .rotations
+        .into_iter()
+        .map(|rotation| (rotation.from_height, rotation.threshold, file_keys(rotation.keys)))
+        .collect();
+    Ok(Some(CompiledAuthority {
+        first,
+        threshold: file.threshold,
+        others: keys.collect(),
+        rotations,
+    }))
 }
 
 /// Si las variables de entorno de la autoridad valen para `chain_id`. Son para
@@ -729,7 +858,13 @@ fn authority_env(name: &str, chain_id: &str) -> Option<String> {
     if !authority_env_allowed(chain_id) {
         return None;
     }
-    std::env::var(name).ok().filter(|value| !value.trim().is_empty())
+    let read = |name: &str| std::env::var(name).ok().filter(|value| !value.trim().is_empty());
+    // Con un archivo de autoridad puesto, las claves salen solo de él: no se
+    // mezclan con las de las otras variables.
+    if name != AUTHORITY_FILE_ENV && read(AUTHORITY_FILE_ENV).is_some() {
+        return None;
+    }
+    read(name)
 }
 
 pub fn parse_public_key(hex_key: &str) -> Option<VerifyingKey> {
@@ -745,8 +880,8 @@ pub fn authority_key_for_chain(chain_id: &str) -> Option<VerifyingKey> {
     if let Some(value) = authority_env(AUTHORITY_PUBKEY_ENV, chain_id) {
         return parse_public_key(&value);
     }
-    if let Some(((ed25519, _), _, _)) = authority_from_file(chain_id).ok()? {
-        return parse_public_key(&ed25519);
+    if let Some(compiled) = authority_from_file(chain_id).ok()? {
+        return parse_public_key(&compiled.first.0);
     }
     crate::economics::CHECKPOINT_AUTHORITY_KEYS
         .iter()
@@ -763,7 +898,7 @@ pub fn authority_keys_for_chain(chain_id: &str) -> Option<AuthorityKeys> {
     #[cfg(feature = "pq-experimental")]
     {
         let configured = authority_env(AUTHORITY_MLDSA_PUBKEY_ENV, chain_id);
-        let from_file = authority_from_file(chain_id).ok()?.map(|((_, mldsa), _, _)| mldsa);
+        let from_file = authority_from_file(chain_id).ok()?.map(|compiled| compiled.first.1);
         let hex_key = match configured.or(from_file) {
             Some(value) => Some(value),
             None => crate::economics::CHECKPOINT_AUTHORITY_MLDSA_KEYS
@@ -792,13 +927,15 @@ pub fn authority_keys_for_chain(chain_id: &str) -> Option<AuthorityKeys> {
 
 /// El conjunto de k de n de `chain_id`, con `first` como primera clave: el de
 /// [`AUTHORITY_THRESHOLD_ENV`] y [`AUTHORITY_COSIGNERS_ENV`] en una red local
-/// de prueba, o el de `economics::CHECKPOINT_AUTHORITY_COSIGNERS`. `Err` si hay
-/// uno y no es válido: entonces la cadena no acepta nada, mejor que aceptar
-/// con menos firmas por un error.
+/// de prueba, el del archivo de autoridad (con sus rotaciones), o el de
+/// `economics::CHECKPOINT_AUTHORITY_COSIGNERS`. `Err` si hay uno y no es
+/// válido: entonces la cadena no acepta nada, mejor que aceptar con menos
+/// firmas por un error.
 #[cfg(feature = "pq-experimental")]
 fn cosigners_for_chain(chain_id: &str, first: &AuthorityKeys) -> Result<Option<Cosigners>, ()> {
     let configured = authority_env(AUTHORITY_THRESHOLD_ENV, chain_id);
     let from_file = authority_from_file(chain_id).map_err(drop)?;
+    let mut rotations = Vec::new();
     let (threshold, others): (usize, Vec<(String, String)>) = match configured {
         Some(threshold) => {
             let others = authority_env(AUTHORITY_COSIGNERS_ENV, chain_id).unwrap_or_default();
@@ -815,8 +952,9 @@ fn cosigners_for_chain(chain_id: &str, first: &AuthorityKeys) -> Result<Option<C
         }
         // La mainnet es siempre de k de n (versión 3), aunque tenga una clave.
         None if from_file.is_some() => {
-            let (_, threshold, others) = from_file.expect("checked");
-            (threshold, others)
+            let compiled = from_file.expect("checked");
+            rotations = compiled.rotations;
+            (compiled.threshold, compiled.others)
         }
         None => match crate::economics::CHECKPOINT_AUTHORITY_COSIGNERS
             .iter()
@@ -832,14 +970,56 @@ fn cosigners_for_chain(chain_id: &str, first: &AuthorityKeys) -> Result<Option<C
             None => return Ok(None),
         },
     };
+    cosigners_from(first, threshold, others, rotations).map(Some)
+}
+
+/// El conjunto con `first` y `others`, `threshold` de ellas, y sus rotaciones.
+#[cfg(feature = "pq-experimental")]
+fn cosigners_from(
+    first: &AuthorityKeys,
+    threshold: usize,
+    others: Vec<FileKey>,
+    rotations: Vec<(u64, usize, Vec<FileKey>)>,
+) -> Result<Cosigners, ()> {
+    let parse = |keys: Vec<FileKey>| {
+        keys.into_iter()
+            .map(|(ed, mldsa)| {
+                Some(crate::hybrid_signature::HybridVerifyingKey::from_parts(
+                    parse_public_key(&ed)?,
+                    parse_mldsa_public_key(&mldsa)?,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or(())
+    };
     let mut keys = vec![first.hybrid().ok_or(())?];
-    for (ed, mldsa) in others {
-        keys.push(crate::hybrid_signature::HybridVerifyingKey::from_parts(
-            parse_public_key(&ed).ok_or(())?,
-            parse_mldsa_public_key(&mldsa).ok_or(())?,
-        ));
+    keys.extend(parse(others)?);
+    let mut cosigners = Cosigners::new(keys, threshold).ok_or(())?;
+    for (from_height, threshold, keys) in rotations {
+        cosigners = cosigners
+            .rotated_at(from_height, parse(keys)?, threshold)
+            .ok_or(())?;
     }
-    Cosigners::new(keys, threshold).map(Some).ok_or(())
+    Ok(cosigners)
+}
+
+/// La autoridad que describe el texto de un archivo de autoridad para
+/// `chain_id`: siempre de k de n, con sus rotaciones. Es lo que el nodo saca
+/// del compilado de la mainnet o del de [`AUTHORITY_FILE_ENV`], y lo mismo que
+/// `zoka_light::checkpoint::authority_from_file`. `Ok(None)` sin claves.
+#[cfg(feature = "pq-experimental")]
+pub fn authority_keys_from_file(text: &str, chain_id: &str) -> Result<Option<AuthorityKeys>, String> {
+    let Some(compiled) = compiled_from_text(text, chain_id)? else {
+        return Ok(None);
+    };
+    let (ed25519, mldsa) = &compiled.first;
+    let first = AuthorityKeys::hybrid_key(
+        parse_public_key(ed25519).ok_or("an authority key is not a valid hybrid key")?,
+        parse_mldsa_public_key(mldsa).ok_or("an authority key is not a valid hybrid key")?,
+    );
+    let cosigners = cosigners_from(&first, compiled.threshold, compiled.others, compiled.rotations)
+        .map_err(|()| "the authority keys, threshold or rotations are not valid".to_string())?;
+    Ok(Some(AuthorityKeys::cosigned(cosigners)))
 }
 
 /// Zoka Quantic exige firmas híbridas desde el génesis: una cadena de Quantic
@@ -865,7 +1045,9 @@ pub struct CheckpointSigner {
     #[cfg(feature = "pq-experimental")]
     pub hybrid: Option<crate::hybrid_signature::HybridSigningKey>,
     /// Su lugar entre las claves de una autoridad de k de n
-    /// ([`AuthorityKeys::member`]): firma la versión 3 con ese índice.
+    /// ([`AuthorityKeys::member`]): firma la versión 3. El índice de cada
+    /// firma sale del conjunto que rige en esa altura
+    /// ([`AuthorityKeys::member_at`]), que una rotación puede cambiar.
     #[cfg(feature = "pq-experimental")]
     pub cosigner: Option<u8>,
     /// Firma también la versión 1 para los nodos que todavía no conocen la
@@ -895,11 +1077,14 @@ impl CheckpointSigner {
         block_hash: &str,
     ) -> Vec<SignedCheckpoint> {
         let mut out = Vec::new();
-        // k de n: solo la versión 3, con la clave de este firmante.
+        // k de n: solo la versión 3, con el lugar de esta clave en el conjunto
+        // que firma esa altura. Si una rotación la sacó, no firma nada.
         #[cfg(feature = "pq-experimental")]
         if authority.cosigners.is_some() {
-            if let (Some(hybrid), Some(signer)) = (&self.hybrid, self.cosigner) {
-                out.push(SignedCheckpoint::cosign(hybrid, signer, chain_id, height, block_hash));
+            if let (Some(hybrid), Some(_)) = (&self.hybrid, self.cosigner) {
+                if let Some(signer) = authority.member_at(&hybrid.verifying_key(), height) {
+                    out.push(SignedCheckpoint::cosign(hybrid, signer, chain_id, height, block_hash));
+                }
             }
             return out;
         }
@@ -1059,7 +1244,7 @@ fn accept_cosigned(
         }
         None => (checkpoint.clone(), true),
     };
-    if merged.cosignatures.len() >= cosigners.threshold {
+    if merged.cosignatures.len() >= cosigners.at(merged.height).threshold {
         let previous = latest_signed_checkpoint(storage)?.map(|latest| latest.height);
         partials.retain(|partial| partial.height > merged.height);
         let bytes =
@@ -2123,5 +2308,169 @@ mod tests {
         assert_eq!(signed[0].verify_cosignatures(&authority), Ok(1));
         signer.cosigner = None;
         assert!(signer.sign_all(&authority, CHAIN, 60, &hash('a')).is_empty());
+    }
+
+    /// Las claves 11, 12 y 13 hasta el bloque 99; desde el 100 sale la 11 y
+    /// entra la 14 (12, 13 y 14, dos de tres).
+    #[cfg(feature = "pq-experimental")]
+    fn rotated_at_100() -> AuthorityKeys {
+        let before = [11, 12, 13].map(|byte| hybrid(byte).verifying_key()).to_vec();
+        let after = [12, 13, 14].map(|byte| hybrid(byte).verifying_key()).to_vec();
+        AuthorityKeys::cosigned(
+            Cosigners::new(before, 2)
+                .unwrap()
+                .rotated_at(100, after, 2)
+                .unwrap(),
+        )
+    }
+
+    #[cfg(feature = "pq-experimental")]
+    fn pair(a: (u8, u8), b: (u8, u8), height: u64, block: char) -> SignedCheckpoint {
+        let mut checkpoint = cosign(a.0, a.1, height, block);
+        assert!(checkpoint.merge(&cosign(b.0, b.1, height, block)));
+        checkpoint
+    }
+
+    /// Rotar una clave por altura, sin reiniciar: debajo de la altura firma el
+    /// conjunto viejo, desde ella el nuevo, con los lugares del nuevo.
+    #[cfg(feature = "pq-experimental")]
+    #[test]
+    fn a_rotation_changes_who_signs_from_its_height_on() {
+        let authority = rotated_at_100();
+        let (storage, _dir) = storage();
+        let before = pair((11, 0), (12, 1), 99, 'a');
+        before.verify(&authority).unwrap();
+        assert_eq!(
+            accept_signed_checkpoint(&storage, CHAIN, &before, &authority),
+            Ok(Acceptance::Accepted)
+        );
+        // Desde el 100, la 11 ya no cuenta: con el lugar viejo, la firma de la
+        // 11 no es la de la clave que ahora ocupa el 0 (la 12).
+        let retired = pair((11, 0), (12, 1), 100, 'b');
+        assert_eq!(retired.verify(&authority), Err(CheckpointError::BadSignature));
+        assert_eq!(
+            accept_signed_checkpoint(&storage, CHAIN, &retired, &authority),
+            Err(CheckpointError::BadSignature)
+        );
+        // La 12 en su lugar nuevo (0) y la 14, que entra (2), lo completan.
+        let after = pair((12, 0), (14, 2), 100, 'b');
+        after.verify(&authority).unwrap();
+        assert_eq!(
+            accept_signed_checkpoint(&storage, CHAIN, &after, &authority),
+            Ok(Acceptance::Accepted)
+        );
+        assert_eq!(latest_signed_checkpoint(&storage).unwrap().unwrap().height, 100);
+        // La 14 sola, antes del 100, no es de la autoridad.
+        assert_eq!(
+            cosign(14, 2, 99, 'a').verify_cosignatures(&authority),
+            Err(CheckpointError::BadSignature)
+        );
+
+        let member = |byte: u8, height: u64| authority.member_at(&hybrid(byte).verifying_key(), height);
+        assert_eq!((member(11, 99), member(11, 100)), (Some(0), None));
+        assert_eq!((member(12, 99), member(12, 100)), (Some(1), Some(0)));
+        assert_eq!((member(14, 99), member(14, 100), member(14, 5_000)), (None, Some(2), Some(2)));
+        assert!(authority.member_anywhere(&hybrid(14).verifying_key()));
+        assert!(authority.member_anywhere(&hybrid(11).verifying_key()));
+        assert!(!authority.member_anywhere(&hybrid(15).verifying_key()));
+
+        // El firmador de la 14 espera su altura; el de la 11 deja de firmar.
+        let signer = |byte: u8| {
+            let mut signer = CheckpointSigner::ed25519_only(key(byte));
+            signer.hybrid = Some(hybrid(byte));
+            signer.cosigner = Some(0);
+            signer.legacy_v1 = false;
+            signer
+        };
+        assert!(signer(14).sign_all(&authority, CHAIN, 99, &hash('a')).is_empty());
+        let signed = signer(14).sign_all(&authority, CHAIN, 100, &hash('b'));
+        assert_eq!(signed[0].signers().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(signed[0].verify_cosignatures(&authority), Ok(1));
+        assert_eq!(
+            signer(11).sign_all(&authority, CHAIN, 99, &hash('a'))[0]
+                .signers()
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
+        assert!(signer(11).sign_all(&authority, CHAIN, 100, &hash('b')).is_empty());
+    }
+
+    /// Una rotación va después del bloque 1 y más alta que la anterior.
+    #[cfg(feature = "pq-experimental")]
+    #[test]
+    fn rotations_only_go_up() {
+        let keys = || [11, 12, 13].map(|byte| hybrid(byte).verifying_key()).to_vec();
+        let set = || Cosigners::new(keys(), 2).unwrap();
+        assert!(set().rotated_at(1, keys(), 2).is_none());
+        assert!(set().rotated_at(2, keys(), 2).is_some());
+        assert!(set().rotated_at(100, keys(), 2).unwrap().rotated_at(100, keys(), 2).is_none());
+        assert!(set().rotated_at(100, keys(), 2).unwrap().rotated_at(99, keys(), 2).is_none());
+        assert!(set().rotated_at(100, keys(), 4).is_none(), "a threshold above its keys");
+        let three = set().rotated_at(100, keys(), 2).unwrap().rotated_at(200, keys(), 3).unwrap();
+        assert_eq!(
+            (three.at(1).threshold(), three.at(150).threshold(), three.at(200).threshold()),
+            (2, 2, 3)
+        );
+    }
+
+    #[cfg(feature = "pq-experimental")]
+    fn file_key(byte: u8) -> serde_json::Value {
+        let key = hybrid(byte).verifying_key();
+        serde_json::json!({
+            "label": format!("key {byte}"),
+            "ed25519": hex::encode(key.ed25519().as_bytes()),
+            "mldsa65": hex::encode(key.mldsa().to_bytes()),
+        })
+    }
+
+    /// Lo mismo escrito en un archivo de autoridad, el formato de la mainnet.
+    #[cfg(feature = "pq-experimental")]
+    fn rotated_file(chain_id: &str) -> String {
+        serde_json::json!({
+            "schema": AUTHORITY_FILE_SCHEMA,
+            "chain_id": chain_id,
+            "threshold": 2,
+            "keys": [file_key(11), file_key(12), file_key(13)],
+            "rotations": [{
+                "from_height": 100,
+                "threshold": 2,
+                "keys": [file_key(12), file_key(13), file_key(14)],
+                "note": "key 11 retired",
+            }],
+        })
+        .to_string()
+    }
+
+    #[cfg(feature = "pq-experimental")]
+    #[test]
+    fn an_authority_file_carries_its_rotations() {
+        let authority = authority_keys_from_file(&rotated_file(CHAIN), CHAIN).unwrap().unwrap();
+        let expected = rotated_at_100();
+        assert!(authority.cosigners == expected.cosigners);
+        pair((12, 0), (14, 2), 100, 'b').verify(&authority).unwrap();
+
+        // Otra cadena, una rotación que no sube o rotaciones sin las primeras
+        // claves: ninguna autoridad, mejor que una equivocada.
+        assert!(authority_keys_from_file(&rotated_file(CHAIN), "zoka-other").is_err());
+        let edit = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut file: serde_json::Value = serde_json::from_str(&rotated_file(CHAIN)).unwrap();
+            change(&mut file);
+            authority_keys_from_file(&file.to_string(), CHAIN)
+        };
+        assert!(edit(&|file| file["rotations"][0]["from_height"] = 1.into()).is_err());
+        assert!(edit(&|file| file["rotations"][0]["threshold"] = 4.into()).is_err());
+        assert!(edit(&|file| file["rotations"][0]["keys"][0]["mldsa65"] = "00".into()).is_err());
+        assert!(edit(&|file| file["rotations"][0]["extra"] = true.into()).is_err());
+        assert!(edit(&|file| file["keys"] = serde_json::json!([])).is_err());
+        let no_keys = edit(&|file| {
+            file["keys"] = serde_json::json!([]);
+            file["rotations"] = serde_json::json!([]);
+        });
+        assert!(matches!(no_keys, Ok(None)));
+        // Sin rotaciones, el archivo de siempre.
+        let plain = edit(&|file| file.as_object_mut().unwrap().remove("rotations").map(drop).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(plain.cosigners.as_ref().unwrap().rotations().is_empty());
     }
 }

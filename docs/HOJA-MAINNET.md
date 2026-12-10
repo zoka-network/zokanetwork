@@ -58,6 +58,19 @@ ZOKA. Está en `zoka-pq-pool` (de ahí lo toman el nodo, el teléfono y el WASM)
 con vectores fijos en `integrated.rs` y en [ZOKA-ID.md](ZOKA-ID.md). El API dice
 el símbolo de su red (`ticker`). Las apps lo muestran en la etapa 3.
 
+**Avance del 10/12 (mismas ramas, solo locales):** con las respuestas del
+usuario de ese día:
+
+- **Nombres:** ZSilent y ZKAPriv con el nombre simple para la mainnet y
+  «Testnet» en las de hoy (ZSilent `4ede67a`, ZKAPriv `bb2e02c`).
+- **Directorio:** cuando se llena, borra la anotación que hace más tiempo
+  nadie usa (etapa 1).
+- **Circulante:** `/supply/circulating` y `/supply/max` en el API (etapa 3).
+- **Reanotarse:** ZKAPriv y la billetera web vuelven a anotar sus direcciones
+  si pasó una semana (etapa 3).
+- **Alertas por correo** desde Cloudflare, en `tools/alerts-worker/`; falta
+  desplegarlas (etapa 4).
+
 **No está:**
 
 - **Archivos viejos:** `docs/quantic-mainnet-network.v1.json`,
@@ -71,18 +84,40 @@ el símbolo de su red (`ticker`). Las apps lo muestran en la etapa 3.
   del teléfono y firma.
 - **No hay semillas, claves de autoridad, billetera del premine ni génesis de
   la mainnet.**
-- **No hay alertas:** si la autoridad deja de firmar, nadie se entera. Hoy
-  pesa más, porque Bitnex frena los retiros hasta que haya checkpoint.
+- **Las alertas no están en línea:** si la autoridad deja de firmar, nadie se
+  entera. Hoy pesa más, porque Bitnex frena los retiros hasta que haya
+  checkpoint. El programa ya está escrito (10/12); falta desplegarlo con el OK
+  del usuario.
 
 ## Decisiones del usuario
 
 Cada una dice qué etapa frena. La recomendación va primero.
 
+**Respuestas del usuario del 10/12:**
+
+- **D1:** igual que la testnet (premine de 5.000.000 ZOKA, tope de
+  23.000.000, 12 ZOKA por bloque y después 6). No cambia código.
+- **D3:** una app por red, con la red fija al compilar.
+- **Nombres:** desde el lanzamiento, «ZSilent» y «ZKAPriv» son las de la
+  mainnet; las de hoy pasan a «ZSilent Testnet» y «ZKAPriv Testnet». Los ids
+  de paquete no cambian (`com.zoka.zkapriv` sigue siendo la de la testnet).
+- **Directorio:** cuando se llena, se borra la anotación que hace más tiempo
+  nadie usó, en vez de rechazar las nuevas. Va en el nodo 5.2.0, probado
+  primero en la testnet.
+- **Ensayo (etapa 2):** en la PC, solo mientras dura; al terminar no queda
+  nada corriendo.
+- **Alertas:** por correo, a la casilla del proyecto, desde Cloudflare (no
+  desde un VPS, para que avisen aunque se caiga uno).
+- **Circulante** para los sitios de precios: lo minado, sin el premine, que
+  se informa aparte como reserva.
+- **Orden:** primero todo el código; el alquiler de servidores (D4) va al
+  final.
+
 | # | Decisión | Recomendación | Frena |
 | --- | --- | --- | --- |
-| D1 | **Economía de la mainnet:** premine de 5.000.000 ZOKA y tope de 23.000.000 (12 ZOKA por bloque y después 6), igual que la testnet, u otra | Decidirla antes de la etapa 1. Si es «un reflejo» de la testnet, no hay que cambiar código | 1 |
+| D1 | **Economía de la mainnet** | **Decidida el 10/12:** igual que la testnet | — |
 | D2 | **Arranque de la dificultad.** La ASERT se ancla en la hora del génesis: cada hora entre el bloque 1 y la apertura son unos 30 bloques baratos para el primero que mine | Anclarla en el primer bloque después del génesis (es consenso, pero antes del génesis no cuesta nada) y ensayarlo en la etapa 2 | 1 |
-| D3 | **Apps por red:** una app por red (ZSilent y ZSilent Testnet, ZKAPriv y ZKAPriv Testnet) o un selector dentro de cada app | Una app por red, con la red fija al compilar. No hay riesgo de pagar en la red equivocada, ZKAPriv ya se compila en dos variantes con id de paquete distinto y el selector del 2/8 rompió lo que andaba | 3 |
+| D3 | **Apps por red** | **Decidida el 10/12:** una app por red, con la red fija al compilar | — |
 | D4 | **Servidores de la mainnet:** los dos VPS de hoy (4 CPU, 7 GB, más de 70 GB libres: alcanza) o dos VPS nuevos | Dos VPS nuevos solo para la mainnet. El VPS 2 compila y corre fuzzing, y una clave de autoridad de la mainnet no debería vivir en una máquina de compilación | 4 |
 | D5 | **Custodia de las claves:** autoridad de 2 de 3 (PC + 2 VPS, como en la testnet) y billetera del premine | Mismo esquema de 2 de 3 con claves nuevas, y una billetera del premine creada sin conexión, con la frase solo en papel; al génesis le alcanza su dirección | 4 |
 | D6 | **Revisión externa y recompensas:** quién la hace, presupuesto, y montos del programa de recompensas que promete `SECURITY.md` | Pedir presupuestos ya, con [EXTERNAL-REVIEW.md](EXTERNAL-REVIEW.md) actualizado. Es lo que más tarda y no depende del código | 5 |
@@ -155,6 +190,20 @@ y la poda de pruebas debajo de un checkpoint.
       manifiesto. Para la ceremonia está
       `zoka quantic-pq-node authority-keygen`.
 
+- [x] **Directorio de direcciones cortas** (decidido el 10/12). Cuando un
+      nodo llega a 1.000.000 de anotaciones, borra la que hace más tiempo
+      nadie usa: ni guardada, ni pedida de nuevo, ni buscada. Antes rechazaba
+      las nuevas.
+  - Cada uso renueva la hora, como mucho una vez por hora.
+  - El borrado va en el mismo lote atómico que la anotación nueva.
+  - Al arrancar, las anotaciones de la 5.1.x reciben su hora una sola vez.
+  - Las monedas nunca dependen del directorio: solo el cobro por la `ZQ…`
+    corta.
+  - Las pruebas están en `stark_directory.rs`.
+- [x] **Reanotarse:** `stark_mobile::keep_published` busca primero la
+      dirección (y esa búsqueda ya cuenta como uso). Si un nodo la borró, la
+      vuelve a anotar.
+
 Puede salir en una versión del nodo (5.2.0) con la mainnet «antes del
 génesis»: el binario la conoce, pero solo la sirve para un ensayo. Para la
 testnet no cambia nada.
@@ -175,23 +224,27 @@ tira:
   - una autoridad caída (con 2 de 3 tiene que seguir) y dos caídas (se frena
     la finalidad y suena la alerta);
   - recuperar una semilla desde un respaldo.
-- [ ] Rotar una clave de autoridad por altura, sin reiniciar. Si hoy no hay
-      un camino para eso, construirlo es parte de esta etapa.
+- [ ] Rotar una clave de autoridad por altura, sin reiniciar.
+  - [x] El camino (10/12): `rotations` en el archivo de autoridad. Desde cada
+        altura firma otro conjunto; el nodo, el teléfono y la billetera web
+        verifican cada checkpoint con el de su altura. Detalle en
+        [CHECKPOINTS-AUTORITATIVOS.md](CHECKPOINTS-AUTORITATIVOS.md).
+  - [ ] Probarlo en el ensayo, con `ZOKA_CHECKPOINT_AUTHORITY_FILE`.
 - [ ] Informe con lo que falló y cómo se arregló.
 
 ### Etapa 3: las apps para la mainnet (pide D3)
 
-**Avance del 9/12 (ramas `mainnet-apps`, solo locales):** D3 todavía no la
-confirmó el usuario; se tomó la recomendación (una app por red, la red fija
-al compilar). Sin la opción de la mainnet, cada app sale igual que hoy para la
-testnet. La opción de cada una:
+**Avance del 9/12 y el 10/12 (ramas `mainnet-apps`, solo locales):** D3 la
+confirmó el usuario el 10/12: una app por red, con la red fija al compilar.
+Sin la opción de la mainnet, cada app sale igual que hoy para la testnet. La
+opción de cada una:
 
 | App | Cómo se arma la de la mainnet | Commit |
 | --- | --- | --- |
 | Billetera web (`zokawallet`) | `VITE_ZOKA_NETWORK=mainnet` + `VITE_ZOKA_API` y `VITE_ZOKA_EXPLORER` | `6456499` |
 | ZokaScan (`zokaexplorer`) | `VITE_ZOKA_NETWORK=mainnet` + `VITE_API_URL` (y `VITE_ZOKA_WALLET`); la función `/scan` lee `ZOKA_API` | `5454b4a` |
-| ZSilent | `gradlew packageMsi -Pzsilent.network=mainnet` | `8ad431b`, `40c4057` |
-| ZKAPriv | `-Pzkapriv.network=mainnet -Pzkapriv.api=https://… -Pzkapriv.explorer=https://…` | `d31d2c2` |
+| ZSilent | `gradlew packageMsi -Pzsilent.network=mainnet` | `8ad431b`, `40c4057`, `4ede67a` |
+| ZKAPriv | `-Pzkapriv.network=mainnet -Pzkapriv.api=https://… -Pzkapriv.explorer=https://…` | `d31d2c2`, `bb2e02c` |
 | WASM del explorador (este repo) | `addressKind`, `integratedShort`, `integratedTag`, `zokaIdInput`, `ticker` | `a8deeb0e` |
 
 Una build de mainnet sin el API o el explorador de su red **no compila**: así
@@ -214,17 +267,26 @@ En todas, para la mainnet (decidido el 9/12):
       (`randomBytes(8) || 1n`). Pero Bitnex está fijo en la testnet
       (`ZOKA_TESTNET`, prefijos `zqtest2`): darle la red de la mainnet es parte
       de la etapa 6.
+- [x] **Nombres** (10/12): la de la mainnet lleva el nombre simple («ZSilent»,
+      «ZKAPriv»); las de hoy pasan a «ZSilent Testnet» y «ZKAPriv Testnet».
+      Los ids de paquete y el UpgradeCode de la testnet no cambian, así que
+      las instaladas se actualizan sin reinstalar.
+- [x] **Reanotarse cada semana** (10/12): ZKAPriv y la billetera web anotan
+      sus direcciones una sola vez. Ahora, al abrir, si pasaron más de 7 días,
+      las vuelven a anotar. Si el nodo todavía la tiene, es una búsqueda; si
+      la borró, una anotación nueva con su sello. ZSilent ya lo hacía cada
+      6 horas con su nodo prendido. La billetera web: `442f598`.
 
-- [ ] **ZSilent Mainnet:**
-  - [x] instalador propio («ZSilent Mainnet», otro UpgradeCode
+- [ ] **ZSilent (la de la mainnet):**
+  - [x] instalador propio (otro UpgradeCode
         `B1F6F2A4-2C1D-4E55-9C2B-7A0D5E3C8F41`) y carpeta de datos propia
-        (`.zoka/quantic-mainnet`); se instala junto a ZSilent Core;
+        (`.zoka/quantic-mainnet`); se instala junto a ZSilent Testnet;
   - [x] puertos propios: API 9240 y Stratum 3334 (la testnet, 9140 y 3333);
   - [x] la red en el título de la ventana, en la bandeja y en los textos;
   - [ ] armar el MSI con el nodo de la mainnet (5.2.0) y firmarlo.
-- [ ] **ZKAPriv Mainnet:**
-  - [x] id de paquete propio (`com.zoka.zkapriv.mainnet`, «ZKAPriv Mainnet»);
-        convive con ZKAPriv en el mismo teléfono;
+- [ ] **ZKAPriv (la de la mainnet):**
+  - [x] id de paquete propio (`com.zoka.zkapriv.mainnet`); convive con
+        ZKAPriv Testnet en el mismo teléfono;
   - [ ] recompilar las `.so` (armeabi-v7a y arm64) con el motor de esta rama;
   - [ ] firma propia del APK (sale de la ceremonia de la etapa 4);
   - [ ] probarla en el teléfono de 32 bits.
@@ -235,8 +297,13 @@ En todas, para la mainnet (decidido el 9/12):
   - [x] la build ya sabe ser de la mainnet (direcciones `ZQ`, depósitos con
         su código, `ZQKEY` explicada);
   - [ ] explorador y API de la mainnet en línea;
-  - [ ] los totales de emisión que piden los sitios de precios (`/supply/total` y
-    el circulante, que descuenta el premine si se declara así).
+  - [x] los totales de emisión que piden los sitios de precios (10/12), en
+        texto plano y en ZOKA:
+    - `/supply/total`: lo emitido;
+    - `/supply/circulating`: lo emitido menos el premine;
+    - `/supply/max`: el tope.
+
+    `/supply` suma `circulating_atoms` y `circulating_zka`.
 - [ ] **Minero CLI y kit para exchanges:** guía con los prefijos y los puertos
       de la mainnet.
 - [ ] **zoka.network:**
@@ -258,13 +325,21 @@ En todas, para la mainnet (decidido el 9/12):
     solo el disco D:);
   - la billetera del premine creada sin conexión;
   - en el repositorio, solo las partes públicas.
-- [ ] **Alertas:**
-  - checkpoint atrasado (más de 10 bloques);
-  - semilla caída;
-  - cadena quieta.
+- [ ] **Alertas por correo** (decidido el 10/12), con el programa en
+      [tools/alerts-worker/](../tools/alerts-worker/). Es un Worker de
+      Cloudflare: sigue avisando aunque se caiga un VPS. Cada 10 minutos lee
+      `/status` de cada red y avisa:
+  - si el checkpoint está más de 15 bloques atrás;
+  - si no hay bloque nuevo en 40 minutos;
+  - si el API no contesta dos veces seguidas (una semilla o un túnel caído).
 
-  Avisar por un canal que el usuario vea (por ejemplo, un webhook de Discord
-  privado).
+  Manda un correo cuando empieza un problema, lo repite cada 6 horas y avisa
+  cuando se resuelve.
+  - [x] programa y pruebas;
+  - [ ] desplegarlo (pide OK):
+    - activar Email Routing en zoka.network y verificar la casilla;
+    - crear el KV y desplegar con la cuenta 443112…;
+    - sumar la mainnet a `NETWORKS` cuando tenga API.
 - [ ] **Manuales de operación:**
   - recuperar una semilla;
   - clave de autoridad perdida o comprometida;

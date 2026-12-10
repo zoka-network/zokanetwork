@@ -171,11 +171,16 @@ impl AuthorityKey {
 }
 
 /// La autoridad de una cadena: una sola clave (versión 2) o k de n (versión 3).
+/// Una de k de n puede rotar por altura: desde cada `from_height` firma otro
+/// conjunto, sin reiniciar la cadena.
 #[derive(Clone)]
 pub struct Authority {
     keys: Vec<AuthorityKey>,
     threshold: usize,
     cosigned: bool,
+    /// Los conjuntos que rigen desde cada altura, de menor a mayor. Cada uno
+    /// es de k de n y no tiene rotaciones propias.
+    rotations: Vec<(u64, Authority)>,
 }
 
 impl Authority {
@@ -184,6 +189,7 @@ impl Authority {
             keys: vec![key],
             threshold: 1,
             cosigned: false,
+            rotations: Vec::new(),
         }
     }
 
@@ -198,7 +204,34 @@ impl Authority {
             keys,
             threshold,
             cosigned: true,
+            rotations: Vec::new(),
         })
+    }
+
+    /// Desde el bloque `from_height` firman `keys`, `threshold` de ellas. Solo
+    /// una autoridad de k de n rota, y cada rotación va más alta que la
+    /// anterior (y después del bloque 1).
+    pub fn rotated_at(mut self, from_height: u64, keys: Vec<AuthorityKey>, threshold: usize) -> Option<Self> {
+        let set = Self::cosigned(keys, threshold)?;
+        let after = self.rotations.last().map_or(1, |(height, _)| *height);
+        (self.cosigned && from_height > after).then(|| {
+            self.rotations.push((from_height, set));
+            self
+        })
+    }
+
+    /// El conjunto que firma el bloque `height`.
+    pub fn at(&self, height: u64) -> &Self {
+        self.rotations
+            .iter()
+            .rev()
+            .find(|(from, _)| *from <= height)
+            .map_or(self, |(_, set)| set)
+    }
+
+    /// Las rotaciones: desde qué altura y qué conjunto.
+    pub fn rotations(&self) -> &[(u64, Authority)] {
+        &self.rotations
     }
 
     /// La compilada para `chain_id`: la testnet v2 con su clave, la v3 con su
@@ -206,8 +239,7 @@ impl Authority {
     pub fn for_chain(chain_id: &str) -> Option<Self> {
         if chain_id == QUANTIC_PQ_MAINNET_CHAIN_ID {
             // Siempre de k de n (versión 3), como en el nodo.
-            let (keys, threshold) = mainnet_authority_keys().ok()?;
-            return (!keys.is_empty()).then(|| Self::cosigned(keys, threshold)).flatten();
+            return authority_from_file(QUANTIC_MAINNET_AUTHORITY_FILE, chain_id).ok().flatten();
         }
         let first =
             AuthorityKey::from_hex(QUANTIC_TESTNET_AUTHORITY, QUANTIC_TESTNET_AUTHORITY_MLDSA)?;
@@ -245,6 +277,8 @@ struct AuthorityFile {
     threshold: usize,
     keys: Vec<AuthorityFileKey>,
     #[serde(default)]
+    rotations: Vec<AuthorityFileRotation>,
+    #[serde(default)]
     #[allow(dead_code)]
     notes: Vec<String>,
 }
@@ -258,7 +292,56 @@ struct AuthorityFileKey {
     mldsa65: String,
 }
 
-/// Las claves y el umbral de [`QUANTIC_MAINNET_AUTHORITY_FILE`]. `Err` si el
+/// Desde `from_height`, el conjunto entero que firma: las claves que siguen y
+/// las nuevas, con su umbral.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuthorityFileRotation {
+    from_height: u64,
+    threshold: usize,
+    keys: Vec<AuthorityFileKey>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    note: String,
+}
+
+fn file_keys(keys: &[AuthorityFileKey]) -> Result<Vec<AuthorityKey>, String> {
+    keys.iter()
+        .map(|key| AuthorityKey::from_hex(&key.ed25519, &key.mldsa65))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "an authority key is not a valid hybrid key".into())
+}
+
+/// La autoridad que describe un archivo de autoridad para `chain_id`, siempre
+/// de k de n y con sus rotaciones. `Ok(None)` si todavía no tiene claves;
+/// `Err` si está mal (otra cadena, una clave que no lo es, un umbral o una
+/// rotación imposible): entonces la cadena no tiene autoridad, mejor que
+/// aceptar checkpoints por un error.
+pub fn authority_from_file(text: &str, chain_id: &str) -> Result<Option<Authority>, String> {
+    let file: AuthorityFile = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    if file.schema != "zoka-quantic-checkpoint-authority-v1" || file.chain_id != chain_id {
+        return Err("the authority file is for another chain".into());
+    }
+    let keys = file_keys(&file.keys)?;
+    if keys.is_empty() {
+        return if file.rotations.is_empty() {
+            Ok(None)
+        } else {
+            Err("an authority file with rotations needs its first keys".into())
+        };
+    }
+    let mut authority =
+        Authority::cosigned(keys, file.threshold).ok_or("the authority keys or threshold are not valid")?;
+    for rotation in &file.rotations {
+        authority = authority
+            .rotated_at(rotation.from_height, file_keys(&rotation.keys)?, rotation.threshold)
+            .ok_or_else(|| format!("the rotation at block {} is not valid", rotation.from_height))?;
+    }
+    Ok(Some(authority))
+}
+
+/// Las claves y el umbral de [`QUANTIC_MAINNET_AUTHORITY_FILE`] con los que
+/// empieza (sin las rotaciones: ver [`Authority::for_chain`]). `Err` si el
 /// archivo está mal o tiene una clave que no lo es: entonces no hay autoridad.
 pub fn mainnet_authority_keys() -> Result<(Vec<AuthorityKey>, usize), String> {
     let file: AuthorityFile =
@@ -266,13 +349,8 @@ pub fn mainnet_authority_keys() -> Result<(Vec<AuthorityKey>, usize), String> {
     if file.schema != "zoka-quantic-checkpoint-authority-v1" || file.chain_id != QUANTIC_PQ_MAINNET_CHAIN_ID {
         return Err("the compiled mainnet authority file is for another chain".into());
     }
-    let keys = file
-        .keys
-        .iter()
-        .map(|key| AuthorityKey::from_hex(&key.ed25519, &key.mldsa65))
-        .collect::<Option<Vec<_>>>()
-        .ok_or("a mainnet authority key is not a valid hybrid key")?;
-    Ok((keys, file.threshold))
+    authority_from_file(QUANTIC_MAINNET_AUTHORITY_FILE, QUANTIC_PQ_MAINNET_CHAIN_ID)?;
+    Ok((file_keys(&file.keys)?, file.threshold))
 }
 
 fn checkpoint_body(chain_id: &str, height: u64, block_hash: &str) -> Vec<u8> {
@@ -364,8 +442,10 @@ impl SignedCheckpoint {
 
     /// Con la autoridad entera: la versión 2 si es de una clave; la 3 si es de
     /// k de n, donde cada firma tiene que ser de una de sus claves y valer, y
-    /// tiene que haber al menos `threshold`.
+    /// tiene que haber al menos `threshold`. Las claves y el umbral son los del
+    /// conjunto que rige en la altura del checkpoint.
     pub fn verify_with(&self, authority: &Authority) -> Result<(), CheckpointError> {
+        let authority = authority.at(self.height);
         if !authority.cosigned {
             return self.verify(&authority.keys[0]);
         }
