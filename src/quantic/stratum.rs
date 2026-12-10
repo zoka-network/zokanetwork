@@ -621,9 +621,19 @@ async fn session_loop(
                 let params = request.get("params").cloned().unwrap_or(Value::Null);
                 let reply = match request.get("method").and_then(Value::as_str).unwrap_or("") {
                     "login" => {
+                        let first = payout.is_none();
                         let reply = login(hub, id, &params, extranonce, &session_id, payout).await?;
                         if let Some(job_id) = reply.pointer("/result/job/job_id").and_then(Value::as_str) {
                             sent_job = Some(job_id.to_string());
+                        }
+                        if first && reply.get("error").is_some_and(|error| !error.is_null()) {
+                            // XMRig no toma como fatal un inicio de sesión
+                            // rechazado: con la conexión abierta espera un
+                            // trabajo para siempre (pasó en el ensayo del 10/12,
+                            // con el nodo recién arrancado y todavía sin pares).
+                            // Cerrarla lo hace reintentar tras su pausa (5 s).
+                            send(&mut writer, &reply).await?;
+                            return Ok(());
                         }
                         reply
                     }

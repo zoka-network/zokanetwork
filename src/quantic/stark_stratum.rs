@@ -293,6 +293,14 @@ mod tests {
         let refused = call(&mut writer, &mut lines, json!({"id":1,"method":"login",
             "params":{"login":"rig-01","pass":"x","agent":"XMRig/6.25.0"}})).await;
         assert!(refused["error"]["message"].as_str().unwrap().contains("v2 address"));
+        // A refused login closes the connection: XMRig would otherwise wait
+        // for a job forever instead of retrying.
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await,
+            Ok(Ok(None))
+        ));
+        let (reader, mut writer) = TcpStream::connect(bind).await.unwrap().into_split();
+        let mut lines = BufReader::new(reader).lines();
 
         let address = miner.address().encode().unwrap();
         let login = call(&mut writer, &mut lines, json!({"id":2,"method":"login",
