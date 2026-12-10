@@ -17,7 +17,7 @@ destination_address = "zokanetwork@proton.me"
 # `npx wrangler kv namespace create zoka-alertas`.
 [[kv_namespaces]]
 binding = "STATE"
-id = "COMPLETAR_AL_DESPLEGAR"
+id = "0d4abd9fad10413094186e6d48207242"
 
 [vars]
 FROM = "alertas@zoka.network"
