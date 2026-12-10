@@ -8,9 +8,65 @@
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 use zoka_pq_pool::{
+    integrated::{zoka_id_input, IntegratedAddress},
     scan::{IncomingViewer, ScanPage, Viewer},
-    wallet::{IncomingViewKey, ViewKey},
+    wallet::{Address, IncomingViewKey, ShortAddress, ViewKey},
 };
+
+// What the explorer needs to read an address without asking the node. On the
+// mainnet a wallet's address and an exchange's deposit address look alike
+// (`ZQ…`, 63 characters, the customer code inside): only decoding tells them
+// apart. The same functions as the web wallet's WebAssembly.
+
+/// `"full"`, `"short"` (on the mainnet: a wallet's own address, code 0),
+/// `"integrated"` (an exchange's deposit address) or `""` for none of
+/// `network`'s.
+#[wasm_bindgen(js_name = addressKind)]
+pub fn address_kind(text: &str, network: u8) -> String {
+    let text = text.trim();
+    if Address::decode(text, network).is_ok() {
+        "full"
+    } else if ShortAddress::decode(text, network).is_ok() {
+        "short"
+    } else if IntegratedAddress::decode(text, network).is_ok() {
+        "integrated"
+    } else {
+        ""
+    }
+    .into()
+}
+
+/// The wallet address inside an exchange's deposit address; `""` if `text`
+/// is not one.
+#[wasm_bindgen(js_name = integratedShort)]
+pub fn integrated_short(text: &str, network: u8) -> String {
+    IntegratedAddress::decode(text.trim(), network)
+        .map(|integrated| integrated.short.encode())
+        .unwrap_or_default()
+}
+
+/// The customer code of an exchange's deposit address, in decimal (a `u64`
+/// does not fit a JavaScript number); `""` if `text` is not one.
+#[wasm_bindgen(js_name = integratedTag)]
+pub fn integrated_tag(text: &str, network: u8) -> String {
+    IntegratedAddress::decode(text.trim(), network)
+        .map(|integrated| integrated.tag.to_string())
+        .unwrap_or_default()
+}
+
+/// What the Zoka ID of `text` is made from (`docs/ZOKA-ID.md`): on the
+/// mainnet the whole address, customer code included; elsewhere the short
+/// address. `""` if `text` is not an address of `network`.
+#[wasm_bindgen(js_name = zokaIdInput)]
+pub fn zoka_id_input_of(text: &str, network: u8) -> String {
+    zoka_id_input(text, network).unwrap_or_default()
+}
+
+/// The coin's symbol on `network`: `ZOKA` on the mainnet, `ZKA` elsewhere.
+#[wasm_bindgen(js_name = ticker)]
+pub fn ticker(network: u8) -> String {
+    if network == 1 { "ZOKA" } else { "ZKA" }.into()
+}
 
 enum Reader {
     Full(Viewer),
@@ -87,5 +143,38 @@ impl Scanner {
         };
         value["kind"] = kind.into();
         value.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // zoka-pq-pool's fixed vectors (integrated.rs, mod vector): seed [2; 32].
+    const MAINNET: &str = "ZQ2ywrjCmqnKp8qSKRny1NtswTYki31scU9nqPJCKZuvzHvpP4AHbwYzSNheS9c";
+    const MAINNET_TAG_42: &str = "ZQ2ywrjCmqnKp8qSKRny1NtswTYki31scU9nqPJCKZuvzHvpP4AHbwYzX6arr8v";
+    const SHORT: &str = "zqtest22m1iDEYKpaemBFZMVj2k1SAzEV9BGL1uFXRZVABUrvAYuHQRbj";
+    const TAG_42: &str = "zqtesti23jYjdoHfKWvz5DDUPwYYXACN7eAWX8qdEVQRw5uAGAeCskj7rGtZtrKFb16E2";
+
+    #[test]
+    fn a_mainnet_address_is_told_apart_from_a_deposit_address() {
+        assert_eq!(address_kind(MAINNET, 1), "short");
+        assert_eq!(address_kind(MAINNET_TAG_42, 1), "integrated");
+        assert_eq!(integrated_short(MAINNET_TAG_42, 1), MAINNET);
+        assert_eq!(integrated_tag(MAINNET_TAG_42, 1), "42");
+        assert_eq!(zoka_id_input_of(MAINNET, 1), MAINNET);
+        assert_eq!(zoka_id_input_of(MAINNET_TAG_42, 1), MAINNET_TAG_42);
+        assert_eq!(address_kind(MAINNET, 2), "");
+        assert_eq!(ticker(1), "ZOKA");
+    }
+
+    #[test]
+    fn the_testnet_reads_as_before() {
+        assert_eq!(address_kind(SHORT, 2), "short");
+        assert_eq!(address_kind(TAG_42, 2), "integrated");
+        assert_eq!(integrated_short(TAG_42, 2), SHORT);
+        assert_eq!(zoka_id_input_of(TAG_42, 2), SHORT);
+        assert_eq!(address_kind(SHORT, 1), "");
+        assert_eq!(ticker(2), "ZKA");
     }
 }
