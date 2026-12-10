@@ -1,0 +1,26 @@
+# Alertas de Zoka por correo. Ver README.md antes de desplegar.
+name = "zoka-alertas"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+# El correo sale por Email Routing de zoka.network: solo a direcciones
+# verificadas en la cuenta.
+[[send_email]]
+name = "MAIL"
+destination_address = "zokanetwork@proton.me"
+
+# Lo que se vio en la revisión anterior, por red. El id sale de
+# `npx wrangler kv namespace create zoka-alertas`.
+[[kv_namespaces]]
+binding = "STATE"
+id = "COMPLETAR_AL_DESPLEGAR"
+
+[vars]
+FROM = "alertas@zoka.network"
+TO = "zokanetwork@proton.me"
+# Cuando salga la mainnet se suma su API acá.
+NETWORKS = '[{"name":"Zoka Quantic Testnet","api":"https://api.zokascan.cc","explorer":"https://zokascan.cc"}]'
