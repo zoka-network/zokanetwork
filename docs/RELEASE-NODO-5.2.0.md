@@ -1,7 +1,8 @@
 # Nodo 5.2.0: la mainnet en el código, probada primero en la testnet
 
-**Armada el 10/12/2026, sin publicar.** La pidió el usuario el 10/12/2026
-(«armarlo y pedirte OK»), después del ensayo general de la mainnet. No es una
+**Publicada y activa el 10/12/2026** (`v5.2.0`, Latest). La pidió el usuario
+el 10/12/2026 («armarlo y pedirte OK»), después del ensayo general de la
+mainnet, y dio el OK para publicarla ese mismo día. No es una
 actualización de red: la cadena y el consenso de la testnet no cambian, y la
 5.2.0 funciona junto a los nodos 5.1.x.
 
@@ -86,3 +87,19 @@ Los tres archivos de la release, con `SHA256SUMS.txt` y su `.sig`, están en
 3. zoka.network: las descargas del nodo apuntan a la 5.2.0 (rama
    `nodo-5.2.0` de zokaweb).
 4. La PC (clave 0) toma la 5.2.0 cuando ZSilent la traiga.
+
+## Activación (10/12, con el OK del usuario)
+
+1. **Release publicada, Latest y firmada:**
+   - `main` = `6eaca3d1` en GitHub y GitLab, con la etiqueta `v5.2.0`;
+   - los tres archivos, `SHA256SUMS.txt` y `.sig`;
+   - tamaños iguales a los locales; bajada de vuelta, las sumas y la firma
+     verifican, también con la 5.1.6;
+   - la 5.1.6 lleva la nota «Superseded».
+2. **VPS 1 y 2: de la 5.1.6 a la 5.2.0** con el script. Las dos semillas
+   volvieron como autoridad. Después, el checkpoint 20.727 con la punta en
+   20.730 (tres abajo, como siempre). El API de ZokaScan dice 5.2.0, y
+   `/supply/total`, `/supply/circulating` y `/supply/max` responden.
+3. **zoka.network** `1734368`, `main` en GitHub y GitLab. Bundle en vivo
+   `index-OvIUmpgw.js`, igual al local, con las descargas del nodo 5.2.0.
+4. La PC sigue con ZSilent 5.1.8 (nodo 5.1.6) hasta ZSilent 5.2.0.

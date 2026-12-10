@@ -1,5 +1,32 @@
 # Zoka Quantic: hoja de ruta para continuar con Claude
 
+## 10/12: ensayo de la mainnet, nodo 5.2.0 PUBLICADO y alertas ACTIVAS
+
+- **Ensayo general (etapa 2), hecho en la PC:** informe en
+  [docs/MAINNET-GENESIS.md](docs/MAINNET-GENESIS.md). Salieron dos fallas:
+  - XMRig se colgaba tras un inicio de sesión rechazado: `ed321dfd`;
+  - las firmas parciales se trababan: `8bac8109`, que trae las del par con
+    `PARTIALS`.
+
+  También entró la rotación de claves de la autoridad por altura
+  (`851ec9ee`).
+- **Nodo 5.2.0, publicado con el OK del usuario:**
+  - `main` = `6eaca3d1` en GitHub y GitLab;
+  - release `v5.2.0` como Latest, firmada y verificada bajándola de vuelta;
+  - la 5.1.6 lleva la nota «Superseded»;
+  - VPS 1 y 2 en la 5.2.0 como autoridad;
+  - zoka.network `1734368` con las descargas nuevas.
+
+  Detalle en [docs/RELEASE-NODO-5.2.0.md](docs/RELEASE-NODO-5.2.0.md).
+- **Alertas por correo, activas:**
+  - Email Routing en zoka.network (MX, SPF y DKIM);
+  - la casilla del proyecto verificada;
+  - el Worker `zoka-alertas` cada 10 minutos sobre la testnet.
+- **ZSilent 5.2.0** (con el nodo 5.2.0): en preparación en
+  `C:\tmp\zoka-wt\zsilent-520` (rama `release-5.2.0`). Publicarla pide OK.
+- **Clave del APK de ZKAPriv mainnet:** creada; falta la copia en D: que hace
+  el usuario (`zkapriv\scripts\clave-apk-mainnet.ps1 -Respaldar`).
+
 ## 8/12: hoja de la mainnet
 
 El usuario quiere dejar toda la red lista para lanzar la mainnet. El plan, con
