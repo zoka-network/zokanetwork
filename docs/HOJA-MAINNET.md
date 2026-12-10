@@ -65,8 +65,10 @@ el símbolo de su red (`ticker`). Las apps lo muestran en la etapa 3.
   (`src/economics.rs`) son del diseño del 21/10 (Ironwood y Halo 2). Lo mismo
   [HOJA-DE-RUTA-mainnet-postcuantica.md](HOJA-DE-RUTA-mainnet-postcuantica.md):
   es historia, no plan.
-- **Las apps solo conocen la testnet:** ZSilent, ZKAPriv, la billetera web y
-  ZokaScan. Los ids de `zoka-light` y del WASM ya están, desde el 8/12.
+- **Las apps publicadas solo conocen la testnet.** Desde el 9/12, ZSilent,
+  ZKAPriv, la billetera web y ZokaScan saben armarse para la mainnet en ramas
+  locales (etapa 3). Falta lo que pide servidores y claves: API, sitios, `.so`
+  del teléfono y firma.
 - **No hay semillas, claves de autoridad, billetera del premine ni génesis de
   la mainnet.**
 - **No hay alertas:** si la autoridad deja de firmar, nadie se entera. Hoy
@@ -179,33 +181,61 @@ tira:
 
 ### Etapa 3: las apps para la mainnet (pide D3)
 
+**Avance del 9/12 (ramas `mainnet-apps`, solo locales):** D3 todavía no la
+confirmó el usuario; se tomó la recomendación (una app por red, la red fija
+al compilar). Sin la opción de la mainnet, cada app sale igual que hoy para la
+testnet. La opción de cada una:
+
+| App | Cómo se arma la de la mainnet | Commit |
+| --- | --- | --- |
+| Billetera web (`zokawallet`) | `VITE_ZOKA_NETWORK=mainnet` + `VITE_ZOKA_API` y `VITE_ZOKA_EXPLORER` | `6456499` |
+| ZokaScan (`zokaexplorer`) | `VITE_ZOKA_NETWORK=mainnet` + `VITE_API_URL` (y `VITE_ZOKA_WALLET`); la función `/scan` lee `ZOKA_API` | `5454b4a` |
+| ZSilent | `gradlew packageMsi -Pzsilent.network=mainnet` | `8ad431b`, `40c4057` |
+| ZKAPriv | `-Pzkapriv.network=mainnet -Pzkapriv.api=https://… -Pzkapriv.explorer=https://…` | `d31d2c2` |
+| WASM del explorador (este repo) | `addressKind`, `integratedShort`, `integratedTag`, `zokaIdInput`, `ticker` | `a8deeb0e` |
+
+Una build de mainnet sin el API o el explorador de su red **no compila**: así
+no puede salir una app de la mainnet que lea la testnet.
+
 En todas, para la mainnet (decidido el 9/12):
 
-- [ ] La moneda se llama **ZOKA**: tomarla del campo `ticker` del API (o de
-      `ticker()` del WASM), no escribirla a mano.
-- [ ] Una sola «dirección»: la `ZQ…` de 63 caracteres. La completa (`ZQKEY…`)
-      queda en «avanzado», con otro nombre («clave de pago completa»). La de
-      un exchange se muestra como cualquier dirección, con su código aparte si
-      hace falta.
-- [ ] Zoka ID con la regla de la mainnet: calcularlo sobre `zoka_id_input`
-      (nodo, teléfono) o `zokaIdInput` (WASM), que incluye el código. Probar
-      contra los vectores de [ZOKA-ID.md](ZOKA-ID.md).
-- [ ] Revisar los lugares que reconocen direcciones por su prefijo (`zq…` en
-      minúscula): en la mainnet empiezan con `ZQ`.
-- [ ] Bitnex: códigos de depósito desde 1 (el 0 es la dirección de la
-      billetera y el RPC lo rechaza).
+- [x] La moneda se llama **ZOKA**. Sale de la red fijada al compilar, la misma
+      que da el `ticker` del API y `ticker()` del WASM.
+- [x] Una sola «dirección»: la `ZQ…` de 63 caracteres. La completa (`ZQKEY…`)
+      se llama «full payment key» («Full key» en la pestaña de ZKAPriv). La de
+      un exchange se muestra como cualquier dirección, con su código aparte.
+- [x] Zoka ID con la regla de la mainnet: sobre `zoka_id_input` (ZSilent y el
+      motor del teléfono, que lo devuelve desde el 9/12) o `zokaIdInput`
+      (WASM). Probado contra los vectores de [ZOKA-ID.md](ZOKA-ID.md) en la
+      billetera web, ZokaScan y el motor del teléfono.
+- [x] Lugares que reconocían direcciones por `zq…` en minúscula: revisados en
+      las cuatro apps (ZokaScan las manda al WASM; ZSilent mira `ZQ`/`ZQKEY`).
+- [x] Bitnex: los códigos de depósito ya salen al azar y nunca 0
+      (`randomBytes(8) || 1n`). Pero Bitnex está fijo en la testnet
+      (`ZOKA_TESTNET`, prefijos `zqtest2`): darle la red de la mainnet es parte
+      de la etapa 6.
 
 - [ ] **ZSilent Mainnet:**
-  - instalador propio y carpeta de datos propia;
-  - puertos propios y Stratum;
-  - «Mainnet» o «Testnet» visible en toda pantalla con saldos o envíos.
-- [ ] **ZKAPriv Mainnet:** id de paquete y firma del APK propios, armeabi-v7a
-      y arm64, probada en el teléfono de 32 bits.
-- [ ] **Billetera web:** un sitio por red, por ejemplo `wallet.zoka.network`
-      para la mainnet y otro para la testnet.
+  - [x] instalador propio («ZSilent Mainnet», otro UpgradeCode
+        `B1F6F2A4-2C1D-4E55-9C2B-7A0D5E3C8F41`) y carpeta de datos propia
+        (`.zoka/quantic-mainnet`); se instala junto a ZSilent Core;
+  - [x] puertos propios: API 9240 y Stratum 3334 (la testnet, 9140 y 3333);
+  - [x] la red en el título de la ventana, en la bandeja y en los textos;
+  - [ ] armar el MSI con el nodo de la mainnet (5.2.0) y firmarlo.
+- [ ] **ZKAPriv Mainnet:**
+  - [x] id de paquete propio (`com.zoka.zkapriv.mainnet`, «ZKAPriv Mainnet»);
+        convive con ZKAPriv en el mismo teléfono;
+  - [ ] recompilar las `.so` (armeabi-v7a y arm64) con el motor de esta rama;
+  - [ ] firma propia del APK (sale de la ceremonia de la etapa 4);
+  - [ ] probarla en el teléfono de 32 bits.
+- [ ] **Billetera web:** la build ya sabe ser de la mainnet; falta el sitio
+      (por ejemplo `wallet.zoka.network` para la mainnet y otro para la
+      testnet) y su API.
 - [ ] **ZokaScan:**
-  - explorador y API de la mainnet;
-  - los totales de emisión que piden los sitios de precios (`/supply/total` y
+  - [x] la build ya sabe ser de la mainnet (direcciones `ZQ`, depósitos con
+        su código, `ZQKEY` explicada);
+  - [ ] explorador y API de la mainnet en línea;
+  - [ ] los totales de emisión que piden los sitios de precios (`/supply/total` y
     el circulante, que descuenta el premine si se declara así).
 - [ ] **Minero CLI y kit para exchanges:** guía con los prefijos y los puertos
       de la mainnet.
