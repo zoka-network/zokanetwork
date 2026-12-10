@@ -434,6 +434,58 @@ minarse, de 12 a 70 minutos, unos 41 de promedio.
     sola no fija el bloque 33 con la punta en 36; con la segunda, los tres lo
     tienen.
 
+## Rotar una clave por altura (rama mainnet-red, 10/12/2026)
+
+La etapa 2 de [HOJA-MAINNET.md](HOJA-MAINNET.md) pide poder cambiar una clave
+de la autoridad sin reiniciar la cadena: por ejemplo, si se pierde o se
+compromete una, o si se muda un servidor.
+
+- **Cómo:** el archivo de autoridad (`crates/zoka-light/authority/quantic-mainnet.json`,
+  el que compilan el nodo, el teléfono y la billetera web) suma
+  `rotations`. Cada una dice desde qué bloque firma otro conjunto entero, con
+  su umbral:
+
+  ```json
+  "rotations": [
+    {"from_height": 250000, "threshold": 2,
+     "keys": [{"label": "vps1", ...}, {"label": "vps2", ...}, {"label": "vps3", ...}],
+     "note": "sale la clave de la PC"}
+  ]
+  ```
+
+- **Qué cambia en cada altura:** un checkpoint se verifica con el conjunto
+  que rige en su altura. Debajo de `from_height`, el viejo; desde ahí, el
+  nuevo, con los lugares (`signer`) del nuevo. Los checkpoints viejos siguen
+  valiendo con sus claves, así que un nodo que sincroniza desde cero o baja
+  una instantánea no se traba.
+- **Las reglas:** cada rotación va más alta que la anterior y después del
+  bloque 1. Cada conjunto es de k de n válido, sin mitades repetidas y con
+  hasta 8 claves. Un archivo con una rotación imposible deja a la cadena sin
+  autoridad, mejor que con una equivocada. Una prueba exige además, para la
+  mainnet, dos firmas o más en cada conjunto.
+- **El firmador:** una clave nueva se carga antes de su altura y empieza a
+  firmar al llegar. La que sale deja de firmar sola en esa altura, sin error.
+- **Cómo se hace en la práctica:**
+  1. La clave nueva se crea con `quantic-pq-node authority-keygen`.
+  2. Se publica una versión con la rotación a una altura con margen (por
+     ejemplo, dos semanas adelante).
+  3. Todos actualizan antes de esa altura: los nodos de la autoridad, los
+     exchanges, ZSilent, ZKAPriv y la billetera web.
+
+  Un binario viejo, pasada la altura, no reconoce las firmas nuevas: deja de
+  seguir los checkpoints y sigue solo por trabajo. Por eso la altura se
+  anuncia con tiempo.
+- **Para el ensayo:** `ZOKA_CHECKPOINT_AUTHORITY_FILE` apunta a un archivo
+  del mismo formato. Con él, el nodo ignora las demás variables de la
+  autoridad. Como esas variables, vale solo en redes locales y en la mainnet
+  antes de su génesis.
+- **Probado:**
+  - `checkpoint_authority`: quién firma a cada lado de la altura, qué se
+    acepta y qué no, el firmador que espera y el que se retira, y los archivos
+    mal hechos;
+  - `zoka_light_equivalence`: el nodo y `zoka-light` leen el mismo archivo y
+    aceptan y rechazan lo mismo a cada lado de la altura.
+
 ## Pendiente
 
 - Crear la mitad ML-DSA de la clave de Zenith (la crea el usuario en la PC) y

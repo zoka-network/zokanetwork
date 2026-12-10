@@ -1055,7 +1055,13 @@ fn load_authority(dir: &Path, keys: &AuthorityKeys) -> Result<CheckpointSigner, 
     }
     let seed = load_mldsa_seed(&dir.join(AUTHORITY_MLDSA_KEY_FILE))?;
     let hybrid = HybridSigningKey::from_parts(ed25519.clone(), seed.as_ref()).map_err(err)?;
-    let Some(member) = keys.member(&hybrid.verifying_key()) else {
+    // A k-of-n key may come in with a rotation: it loads before its height
+    // and signs from there (`CheckpointSigner::sign_all` takes its place in
+    // the set of each height).
+    let member = keys
+        .member(&hybrid.verifying_key())
+        .or_else(|| keys.member_anywhere(&hybrid.verifying_key()).then_some(0));
+    let Some(member) = member else {
         return Err(if keys.is_cosigned() {
             "these authority keys are not among the ones compiled for this chain".into()
         } else {
@@ -1107,11 +1113,15 @@ fn sign_due(
         .get_canonical_block_hash_at_height(height)
         .map_err(err)?
         .ok_or("canonical block to sign is missing")?;
-    let checkpoint = signer
+    let Some(checkpoint) = signer
         .sign_all(keys, state.profile.chain_id, height, &hash)
         .into_iter()
         .next()
-        .ok_or("nothing signed")?;
+    else {
+        // A rotation took this key out (or it comes in higher up): nothing
+        // to sign at this height.
+        return if keys.is_cosigned() { Ok(None) } else { Err("nothing signed".into()) };
+    };
     if keys.is_cosigned() {
         checkpoint_authority::record_own_cosignature(&state.storage, height).map_err(err)?;
     }
@@ -1870,7 +1880,7 @@ fn restore_authority(
     let seeds = protection::decode_backup(&bytes, password)?;
     let ed = ed25519_dalek::SigningKey::from_bytes(seeds[..32].try_into().map_err(err)?);
     let hybrid = HybridSigningKey::from_parts(ed, &seeds[32..]).map_err(err)?;
-    if keys.member(&hybrid.verifying_key()).is_none() {
+    if !keys.member_anywhere(&hybrid.verifying_key()) {
         return Err("authority backup is for a different chain; nothing was changed".into());
     }
     protection::validate_restore(dir, &seeds)?;

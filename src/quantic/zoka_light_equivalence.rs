@@ -56,6 +56,76 @@ fn the_light_crate_has_the_mainnet_authority_the_node_compiles() {
     let light_keys: Vec<_> = light.keys().iter().map(|key| key.to_hex()).collect();
     assert_eq!(node_keys, light_keys);
     assert!(threshold >= 2, "one key alone must not finalize the mainnet");
+    // Y las mismas rotaciones, cada una con dos firmas o más.
+    assert_eq!(cosigners.rotations().len(), light.rotations().len());
+    for ((node_from, node_set), (light_from, light_set)) in cosigners.rotations().iter().zip(light.rotations()) {
+        assert_eq!(node_from, light_from);
+        assert_eq!(node_set.threshold(), light_set.threshold());
+        assert!(node_set.threshold() >= 2, "one key alone must not finalize the mainnet");
+        let node_keys: Vec<_> = node_set
+            .keys()
+            .iter()
+            .map(|key| (hex::encode(key.ed25519().as_bytes()), hex::encode(key.mldsa().to_bytes())))
+            .collect();
+        let light_keys: Vec<_> = light_set.keys().iter().map(|key| key.to_hex()).collect();
+        assert_eq!(node_keys, light_keys);
+    }
+}
+
+/// Una rotación por altura en un archivo de autoridad: el nodo y
+/// `zoka-light` leen el mismo archivo y aceptan y rechazan lo mismo a cada
+/// lado de la altura.
+#[test]
+fn a_rotation_in_the_authority_file_means_the_same_in_both() {
+    use crate::economics::QUANTIC_PQ_MAINNET_CHAIN_ID as CHAIN;
+    let signing: Vec<HybridSigningKey> = (0u8..4)
+        .map(|i| {
+            let ed25519 = ed25519_dalek::SigningKey::from_bytes(&[50 + i; 32]);
+            HybridSigningKey::from_parts(ed25519, &[60 + i; zoka_pq::ML_DSA_65_SEED_BYTES]).unwrap()
+        })
+        .collect();
+    let key = |i: usize| {
+        let public = signing[i].verifying_key();
+        serde_json::json!({
+            "label": format!("key {i}"),
+            "ed25519": hex::encode(public.ed25519().as_bytes()),
+            "mldsa65": hex::encode(public.mldsa().to_bytes()),
+        })
+    };
+    // Hasta el 99 firman 0, 1 y 2; desde el 100 sale la 0 y entra la 3.
+    let file = serde_json::json!({
+        "schema": "zoka-quantic-checkpoint-authority-v1",
+        "chain_id": CHAIN,
+        "threshold": 2,
+        "keys": [key(0), key(1), key(2)],
+        "rotations": [{"from_height": 100, "threshold": 2, "keys": [key(1), key(2), key(3)]}],
+    })
+    .to_string();
+    let node = crate::checkpoint_authority::authority_keys_from_file(&file, CHAIN).unwrap().unwrap();
+    let light = zoka_light::checkpoint::authority_from_file(&file, CHAIN).unwrap().unwrap();
+    assert_eq!(light.rotations().len(), 1);
+    assert!(zoka_light::checkpoint::authority_from_file(&file, "zoka-other").is_err());
+
+    let hash = "ab".repeat(32);
+    let pair = |a: (usize, u8), b: (usize, u8), height: u64| {
+        let mut cp = SignedCheckpoint::cosign(&signing[a.0], a.1, CHAIN, height, &hash);
+        assert!(cp.merge(&SignedCheckpoint::cosign(&signing[b.0], b.1, CHAIN, height, &hash)));
+        cp
+    };
+    let both = |cp: &SignedCheckpoint| {
+        let in_light = zoka_light::checkpoint::SignedCheckpoint::from_json(&serde_json::to_string(cp).unwrap())
+            .unwrap()
+            .verify_with(&light)
+            .is_ok();
+        let in_node = cp.verify(&node).is_ok();
+        assert_eq!(in_node, in_light, "the node and zoka-light disagree at {}", cp.height);
+        in_node
+    };
+    assert!(both(&pair((0, 0), (1, 1), 99)));
+    assert!(!both(&pair((0, 0), (1, 1), 100)), "the retired key with its old place");
+    assert!(both(&pair((1, 0), (3, 2), 100)));
+    assert!(both(&pair((2, 1), (3, 2), 7_000)));
+    assert!(!both(&pair((1, 0), (3, 2), 99)), "the new key before its height");
 }
 
 #[test]
