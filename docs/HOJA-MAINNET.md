@@ -213,24 +213,35 @@ testnet no cambia nada.
 Una red privada con el mismo binario y un chain id de ensayo, que después se
 tira:
 
-- [ ] Génesis con premine a una billetera de ensayo; medir el arranque de la
-      ASERT (D2).
-- [ ] Dos semillas, tres claves de autoridad, un checkpoint por bloque.
+**Hecho el 10/12 en la PC.** El informe, con lo que falló, está en
+[MAINNET-GENESIS.md](MAINNET-GENESIS.md#ensayo-general-del-1012-etapa-2).
+
+- [x] Génesis con premine a una billetera de ensayo; medir el arranque de la
+      ASERT (D2): 94 s de promedio con 16 bits y una PC con 2 hilos.
+- [x] Cuatro nodos, tres claves de autoridad, un checkpoint por bloque.
 - [ ] Minería con XMRig desde la PC y pagos entre ZSilent, ZKAPriv y la
       billetera web de ensayo.
-- [ ] Bitnex contra la red de ensayo: depósito, crédito, finalidad y retiro.
-- [ ] Fallas provocadas:
-  - una semilla caída;
-  - una autoridad caída (con 2 de 3 tiene que seguir) y dos caídas (se frena
-    la finalidad y suena la alerta);
-  - recuperar una semilla desde un respaldo.
-- [ ] Rotar una clave de autoridad por altura, sin reiniciar.
+  - [x] XMRig y pagos con la billetera de línea de comandos (a la `ZQ…`
+        corta y a una de exchange).
+  - [ ] Las apps: con sus builds de mainnet apuntando al ensayo (T−7).
+- [ ] Bitnex contra la red de ensayo: depósito, crédito, finalidad y retiro
+      (etapa 6).
+- [x] Fallas provocadas:
+  - una semilla caída, y toda la red reiniciada a la vez;
+  - una autoridad caída (siguió con 2 de 3) y dos caídas (se frenó la
+    finalidad y sonó la alerta);
+  - una semilla recuperada desde su respaldo, con una base vacía.
+- [x] Rotar una clave de autoridad por altura, sin reiniciar la cadena.
   - [x] El camino (10/12): `rotations` en el archivo de autoridad. Desde cada
         altura firma otro conjunto; el nodo, el teléfono y la billetera web
         verifican cada checkpoint con el de su altura. Detalle en
         [CHECKPOINTS-AUTORITATIVOS.md](CHECKPOINTS-AUTORITATIVOS.md).
-  - [ ] Probarlo en el ensayo, con `ZOKA_CHECKPOINT_AUTHORITY_FILE`.
-- [ ] Informe con lo que falló y cómo se arregló.
+  - [x] Probado en el ensayo: a1 salió y a4 entró en el bloque 12.
+- [x] Informe con lo que falló y cómo se arregló. Lo que falló: XMRig colgado
+      tras un inicio de sesión rechazado (arreglado en `ed321dfd`) y firmas
+      parciales trabadas con direcciones viejas. Para esto último, cada
+      autoridad necesita conexión saliente con las otras dos; queda para
+      revisar.
 
 ### Etapa 3: las apps para la mainnet (pide D3)
 
