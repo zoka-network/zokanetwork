@@ -263,9 +263,12 @@ en una carpeta temporal. Al terminar no quedó nada corriendo.
    el ensayo, los nodos usaban puertos al azar que cambiaban al reiniciarse, y
    quedaron apuntando a direcciones viejas. Con puertos fijos (`--bind`), como
    tienen las semillas, se destrabó solo.
-   - Para la mainnet: cada autoridad necesita conexión saliente con las otras
-     dos.
-   - Queda para revisar que un nodo también pida las parciales a sus pares.
+   - Arreglado después del ensayo, con el OK del usuario: desde el nodo
+     5.2.0, el que llama también se trae las parciales del par (`PARTIALS`).
+     La prueba `partial_signatures_meet_at_a_node_that_dials_both_signers`
+     repite el caso: dos firmantes que no llaman a nadie y un tercero que los
+     llama a los dos.
+   - Igual conviene que las semillas tengan puertos fijos.
 3. **`--descriptor-out` no pisa el archivo anterior.** Al reiniciar un nodo,
    hay que moverlo antes. Es a propósito; los guiones lo tienen en cuenta.
 4. **Detalles menores:**

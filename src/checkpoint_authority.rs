@@ -92,7 +92,7 @@ const BY_HEIGHT_PREFIX: &str = "checkpoint:signed:h:";
 const PARTIALS_KEY: &str = "checkpoint:signed:partials";
 /// Cuántos bloques con firmas incompletas guarda: los más altos.
 #[cfg(feature = "pq-experimental")]
-const MAX_PARTIALS: usize = 8;
+pub const MAX_PARTIALS: usize = 8;
 /// La última altura que firmó este nodo como una de las claves de k de n.
 #[cfg(feature = "pq-experimental")]
 const OWN_COSIGNATURE_KEY: &str = "checkpoint:signed:own";
@@ -1295,6 +1295,19 @@ pub fn partial_checkpoints(
         }
         None => Ok(Vec::new()),
     }
+}
+
+/// Una huella de las firmas parciales que tiene este nodo, o `None` si no
+/// tiene ninguna. Va en la cabecera que el nodo manda a sus pares: el que lo
+/// llama le pide las parciales solo cuando la huella cambió.
+#[cfg(feature = "pq-experimental")]
+pub fn partials_digest(storage: &RocksDbStorage) -> Result<Option<String>, CheckpointError> {
+    let bytes = storage
+        .get_raw(PARTIALS_KEY)
+        .map_err(|e| CheckpointError::Storage(e.to_string()))?;
+    Ok(bytes
+        .filter(|bytes| bytes.as_slice() != b"[]")
+        .map(|bytes| blake3::hash(&bytes).to_hex().to_string()))
 }
 
 #[cfg(feature = "pq-experimental")]
