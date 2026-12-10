@@ -299,7 +299,12 @@ En todas, para la mainnet (decidido el 9/12):
   - [x] id de paquete propio (`com.zoka.zkapriv.mainnet`); convive con
         ZKAPriv Testnet en el mismo teléfono;
   - [ ] recompilar las `.so` (armeabi-v7a y arm64) con el motor de esta rama;
-  - [ ] firma propia del APK (sale de la ceremonia de la etapa 4);
+  - [x] firma propia del APK (10/12, decisión del usuario: clave nueva,
+        nunca la de la testnet). La crea y la usa
+        `zkapriv/scripts/clave-apk-mainnet.ps1` (contraseña al azar con
+        DPAPI); sin ella el armado de la mainnet falla. Certificado
+        `CN=ZKAPriv, O=Zoka Network`, SHA-256 `37:24:83:6F:…:13:69:61:A7`.
+        Falta la copia en D:, que hace el usuario con `-Respaldar`;
   - [ ] probarla en el teléfono de 32 bits.
 - [ ] **Billetera web:** la build ya sabe ser de la mainnet; falta el sitio
       (por ejemplo `wallet.zoka.network` para la mainnet y otro para la
