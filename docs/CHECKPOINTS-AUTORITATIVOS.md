@@ -324,6 +324,12 @@ nada mientras queden k.
   - se suma a las que ya tenía de ese bloque;
   - en cada sesión empuja sus parciales a los pares que no tienen un
     checkpoint igual o más alto, una vez cada una;
+  - y también se trae las del par (`PARTIALS`, desde el nodo 5.2.0). `HEAD`
+    lleva una huella de las parciales que tiene cada nodo, y el que llamó las
+    pide solo cuando la huella cambió. Así se juntan aunque un firmante no
+    pueda llamar a nadie, por ejemplo con direcciones viejas tras reiniciarse
+    (lo que pasó en el ensayo del 10/12). A un nodo anterior, que no manda la
+    huella, no se le piden;
   - el nodo donde se juntan k firmas acepta el checkpoint entero, y desde ahí
     viaja como cualquier otro (`HEAD`, `CHECKPOINT`, `SUBMIT_CHECKPOINT`).
   - `SUBMIT_CHECKPOINT` contesta `partial`, y `POST /checkpoint`,

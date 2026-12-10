@@ -383,15 +383,19 @@ struct CheckpointRelay {
     refused: Option<u64>,
     /// Partial signatures already pushed to this peer: block and signers.
     pushed: BTreeSet<(u64, String, Vec<u8>)>,
+    /// Digest of the peer's partial signatures last taken from it.
+    pulled: Option<String>,
 }
 
 /// Bring the newer of the two latest checkpoints to the side that lacks it.
 /// Runs before blocks move, so a fresh checkpoint already constrains the pull.
 /// A checkpoint this node rejected is not fetched again from this session.
 /// Offering, it also pushes the partial signatures of a k-of-n authority it
-/// holds above the peer's checkpoint, once each: they travel from node to
-/// node until some node adds up enough of them, and the whole checkpoint then
-/// spreads like any other.
+/// holds above the peer's checkpoint, once each, and takes the peer's
+/// whenever their digest changes: they travel from node to node until some
+/// node adds up enough of them, and the whole checkpoint then spreads like
+/// any other. Taking them too matters when a signer's own links fail (stale
+/// addresses after a restart): whoever dials it still carries its signature.
 async fn exchange_checkpoint(
     client: &mut Client,
     state: &NodeState,
@@ -451,8 +455,54 @@ async fn exchange_checkpoint(
             }
             relay.pushed.insert(mark);
         }
+        if remote.partials.is_some() && remote.partials != relay.pulled {
+            match client.partial_checkpoints().await {
+                Ok(partials) => take_partials(client, state, partials).await?,
+                Err(reason) if rejected(&reason) => {
+                    eprintln!("STARK partial checkpoints from a peer: {reason}")
+                }
+                Err(reason) => return Err(reason),
+            }
+            relay.pulled = remote.partials.clone();
+        }
     }
     Ok(remote)
+}
+
+/// Keep the peer's partial signatures above this node's checkpoint. Each one
+/// is verified on its way in; one that completes a block is the checkpoint.
+async fn take_partials(
+    client: &Client,
+    state: &NodeState,
+    partials: Vec<SignedCheckpoint>,
+) -> Result<(), String> {
+    let outcome = with_state(state, move |state| {
+        let mut floor = state.latest_checkpoint()?.map(|cp| cp.height);
+        let mut outcome = Vec::new();
+        for partial in partials {
+            if floor.is_some_and(|height| height >= partial.height) {
+                continue;
+            }
+            let accepted = state.accept_checkpoint(&partial);
+            if matches!(accepted, Ok(Acceptance::Accepted)) {
+                floor = Some(partial.height);
+            }
+            outcome.push((partial.height, partial.block_hash, accepted));
+        }
+        Ok(outcome)
+    })
+    .await?;
+    for (height, hash, accepted) in outcome {
+        match accepted {
+            Ok(Acceptance::Accepted) => println!(
+                "{}",
+                serde_json::json!({"checkpoint_accepted":height,"hash":hash,"from":client.remote_id().to_string()})
+            ),
+            Ok(Acceptance::AlreadyKnown | Acceptance::Partial) => {}
+            Err(reason) => eprintln!("STARK partial checkpoint {height} from a peer refused: {reason}"),
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -2454,6 +2504,24 @@ mod tests {
         NodeDescriptor,
         Vec<tokio::task::JoinHandle<()>>,
     ) {
+        start_node_with(state, seed, pins, stop, signer, true).await
+    }
+
+    /// [`start_node`]; `announce: false` keeps its own address to itself, so
+    /// peers cannot dial it back.
+    async fn start_node_with(
+        state: NodeState,
+        seed: u8,
+        pins: Vec<NodeDescriptor>,
+        stop: &watch::Receiver<bool>,
+        signer: Option<Arc<CheckpointSigner>>,
+        announce: bool,
+    ) -> (
+        Network,
+        stark_net::Server,
+        NodeDescriptor,
+        Vec<tokio::task::JoinHandle<()>>,
+    ) {
         let server = stark_net::serve(
             state.clone(),
             ServerIdentity::from_seed(&[seed; 32]).unwrap(),
@@ -2478,7 +2546,7 @@ mod tests {
         let net = Network {
             state,
             endpoint: server.endpoint.clone(),
-            own: Some(own.clone()),
+            own: announce.then(|| own.clone()),
         };
         let mut tasks: Vec<_> = pins
             .into_iter()
@@ -2904,6 +2972,72 @@ mod tests {
                 assert!(node.state.follows(&cp).unwrap());
             }
         }
+
+        let _ = shutdown.send(true);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        for server in [a_server, b_server, c_server] {
+            server.close().await;
+        }
+    }
+
+    /// The rehearsal of 10/12: two keys of two of three sign the same block
+    /// on nodes that dial nobody (their addresses went stale), so neither can
+    /// push its signature anywhere. A follower that dials both takes each
+    /// one's partial, adds them up and hands the checkpoint back to both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn partial_signatures_meet_at_a_node_that_dials_both_signers() {
+        let dir = tempfile::tempdir().unwrap();
+        let teams: Vec<PathBuf> = (0..3).map(|i| dir.path().join(format!("team{i}"))).collect();
+        let members = teams
+            .iter()
+            .map(|team| test_authority(team).hybrid().unwrap())
+            .collect();
+        let keys = AuthorityKeys::cosigned(checkpoint_authority::Cosigners::new(members, 2).unwrap());
+        let first = load_authority(&teams[0], &keys).unwrap();
+        let second = load_authority(&teams[1], &keys).unwrap();
+        let (shutdown, stop) = watch::channel(false);
+        let alice = Account::from_seed(&[100; 32], 3, 0).unwrap().address();
+
+        // The same 36 blocks on both signers: each signs block 33 alone.
+        let a_state = node_state(dir.path(), "a", Some(&keys)).await;
+        let b_state = node_state(dir.path(), "b", Some(&keys)).await;
+        for _ in 0..36 {
+            let (block, _) = mine_once(&a_state, alice.clone()).await.unwrap();
+            assert!(with_state(&b_state, move |state| import_mined_locked(state, &block))
+                .await
+                .unwrap());
+        }
+        let (a, a_server, a_own, mut tasks) =
+            start_node(a_state, 131, vec![], &stop, Some(Arc::new(first))).await;
+        let (b, b_server, b_own, more) =
+            start_node(b_state, 132, vec![], &stop, Some(Arc::new(second))).await;
+        tasks.extend(more);
+        // C announces nothing, so A and B never dial it back.
+        let state = node_state(dir.path(), "c", Some(&keys)).await;
+        let (c, c_server, _, more) =
+            start_node_with(state, 133, vec![a_own, b_own], &stop, None, false).await;
+        tasks.extend(more);
+
+        for (name, node) in [("C", &c), ("A", &a), ("B", &b)] {
+            eventually(
+                &format!("{name} to hold the checkpoint of block 33"),
+                || {
+                    node.state
+                        .latest_checkpoint()
+                        .unwrap()
+                        .is_some_and(|cp| cp.height == 33)
+                },
+            )
+            .await;
+        }
+        let checkpoint = c.state.latest_checkpoint().unwrap().unwrap();
+        assert_eq!(checkpoint.signers().collect::<Vec<_>>(), vec![0, 1]);
+        checkpoint.verify(&keys).unwrap();
+        // Neither signer ever had a link of its own to push through.
+        assert_eq!(a.state.peers.book().outbound_len(), 0);
+        assert_eq!(b.state.peers.book().outbound_len(), 0);
 
         let _ = shutdown.send(true);
         for task in tasks {

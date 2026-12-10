@@ -183,6 +183,12 @@ impl NodeState {
         checkpoint_authority::partial_checkpoints(&self.storage).map_err(|e| e.to_string())
     }
 
+    /// A digest of [`Self::partial_checkpoints`], None while there are none:
+    /// a peer asks for them only when it changes. Hold `gate`.
+    pub fn partials_digest(&self) -> Result<Option<String>, String> {
+        checkpoint_authority::partials_digest(&self.storage).map_err(|e| e.to_string())
+    }
+
     /// Whether the canonical chain holds `checkpoint` (false while it is
     /// above the tip or on another branch). Hold `gate`.
     pub fn follows(&self, checkpoint: &SignedCheckpoint) -> Result<bool, String> {

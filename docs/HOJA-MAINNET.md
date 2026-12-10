@@ -239,9 +239,9 @@ tira:
   - [x] Probado en el ensayo: a1 salió y a4 entró en el bloque 12.
 - [x] Informe con lo que falló y cómo se arregló. Lo que falló: XMRig colgado
       tras un inicio de sesión rechazado (arreglado en `ed321dfd`) y firmas
-      parciales trabadas con direcciones viejas. Para esto último, cada
-      autoridad necesita conexión saliente con las otras dos; queda para
-      revisar.
+      parciales trabadas con direcciones viejas. Lo segundo lo decidió
+      arreglar el usuario el 10/12: desde el nodo 5.2.0 el que llama también
+      se trae las parciales del par (`PARTIALS`).
 
 ### Etapa 3: las apps para la mainnet (pide D3)
 

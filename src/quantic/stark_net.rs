@@ -11,7 +11,10 @@
 //! `HEAD` carries the height of the node's latest accepted checkpoint, so a
 //! session fetches (`CHECKPOINT`) or offers (`SUBMIT_CHECKPOINT`) only when
 //! the two sides differ. Each node verifies a checkpoint against its chain's
-//! compiled authority before keeping it.
+//! compiled authority before keeping it. With a k-of-n authority, `HEAD` also
+//! carries a digest of the partial signatures the node holds: the side that
+//! dialed offers its own (`SUBMIT_CHECKPOINT`) and takes the peer's
+//! (`PARTIALS`), so they meet even at a node nobody can dial.
 //!
 //! Address directory (`stark_directory`): `GET_ADDRESS` asks for the record
 //! of a short-address digest and `SUBMIT_ADDRESS` offers one, with a budget
@@ -39,7 +42,7 @@ use super::{
     stark_directory::{self, AddressRecord, MAX_RECORD_BYTES, SUBMITS_PER_MINUTE},
 };
 use crate::{
-    checkpoint_authority::{Acceptance, SignedCheckpoint},
+    checkpoint_authority::{self, Acceptance, SignedCheckpoint},
     network::pq_tls::RequiredPostQuantumTls,
     state::chain::apply_block,
     types::Block,
@@ -86,6 +89,12 @@ const MEMPOOL: u8 = 13;
 /// One mempool transaction by its txid (32 bytes); empty once it is gone.
 /// Same rule as [`MEMPOOL`].
 const GET_TX: u8 = 14;
+/// The partial signatures of a k-of-n checkpoint authority the peer holds,
+/// a JSON list of at most `MAX_PARTIALS`. Older nodes close the connection
+/// on it: ask only a peer whose [`Head`] has `partials`.
+const PARTIALS: u8 = 15;
+const MAX_PARTIALS_RESPONSE_BYTES: usize =
+    checkpoint_authority::MAX_PARTIALS * MAX_CHECKPOINT_BYTES;
 /// Txids answered per `MEMPOOL` request: a block holds far fewer payments.
 pub const MAX_MEMPOOL_IDS: usize = 256;
 const MAX_ERROR_BYTES: usize = 2048;
@@ -370,7 +379,7 @@ async fn authenticate_server(
 
 fn request_limit(tag: u8) -> Result<usize, String> {
     match tag {
-        HEAD | PEERS | CHECKPOINT | MEMPOOL => Ok(0),
+        HEAD | PEERS | CHECKPOINT | MEMPOOL | PARTIALS => Ok(0),
         GET_BLOCK | GET_HASH | SCAN_PAGE => Ok(8),
         GET_TX => Ok(32),
         SUBMIT_BLOCK => Ok(MAX_BLOCK_WIRE_BYTES),
@@ -607,6 +616,11 @@ pub struct Head {
     /// close the connection on those requests); older clients ignore it.
     #[serde(default)]
     pub mempool: bool,
+    /// Digest of the partial checkpoint signatures the node holds, which it
+    /// serves on `PARTIALS`; None while it holds none. Older nodes leave it
+    /// out (and close the connection on that request).
+    #[serde(default)]
+    pub partials: Option<String>,
 }
 
 fn tip(state: &NodeState) -> Result<Block, String> {
@@ -629,6 +643,7 @@ pub(crate) fn head(state: &NodeState) -> Result<Head, String> {
         hash: block.header.hash,
         checkpoint: state.latest_checkpoint()?.map(|cp| cp.height),
         mempool: true,
+        partials: state.partials_digest()?,
     })
 }
 
@@ -696,6 +711,7 @@ fn handle_request(state: &NodeState, tag: u8, body: &[u8]) -> Result<Vec<u8>, St
             serde_json::to_vec(&head(state)?).map_err(err)
         }
         CHECKPOINT => serde_json::to_vec(&state.latest_checkpoint()?).map_err(err),
+        PARTIALS => serde_json::to_vec(&state.partial_checkpoints()?).map_err(err),
         SUBMIT_CHECKPOINT => {
             let checkpoint: SignedCheckpoint = serde_json::from_slice(body).map_err(err)?;
             Ok(match state.accept_checkpoint(&checkpoint)? {
@@ -858,6 +874,21 @@ impl Client {
             return Err("STARK checkpoint for another chain".into());
         }
         Ok(checkpoint)
+    }
+
+    /// The partial signatures the peer holds. Ask only a peer whose [`Head`]
+    /// has `partials`. Not verified here: callers keep them only through
+    /// `NodeState::accept_checkpoint`.
+    pub async fn partial_checkpoints(&mut self) -> Result<Vec<SignedCheckpoint>, String> {
+        let bytes = self.request(PARTIALS, &[], MAX_PARTIALS_RESPONSE_BYTES).await?;
+        let partials: Vec<SignedCheckpoint> = serde_json::from_slice(&bytes).map_err(err)?;
+        if partials.len() > checkpoint_authority::MAX_PARTIALS {
+            return Err("STARK partial checkpoints count".into());
+        }
+        if partials.iter().any(|cp| cp.chain_id != self.chain_id) {
+            return Err("STARK checkpoint for another chain".into());
+        }
+        Ok(partials)
     }
 
     pub async fn submit_checkpoint(&mut self, checkpoint: &SignedCheckpoint) -> Result<(), String> {
