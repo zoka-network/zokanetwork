@@ -113,6 +113,55 @@ impl RocksDbStorage {
             .map_err(|e| StorageError::DatabaseError(e.to_string()))
     }
 
+    /// Commit related raw records atomically, without waiting for the disk:
+    /// a crash loses the batch whole or keeps it whole.
+    pub(crate) fn write_raw_batch(
+        &self,
+        writes: &[(&str, &[u8])],
+        deletes: &[&str],
+    ) -> Result<(), StorageError> {
+        let mut batch = WriteBatch::default();
+        for (key, value) in writes {
+            batch.put(key.as_bytes(), value);
+        }
+        for key in deletes {
+            batch.delete(key.as_bytes());
+        }
+        self.db
+            .write(batch)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))
+    }
+
+    /// Up to `limit` raw entries whose key starts with `prefix`, in key order,
+    /// beginning after `after` (a full key) when given: a large set is read
+    /// page by page instead of at once.
+    pub(crate) fn raw_with_prefix(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, Vec<u8>)>, StorageError> {
+        let start = after.unwrap_or(prefix);
+        let mut out = Vec::new();
+        for item in self.db.iterator(IteratorMode::From(
+            start.as_bytes(),
+            rocksdb::Direction::Forward,
+        )) {
+            let (key, value) = item.map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            if !key.starts_with(prefix.as_bytes()) || out.len() >= limit {
+                break;
+            }
+            if after.is_some_and(|after| key.as_ref() == after.as_bytes()) {
+                continue;
+            }
+            let key = String::from_utf8(key.to_vec()).map_err(|_| {
+                StorageError::SerializationError("Invalid UTF-8 in a raw key".to_string())
+            })?;
+            out.push((key, value.to_vec()));
+        }
+        Ok(out)
+    }
+
     /// Save a block to storage
     pub fn save_block(&self, block: &Block) -> Result<(), StorageError> {
         self.save_block_body(block)?;

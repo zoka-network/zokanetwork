@@ -421,6 +421,19 @@ pub async fn publish(client: &mut Client, address: &Address) -> Result<bool, Str
     client.submit_address(&record).await
 }
 
+/// Keep the wallet's own address in the directory, as an open wallet does
+/// once a week (decided on 10/12): a full directory drops the entry nobody
+/// used for the longest time. If the seed knows it, asking was enough, since a
+/// lookup counts as a use; only an address it never had, or dropped, is
+/// stamped (seconds) and offered again. True if the seed has it.
+pub async fn keep_published(client: &mut Client, address: &Address) -> Result<bool, String> {
+    let short = address.short_address().map_err(|e| e.to_string())?;
+    if resolve(client, &short, short.network).await?.is_some() {
+        return Ok(true);
+    }
+    publish(client, address).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -686,6 +699,12 @@ mod tests {
         assert!(publish(&mut client, &bob.address()).await.unwrap());
         let found = resolve(&mut client, &short, 3).await.unwrap().unwrap();
         assert_eq!(found.encode().unwrap(), bob.address().encode().unwrap());
+        // Kept once a week: a lookup while the seed has it, a stamp when not.
+        assert!(keep_published(&mut client, &bob.address()).await.unwrap());
+        let alice_short = alice.address().short_address().unwrap();
+        assert!(resolve(&mut client, &alice_short, 3).await.unwrap().is_none());
+        assert!(keep_published(&mut client, &alice.address()).await.unwrap());
+        assert!(resolve(&mut client, &alice_short, 3).await.unwrap().is_some());
 
         // The node shares a peer it authenticated; the phone keeps it.
         let mut other = descriptor(90);

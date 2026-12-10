@@ -129,6 +129,8 @@ impl NodeState {
         let parent = current_tip(profile, &storage).map_err(|e| e.message)?;
         stark::branch(&storage, profile, &parent)?;
         let peers = Peers::new(PeerBook::load(&storage, profile));
+        // Records from 5.1.x get a time once, so a full directory can make room.
+        stark_directory::prepare(&storage).map_err(|e| e.to_string())?;
         Ok(Self {
             profile,
             storage,
@@ -388,6 +390,8 @@ pub fn router(state: NodeState) -> Router {
         .route("/scan2", get(scan_page2))
         .route("/supply", get(supply))
         .route("/supply/total", get(supply_total))
+        .route("/supply/circulating", get(supply_circulating))
+        .route("/supply/max", get(supply_max))
         .route("/network/history", get(network_history))
         .route(
             "/transactions",
@@ -729,6 +733,8 @@ fn public_router_with(state: NodeState, gate: PublicGate) -> Router {
         .route("/scan2", get(scan_page2))
         .route("/supply", get(supply))
         .route("/supply/total", get(supply_total))
+        .route("/supply/circulating", get(supply_circulating))
+        .route("/supply/max", get(supply_max))
         .route("/network/history", get(network_history))
         .route("/address/:short", get(public_address_of))
         .route("/checkpoint", get(latest_checkpoint))
@@ -1170,6 +1176,8 @@ async fn public_index(State(state): State<NodeState>) -> ApiResult<Response> {
             "/scan2?from=H&count=N":"the same with block parents and nullifiers (postcard), for light wallets that spend",
             "/supply":"issued and maximum supply (JSON)",
             "/supply/total":"issued supply in coins (ZKA; ZOKA on the mainnet), plain text",
+            "/supply/circulating":"issued supply without the premine, which is reported apart as a reserve, plain text",
+            "/supply/max":"the most coins there will ever be, plain text",
             "/network/history":"this node's peers and the network's work, every 5 minutes for 24 hours",
             "/address/{short}":"the full address behind a short one, if this node knows it",
             "/checkpoint":"the latest checkpoint signed by the network's authority",
@@ -1384,6 +1392,13 @@ fn issued(state: &NodeState) -> ApiResult<(u64, u64)> {
     Ok((u64::from(ledger.height), ledger.issued))
 }
 
+/// What circulates: the issued supply without the premine, which listing
+/// sites get apart, as a reserve (decided on 10/12). Before block 1 nothing
+/// was issued, the premine included.
+fn circulating(issued: u64) -> u64 {
+    issued.saturating_sub(PREMINE)
+}
+
 /// Issued and maximum supply. Block 1 issued the premine; every later block
 /// issues its subsidy (fees go back to the miner, they issue nothing).
 async fn supply(
@@ -1395,6 +1410,7 @@ async fn supply(
         let next = subsidy(u32::try_from(height + 1).unwrap_or(u32::MAX));
         let body = serde_json::json!({
             "height":height,"issued_atoms":issued,"issued_zka":zka(issued),
+            "circulating_atoms":circulating(issued),"circulating_zka":zka(circulating(issued)),
             "max_supply_atoms":MAX_SUPPLY,"max_supply_zka":zka(MAX_SUPPLY),
             "premine_atoms":PREMINE,"next_block_subsidy_atoms":next,
             "atoms_per_zka":ATOMS,
@@ -1404,6 +1420,16 @@ async fn supply(
     .await
 }
 
+/// A figure in coins as plain text: what listing sites read.
+fn plain_text(text: String) -> Response {
+    let mut response = (StatusCode::OK, text).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    cached(response, "public, max-age=30")
+}
+
 /// The issued supply in ZKA, as plain text, for listing sites.
 async fn supply_total(
     State(state): State<NodeState>,
@@ -1411,14 +1437,26 @@ async fn supply_total(
 ) -> ApiResult<Response> {
     blocking(permit, move || {
         let (_, issued) = issued(&state)?;
-        let mut response = (StatusCode::OK, zka(issued)).into_response();
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
-        );
-        Ok(cached(response, "public, max-age=30"))
+        Ok(plain_text(zka(issued)))
     })
     .await
+}
+
+/// The circulating supply in coins, as plain text, for listing sites.
+async fn supply_circulating(
+    State(state): State<NodeState>,
+    Extension(permit): Extension<WorkPermit>,
+) -> ApiResult<Response> {
+    blocking(permit, move || {
+        let (_, issued) = issued(&state)?;
+        Ok(plain_text(zka(circulating(issued))))
+    })
+    .await
+}
+
+/// The most coins there will ever be, as plain text, for listing sites.
+async fn supply_max() -> Response {
+    plain_text(zka(MAX_SUPPLY))
 }
 
 /// One look at the network: this node's sessions and the work the next block
@@ -2548,6 +2586,19 @@ mod tests {
         assert_eq!(total.headers()[header::CONTENT_TYPE], "text/plain; charset=utf-8");
         let text = to_bytes(total.into_body(), 64).await.unwrap();
         assert_eq!(std::str::from_utf8(&text).unwrap(), zka(supply["issued_atoms"].as_u64().unwrap()));
+        // Circulating leaves the premine out; the cap is fixed.
+        let issued_atoms = supply["issued_atoms"].as_u64().unwrap();
+        assert_eq!(supply["circulating_atoms"], issued_atoms - PREMINE);
+        for (uri, expected) in [
+            ("/supply/circulating", zka(issued_atoms - PREMINE)),
+            ("/supply/max", zka(MAX_SUPPLY)),
+        ] {
+            let response = get_from(&public, uri, "GET").await;
+            assert_eq!(response.headers()[header::CONTENT_TYPE], "text/plain; charset=utf-8", "{uri}");
+            let text = to_bytes(response.into_body(), 64).await.unwrap();
+            assert_eq!(std::str::from_utf8(&text).unwrap(), expected, "{uri}");
+        }
+        assert_eq!(circulating(PREMINE / 2), 0, "nothing circulates before block 1");
 
         let stats = json(get_from(&public, "/blocks/stats?count=2", "GET").await).await;
         let blocks = stats["blocks"].as_array().unwrap();
