@@ -118,6 +118,11 @@ impl Transaction {
             if self.height != height {
                 return Err(Error::Ledger("coinbase height"));
             }
+            // How many addresses a coinbase pays is a consensus rule of its
+            // height: the network upgrade of `ledger::coinbase_outputs_height`.
+            if self.statement.commitments.len() > crate::ledger::coinbase_outputs_allowed(network, height) {
+                return Err(Error::Ledger("coinbase outputs"));
+            }
             return self.verify_coinbase();
         }
         // Which circuit a block of this height accepts is a consensus rule:
@@ -129,11 +134,17 @@ impl Transaction {
     }
 
     /// Each commitment is `H(rho of this height and index ‖ value ‖ hide)` and
-    /// the values add up to what the coinbase mints.
+    /// the values add up to what the coinbase mints. A coinbase that pays
+    /// several addresses gives each of them something: a note worth nothing
+    /// would only weigh on every wallet that scans it.
     fn verify_coinbase(&self) -> Result<(), Error> {
         let s = &self.statement;
+        let shared = s.commitments.len() > 1;
         let mut total = 0u64;
         for (index, (cm, opening)) in s.commitments.iter().zip(&self.openings).enumerate() {
+            if shared && opening.value == 0 {
+                return Err(Error::Ledger("coinbase output worth nothing"));
+            }
             let rho = coinbase_rho(s.network, self.height, index);
             if commit(s.network, rho, opening.value, opening.hide)? != *cm {
                 return Err(Error::Ledger("coinbase commitment"));
@@ -230,28 +241,51 @@ pub fn transfer(
 
 /// A block reward to `to`. No proof: see [`Opening`].
 pub fn coinbase(to: &Address, value: u64, height: u32) -> Result<Transaction, Error> {
-    let network = to.network;
-    let rho = coinbase_rho(network, height, 0);
-    let (note, envelope) = encrypt_note(to, value, &[0; MEMO_BYTES], None, rho)?;
+    coinbase_paying(&[Payment::new(to.clone(), value)], height)
+}
+
+/// A block reward split among `payments`, in their order: output `index`
+/// takes the rho of this height and index. More than one payment needs a
+/// block from the network upgrade on (`ledger::coinbase_outputs_allowed`,
+/// which `Transaction::verify` checks), and then each one worth something.
+pub fn coinbase_paying(payments: &[Payment], height: u32) -> Result<Transaction, Error> {
+    let network = payments.first().ok_or(Error::Shape)?.to.network;
+    let mut commitments = Vec::with_capacity(payments.len());
+    let mut envelopes = Vec::with_capacity(payments.len());
+    let mut openings = Vec::with_capacity(payments.len());
+    let mut minted = 0u64;
+    for (index, payment) in payments.iter().enumerate() {
+        if payment.to.network != network {
+            return Err(Error::Network);
+        }
+        let rho = coinbase_rho(network, height, index);
+        let (note, envelope) = encrypt_note(&payment.to, payment.value, &payment.memo, None, rho)?;
+        commitments.push(note.commitment(network)?);
+        envelopes.push(envelope);
+        openings.push(Opening {
+            hide: note.hide(network)?,
+            value: payment.value,
+        });
+        minted = minted
+            .checked_add(payment.value)
+            .ok_or(Error::Ledger("coinbase overflow"))?;
+    }
     let statement = Statement {
         version: VERSION,
         network,
         anchor: Digest::ZERO,
         nullifiers: vec![],
-        commitments: vec![note.commitment(network)?],
+        commitments,
         fee: 0,
-        minted: value,
+        minted,
         binding: [0; 32],
     };
     statement.validate()?;
     let mut tx = Transaction {
         statement,
         height,
-        envelopes: vec![envelope],
-        openings: vec![Opening {
-            hide: note.hide(network)?,
-            value,
-        }],
+        envelopes,
+        openings,
         proof: ProofEnvelope {
             version: VERSION,
             proof: vec![],
@@ -309,6 +343,105 @@ mod tests {
         let mut unsealed = cb.clone();
         unsealed.openings[0].value -= 1;
         assert!(unsealed.check_shape().is_err(), "openings are in the txid");
+    }
+
+    /// From the upgrade on, a coinbase pays several addresses in one block:
+    /// each output has the rho of its index and only its owner opens it.
+    /// Before it, on the testnet until its height is fixed, only one.
+    #[test]
+    fn a_coinbase_pays_several_addresses_from_the_upgrade_on() {
+        use crate::{
+            ledger::{coinbase_outputs_allowed, REGTEST_COINBASE_OUTPUTS_HEIGHT},
+            model::MAX_COINBASE_OUTPUTS,
+        };
+        let miners: Vec<_> = (0..3u8)
+            .map(|i| Account::from_seed(&[70 + i; 32], 3, 0).unwrap())
+            .collect();
+        let shares = [7, 4, 1];
+        let paying = |height| {
+            let payments: Vec<_> = miners
+                .iter()
+                .zip(shares)
+                .map(|(miner, value)| Payment::new(miner.address(), value))
+                .collect();
+            coinbase_paying(&payments, height).unwrap()
+        };
+        let upgrade = REGTEST_COINBASE_OUTPUTS_HEIGHT;
+
+        let shared = Transaction::decode(&paying(upgrade).encode().unwrap()).unwrap();
+        shared.verify(3, upgrade).unwrap();
+        assert_eq!(shared.statement.minted, 12);
+        for (index, (miner, value)) in miners.iter().zip(shares).enumerate() {
+            let (note, _) = miner
+                .receive(shared.statement.commitments[index], &shared.envelopes[index])
+                .unwrap();
+            assert_eq!((note.value, note.rho), (value, coinbase_rho(3, upgrade, index)));
+            assert_eq!(shared.openings[index].value, value);
+            let other = &miners[(index + 1) % miners.len()];
+            assert!(other
+                .receive(shared.statement.commitments[index], &shared.envelopes[index])
+                .is_err());
+        }
+
+        // The block before the upgrade still takes one address only.
+        let early = paying(upgrade - 1);
+        assert!(matches!(
+            early.verify(3, upgrade - 1),
+            Err(Error::Ledger("coinbase outputs"))
+        ));
+        coinbase(&miners[0].address(), 12, upgrade - 1)
+            .unwrap()
+            .verify(3, upgrade - 1)
+            .unwrap();
+
+        // Each share is worth something; a lone reward may be worth nothing
+        // (a block with no subsidy and no fees).
+        let mut payments = vec![
+            Payment::new(miners[0].address(), 12),
+            Payment::new(miners[1].address(), 0),
+        ];
+        assert!(matches!(
+            coinbase_paying(&payments, upgrade).unwrap().verify(3, upgrade),
+            Err(Error::Ledger("coinbase output worth nothing"))
+        ));
+        payments.truncate(1);
+        payments[0].value = 0;
+        coinbase_paying(&payments, upgrade).unwrap().verify(3, upgrade).unwrap();
+
+        // At most `MAX_COINBASE_OUTPUTS`, and all on one network.
+        let full: Vec<_> = (0..MAX_COINBASE_OUTPUTS)
+            .map(|_| Payment::new(miners[0].address(), 1))
+            .collect();
+        coinbase_paying(&full, upgrade).unwrap().verify(3, upgrade).unwrap();
+        let mut over = full;
+        over.push(Payment::new(miners[0].address(), 1));
+        assert!(matches!(coinbase_paying(&over, upgrade), Err(Error::Shape)));
+        assert!(coinbase_paying(&[], upgrade).is_err());
+        let elsewhere = Account::from_seed(&[80; 32], 2, 0).unwrap();
+        assert!(matches!(
+            coinbase_paying(
+                &[
+                    Payment::new(miners[0].address(), 6),
+                    Payment::new(elsewhere.address(), 6)
+                ],
+                upgrade
+            ),
+            Err(Error::Network)
+        ));
+
+        // The mainnet from block 2 (block 1 is the premine); the testnet not
+        // until the release that brings it fixes its height.
+        assert_eq!(coinbase_outputs_allowed(1, 1), 1);
+        assert_eq!(coinbase_outputs_allowed(1, 2), MAX_COINBASE_OUTPUTS);
+        match crate::ledger::TESTNET_COINBASE_OUTPUTS_HEIGHT {
+            None => assert_eq!(coinbase_outputs_allowed(2, u32::MAX), 1),
+            Some(from) => {
+                assert_eq!(coinbase_outputs_allowed(2, from - 1), 1);
+                assert_eq!(coinbase_outputs_allowed(2, from), MAX_COINBASE_OUTPUTS);
+            }
+        }
+        assert_eq!(coinbase_outputs_allowed(3, upgrade - 1), 1);
+        assert_eq!(coinbase_outputs_allowed(3, upgrade), MAX_COINBASE_OUTPUTS);
     }
 
     #[test]
