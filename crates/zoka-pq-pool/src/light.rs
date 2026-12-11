@@ -936,6 +936,11 @@ mod tests {
             let fees: u64 = transfers.iter().map(|tx| tx.statement.fee).sum();
             let cb =
                 transaction::coinbase(&miner.address(), subsidy(height) + fees, height).unwrap();
+            self.mine_with(cb, transfers, branch);
+        }
+        /// A block whose coinbase is `cb`, which may pay several miners.
+        fn mine_with(&mut self, cb: Transaction, transfers: Vec<Transaction>, branch: u8) {
+            let height = self.ledger.height + 1;
             self.ledger.apply(&cb, &transfers).unwrap();
             let prev_hash = self
                 .blocks
@@ -1006,6 +1011,61 @@ mod tests {
 
     fn fee() -> u64 {
         conventional_fee(1, 2)
+    }
+
+    /// A coinbase that pays several miners (from the network upgrade on):
+    /// each light wallet sees only its share, waits for it to mature like
+    /// any reward and spends it.
+    #[test]
+    fn a_light_wallet_spends_its_share_of_a_shared_coinbase() {
+        let alice = Account::from_seed(&[21; 32], NET, 0).unwrap();
+        let bob = Account::from_seed(&[22; 32], NET, 0).unwrap();
+        let carol = Account::from_seed(&[23; 32], NET, 0).unwrap();
+        let mut chain = Chain::new();
+        let upgrade = crate::ledger::REGTEST_COINBASE_OUTPUTS_HEIGHT;
+        while chain.ledger.height < upgrade - 1 {
+            chain.mine(&alice, vec![], 0);
+        }
+        let cb = transaction::coinbase_paying(
+            &[
+                Payment::new(bob.address(), 5 * ATOMS),
+                Payment::new(carol.address(), subsidy(upgrade) - 5 * ATOMS),
+            ],
+            upgrade,
+        )
+        .unwrap();
+        chain.mine_with(cb, vec![], 0);
+
+        let mut carols = LightWallet::new(NET, 1).unwrap();
+        let mut bobs = LightWallet::new(NET, 1).unwrap();
+        chain.sync(&mut carols, &carol);
+        chain.sync(&mut bobs, &bob);
+        let seen = carols.balance();
+        assert_eq!((seen.immature_atoms, seen.spendable_atoms), (7 * ATOMS, 0));
+        assert_eq!(bobs.balance().immature_atoms, 5 * ATOMS);
+        assert!(carols.plan(&carol, alice.address(), 1, b"").is_err());
+
+        // Regtest rewards wait two blocks; then both shares are spendable.
+        chain.mine(&alice, vec![], 0);
+        chain.mine(&alice, vec![], 0);
+        chain.sync(&mut carols, &carol);
+        chain.sync(&mut bobs, &bob);
+        assert_eq!(carols.balance().spendable_atoms, 7 * ATOMS);
+        assert_eq!(bobs.balance().spendable_atoms, 5 * ATOMS);
+        assert_eq!(carols.anchor(), chain.ledger.tree.root());
+
+        let tx = carols
+            .plan(&carol, alice.address(), 2 * ATOMS, b"")
+            .unwrap()
+            .prove(&carol)
+            .unwrap();
+        carols.reserve(&tx).unwrap();
+        chain.ledger.check_transfer(&tx).unwrap();
+        chain.mine(&alice, vec![tx], 0);
+        chain.sync(&mut carols, &carol);
+        let seen = carols.balance();
+        assert!(!seen.pending);
+        assert_eq!(seen.spendable_atoms, 5 * ATOMS - fee());
     }
 
     #[test]

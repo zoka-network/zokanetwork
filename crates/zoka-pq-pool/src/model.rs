@@ -18,6 +18,12 @@ pub const TRANSFER_INPUTS: [usize; 3] = [2, 4, 8];
 /// Every transfer creates two notes: the payment and the change, which may
 /// be worth nothing.
 pub const TRANSFER_OUTPUTS: usize = 2;
+/// The most notes a coinbase may create: a pool pays its miners in the block
+/// itself. How many a block of a given height accepts is a consensus rule of
+/// its own (`ledger::coinbase_outputs_allowed`): one until the network
+/// upgrade. Each note is about 2.6 KB on a light wallet's scan page, so 64
+/// keeps a page of 100 full blocks near 25 MB, well under its 64 MB.
+pub const MAX_COINBASE_OUTPUTS: usize = 64;
 
 /// The shape a transfer that spends `spent` notes takes, if any.
 pub fn transfer_inputs(spent: usize) -> Option<usize> {
@@ -169,8 +175,10 @@ impl Statement {
     pub fn validate(&self) -> Result<(), Error> {
         check_network(self.network)?;
         let shape = if self.nullifiers.is_empty() {
-            // A coinbase: one note, nothing spent, no fee.
-            self.commitments.len() == 1 && self.fee == 0
+            // A coinbase: nothing spent, no fee, and as many notes as the
+            // ledger lets a block of its height create (one before the
+            // upgrade): `Transaction::verify` checks that with the height.
+            (1..=MAX_COINBASE_OUTPUTS).contains(&self.commitments.len()) && self.fee == 0
         } else {
             TRANSFER_INPUTS.contains(&self.nullifiers.len())
                 && self.commitments.len() == TRANSFER_OUTPUTS

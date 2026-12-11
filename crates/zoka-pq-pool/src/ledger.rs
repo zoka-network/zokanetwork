@@ -215,6 +215,35 @@ pub fn proof_version_for(network: u8, height: u32) -> u32 {
     }
 }
 
+/// The first block of the testnet whose coinbase may pay more than one
+/// address. `None` until the release that brings it fixes the height: a
+/// network upgrade at a height, like proof v4, never a new chain.
+pub const TESTNET_COINBASE_OUTPUTS_HEIGHT: Option<u32> = None;
+/// The same for regtest: low, so the tests rehearse the upgrade.
+pub const REGTEST_COINBASE_OUTPUTS_HEIGHT: u32 = 6;
+
+/// The first block of `network` whose coinbase may pay more than one
+/// address, if any yet. The mainnet has it from block 2, the first after
+/// the premine.
+pub fn coinbase_outputs_height(network: u8) -> Option<u32> {
+    match network {
+        2 => TESTNET_COINBASE_OUTPUTS_HEIGHT,
+        3 => Some(REGTEST_COINBASE_OUTPUTS_HEIGHT),
+        _ => Some(2),
+    }
+}
+
+/// How many notes the coinbase of block `height` of `network` may create:
+/// one before the upgrade, [`crate::model::MAX_COINBASE_OUTPUTS`] from it on.
+/// The consensus rule of the upgrade.
+pub fn coinbase_outputs_allowed(network: u8, height: u32) -> usize {
+    if coinbase_outputs_height(network).is_some_and(|from| height >= from) {
+        crate::model::MAX_COINBASE_OUTPUTS
+    } else {
+        1
+    }
+}
+
 /// An incremental note tree: the left nodes that still wait for a right
 /// sibling, one per set bit of `count`. Enough to append and compute the root
 /// of the full tree, so a node keeps this per block instead of every note.
@@ -650,6 +679,94 @@ mod tests {
         assert!(proof_version_allowed(1, 1, PROOF_V4));
         assert_eq!(proof_v4_height(2), TESTNET_PROOF_V4_HEIGHT);
     }
+    /// A coinbase that pays several miners is refused before the upgrade,
+    /// leaving the ledger as it was; from it on, every share matures with
+    /// the block and its owner spends it like any reward.
+    #[test]
+    fn a_shared_coinbase_matures_and_each_share_is_spent() {
+        use crate::{
+            model::Input,
+            transaction::{self, Payment},
+            wallet::Account,
+        };
+        let alice = Account::from_seed(&[1; 32], 3, 0).unwrap();
+        let bob = Account::from_seed(&[2; 32], 3, 0).unwrap();
+        let carol = Account::from_seed(&[3; 32], 3, 0).unwrap();
+        let mut ledger = Ledger::new(3).unwrap();
+        let genesis = transaction::coinbase(&alice.address(), PREMINE, 1).unwrap();
+        ledger.apply(&genesis, &[]).unwrap();
+        let upgrade = REGTEST_COINBASE_OUTPUTS_HEIGHT;
+        while ledger.height < upgrade - 2 {
+            let next = ledger.height + 1;
+            let reward = transaction::coinbase(&bob.address(), subsidy(next), next).unwrap();
+            ledger.apply(&reward, &[]).unwrap();
+        }
+        let shared = |height: u32| {
+            transaction::coinbase_paying(
+                &[
+                    Payment::new(bob.address(), 5 * ATOMS),
+                    Payment::new(carol.address(), subsidy(height) - 5 * ATOMS),
+                ],
+                height,
+            )
+            .unwrap()
+        };
+        let before = postcard::to_allocvec(&ledger).unwrap();
+        assert!(matches!(
+            ledger.apply(&shared(upgrade - 1), &[]),
+            Err(Error::Ledger("coinbase outputs"))
+        ));
+        assert_eq!(postcard::to_allocvec(&ledger).unwrap(), before);
+        let reward = transaction::coinbase(&bob.address(), subsidy(upgrade - 1), upgrade - 1).unwrap();
+        ledger.apply(&reward, &[]).unwrap();
+
+        // The upgrade's block pays both; neither share is spendable yet.
+        let cb = shared(upgrade);
+        ledger.apply(&cb, &[]).unwrap();
+        let notes = ledger.tree.len();
+        while ledger.height < upgrade + maturity(3) {
+            let next = ledger.height + 1;
+            let reward = transaction::coinbase(&bob.address(), subsidy(next), next).unwrap();
+            ledger.apply(&reward, &[]).unwrap();
+        }
+        // Both shares joined the tree together, in their order.
+        let position = |cm: Digest| {
+            (0..ledger.tree.len() as u32).find(|&i| ledger.tree.commitment(i) == Some(cm))
+        };
+        let first = position(cm_of(&cb, 0)).expect("bob's share in the tree");
+        assert_eq!(position(cm_of(&cb, 1)), Some(first + 1));
+        assert!(u64::from(first) >= notes);
+
+        // Carol spends hers, the second output, like any reward.
+        let (note, _) = carol.receive(cm_of(&cb, 1), &cb.envelopes[1]).unwrap();
+        assert_eq!(note.value, 7 * ATOMS);
+        let fee = conventional_fee(1, 2);
+        let payment = transaction::transfer(
+            &carol,
+            ledger.tree.root(),
+            vec![Input {
+                key: carol.spend.clone(),
+                note,
+                path: ledger.tree.path(first + 1).unwrap(),
+            }],
+            vec![
+                Payment::new(alice.address(), 2 * ATOMS),
+                Payment::new(carol.address(), 5 * ATOMS - fee),
+            ],
+            fee,
+            proof_version_for(3, ledger.height + 1),
+        )
+        .unwrap();
+        ledger.check_transfer(&payment).unwrap();
+        let next = ledger.height + 1;
+        let reward = transaction::coinbase(&bob.address(), subsidy(next) + fee, next).unwrap();
+        ledger.apply(&reward, &[payment]).unwrap();
+    }
+
+    fn cm_of(tx: &Transaction, index: usize) -> Digest {
+        tx.statement.commitments[index]
+    }
+
     #[test]
     fn a_stored_tree_is_checked_before_it_is_used() {
         let mut tree = NoteTree::new(3).unwrap();
