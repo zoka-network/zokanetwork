@@ -1,0 +1,90 @@
+# Datos para los sitios de precios y aviso a Blockspot
+
+Preparado el 10/12/2026 para la etapa 6 de [HOJA-MAINNET.md](HOJA-MAINNET.md).
+Lo manda el usuario; nada de esto se envió.
+
+- **CoinGecko y CoinMarketCap** no listan una testnet: el formulario se llena
+  con la mainnet en línea. Los campos de abajo son los que piden los dos.
+  Hasta entonces faltan los que dependen de los servidores (D4): el API y el
+  explorador de la mainnet.
+- **Blockspot** ya lista «Zoka Quantic (ZKA)». El borrador le avisa que ZKA
+  es la moneda de la testnet y que la de la mainnet se llama ZOKA. Se puede
+  mandar ya o con el lanzamiento: decide el usuario.
+
+Los números salen del código y de [MAINNET-PROTOCOLO.md](MAINNET-PROTOCOLO.md).
+El circulante es lo minado, sin el premine, que se informa aparte como
+reserva (decisión del 10/12).
+
+## Ficha para los formularios (en inglés)
+
+Lo que dice, en castellano: nombre, ticker, tipo de cadena, algoritmo,
+privacidad, suministro, cómo se emite, qué cuenta como circulante y con qué
+direcciones se consulta, los enlaces oficiales y el contacto.
+
+```text
+Project name:        Zoka Quantic
+Ticker:              ZOKA (the testnet coin is ZKA and has no value)
+Chain:               Own layer-1 blockchain, proof of work
+Algorithm:           RandomX (rx/0), mined with stock XMRig; 120-second blocks, ASERT difficulty
+Privacy:             Every payment is shielded: no amounts or addresses on the chain
+Post-quantum:        STARK proofs (hash-based), X-Wing note encryption (ML-KEM-768 + X25519),
+                     checkpoints signed with Ed25519 and ML-DSA-65
+Decimals:            6 (1 ZOKA = 1,000,000 atoms)
+Max supply:          23,000,000 ZOKA (fixed)
+Premine:             5,000,000 ZOKA in block 1, to the Zoka team, disclosed at launch
+Emission:            12 ZOKA per block for blocks 2 to 1,051,201 (about 4 years),
+                     then 6 ZOKA per block to block 1,948,801 (about 3.4 years), then fees only
+Circulating supply:  Mined coins, without the premine (reported separately as the team reserve)
+Supply endpoints:    <mainnet API>/supply/total        issued so far, in ZOKA, plain text
+                     <mainnet API>/supply/circulating  issued without the premine
+                     <mainnet API>/supply/max          23000000
+Mainnet launch:      Target Q4 2027, after an external security review
+Website:             https://zoka.network
+Explorer:            <mainnet explorer>  (testnet: https://zokascan.cc)
+Whitepaper:          https://zoka.network/ZOKA_Quantic_Whitepaper.pdf
+Source code:         https://github.com/zoka-network (mirror: https://gitlab.com/zokanetwork)
+Wallets:             ZSilent (Windows), ZKAPriv (Android), web wallet (https://wallet.zoka.network)
+X:                   https://x.com/zokanetwork
+Discord:             https://discord.gg/uZRPcNb3m7
+Contact:             zokanetwork@proton.me
+```
+
+Antes de mandarla:
+
+- Cambiar `<mainnet API>` y `<mainnet explorer>` por las direcciones reales.
+- Confirmar que los tres `/supply/…` contestan en la mainnet. En la testnet ya
+  andan, por ejemplo <https://api.zokascan.cc/supply/circulating>.
+- El premine: los formularios preguntan a quién va y si está bloqueado. La
+  ficha dice lo que ya publica la página de tokenomics («to the Zoka team»).
+  Si se decide un bloqueo o un destino más preciso, se cambia acá y en la web.
+
+## Mensaje para Blockspot (en inglés)
+
+Lo que dice, en castellano: que listan «Zoka Quantic (ZKA)»; que ZKA es la
+moneda de la testnet y no tiene valor; que la mainnet sale con la moneda ZOKA,
+con fecha objetivo en el cuarto trimestre de 2027 y después de una revisión
+externa; que cuando salga les mandamos el ticker, el suministro, el
+explorador y las direcciones del API; y pide que, mientras tanto, la ficha
+diga que es la testnet.
+
+```text
+Subject: Zoka Quantic: ZKA is the testnet coin, the mainnet coin will be ZOKA
+
+Hello Blockspot team,
+
+You list Zoka Quantic as "Zoka Quantic (ZKA)". Thank you for including us.
+
+ZKA is the coin of our testnet, and testnet coins have no value. The mainnet
+will launch with its own coin, ZOKA, from a new genesis. The target is Q4 2027,
+after an external security review.
+
+When the mainnet launches we will send you its ticker, supply figures, explorer
+and API endpoints (total, circulating and max supply). Until then, could the
+listing say that ZKA is the testnet coin?
+
+Website: https://zoka.network
+Contact: zokanetwork@proton.me
+
+Best regards,
+The Zoka team
+```

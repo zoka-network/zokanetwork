@@ -236,7 +236,75 @@ method, `-32602` params, `-32603` internal) and these:
 | `-32006` | Not found: no withdrawal has that `request_id` (5.1.5 on; 5.1.4 answered `-32602`). |
 | `-32007` | A watch-only server (an incoming view key) was asked to pay, or for what only the wallet knows. |
 
-## 8. Security
+A wrong or missing token is refused with HTTP 401 before any JSON-RPC
+processing; every JSON-RPC error comes with HTTP 200.
+
+## 8. Examples in TypeScript and Python
+
+There is no SDK to install: any language that sends JSON over HTTP can call
+the server, as with `monero-wallet-rpc`. Two short scripts show the three
+flows (a deposit address, crediting finalized deposits once, and a withdrawal
+that is never paid twice), with no dependencies:
+
+- TypeScript: [exchange-examples/zoka-rpc.ts](exchange-examples/zoka-rpc.ts)
+  (Node 23.6 or later runs it as is).
+- Python: [exchange-examples/zoka_rpc.py](exchange-examples/zoka_rpc.py)
+  (Python 3.8 or later, standard library only).
+
+The core of both is one call:
+
+```ts
+async function call(method: string, params: object = {}) {
+  const response = await fetch("http://127.0.0.1:18090/json_rpc", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${TOKEN}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  const reply = await response.json();
+  if (reply.error) throw new Error(`${reply.error.code}: ${reply.error.message}`);
+  return reply.result;
+}
+
+const { integrated_address } = await call("make_integrated_address", { tag: "42" });
+const { deposits } = await call("get_deposits", { min_height: lastHeight - 30 });
+const ready = deposits.filter((d) => d.finalized && d.tag !== null); // credit once by deposit_id
+await call("transfer", { request_id: savedId, destination, amount_atoms: 1500000 });
+```
+
+```python
+def call(method, **params):
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    request = urllib.request.Request("http://127.0.0.1:18090/json_rpc", data=body, headers={
+        "Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(request, timeout=120) as response:
+        reply = json.load(response)
+    if "error" in reply:
+        raise RuntimeError(reply["error"]["code"], reply["error"]["message"])
+    return reply["result"]
+
+address = call("make_integrated_address", tag="42")["integrated_address"]
+ready = [d for d in call("get_deposits", min_height=last_height - 30)["deposits"]
+         if d["finalized"] and d["tag"] is not None]  # credit once by deposit_id
+call("transfer", request_id=saved_id, destination=destination, amount_atoms=1500000)
+```
+
+## 9. On the mainnet
+
+The same software, methods and flows, with these differences:
+
+| | Testnet | Mainnet |
+| --- | --- | --- |
+| `--network` | `testnet` | `mainnet` |
+| Node API (default) | `127.0.0.1:9140` | `127.0.0.1:9240` |
+| Coin | ZKA | ZOKA (the JSON fields keep their `_zka` names) |
+| Addresses | `zqtest2…`, deposit addresses `zqtesti2…` | `ZQ…`, always 63 characters; deposit addresses are `ZQ…` too, with the customer code inside |
+| Full address | `zqtest2…` (long form) | `ZQKEY…` |
+
+A testnet node and a mainnet node can run on the same machine: they use other
+ports and other data folders. Keep a separate wallet, token and RPC port for
+each network.
+
+## 10. Security
 
 - Keep the wallet server and its node on a private network; never expose
   either to the internet.
@@ -247,7 +315,7 @@ method, `-32602` params, `-32603` internal) and these:
   withdrawal record. Back up the wallet folder, and the phrase offline.
 - Rotate the RPC token by restarting the server with a new one.
 
-## 9. Testing on the testnet
+## 11. Testing on the testnet
 
 - Test coins have no value: get them from the faucet at
   <https://faucet.zoka.network> (10 ZKA a day), or mine them. If you are
@@ -255,14 +323,14 @@ method, `-32602` params, `-32603` internal) and these:
 - Explorer: <https://zokascan.cc>. Pay your own integrated address from
   ZSilent, ZKAPriv or the web wallet, and watch the deposit arrive with its tag.
 
-## 10. Limits to know
+## 12. Limits to know
 
 - A block holds at most 16 payments: about 11,500 payments a day for the whole
   network. A network upgrade may raise it before the mainnet.
 - Payments are private: the chain shows no amounts or addresses. What a payment
   publishes is described in the whitepaper.
 
-## 11. Changes to the wallet server
+## 13. Changes to the wallet server
 
 - **5.1.5**: `synced` also requires the node to be in step with the network
   (`network_height`, `node_in_step`, `not_synced_reason` in `get_info`); an

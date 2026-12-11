@@ -302,7 +302,14 @@ En todas, para la mainnet (decidido el 9/12):
         (`.zoka/quantic-mainnet`); se instala junto a ZSilent Testnet;
   - [x] puertos propios: API 9240 y Stratum 3334 (la testnet, 9140 y 3333);
   - [x] la red en el título de la ventana, en la bandeja y en los textos;
-  - [ ] armar el MSI con el nodo de la mainnet (5.2.0) y firmarlo.
+  - [x] MSI armado el 10/12 con el nodo 5.2.0 (rama `mainnet-apps` de
+        ZSilent con la 5.2.0 integrada, `8099b0a`): SHA-256 `1a3f6553…6f1e90`.
+        Lleva el `zoka.exe` 5.2.0 exacto (`1171dc36…`) y el manifiesto de la
+        mainnet. Queda en `target/zsilent-mainnet-5.2.0/`, sin publicar ni
+        instalar. No se firma: el de T−7 se vuelve a armar con el génesis;
+  - [ ] **no puede abrir un nodo antes del génesis:** su nodo arranca sin
+        `--pre-genesis yes`, así que no sirve para el ensayo ni para la prueba
+        de T−7. Falta la decisión de cómo pasárselo (pregunta al usuario).
 - [ ] **ZKAPriv (la de la mainnet):**
   - [x] id de paquete propio (`com.zoka.zkapriv.mainnet`); convive con
         ZKAPriv Testnet en el mismo teléfono;
@@ -366,7 +373,8 @@ En todas, para la mainnet (decidido el 9/12):
   - [x] prueba: una red falsa que no contesta mandó el correo a las 21:50 del
     10/12, a la segunda revisión fallida; después se sacó;
   - [ ] sumar la mainnet a `NETWORKS` cuando tenga API.
-- [ ] **Manuales de operación:**
+- [x] **Manuales de operación** (10/12, en
+      [MANUALES-OPERACION.md](MANUALES-OPERACION.md)):
   - recuperar una semilla;
   - clave de autoridad perdida o comprometida;
   - actualizar por altura;
@@ -374,8 +382,9 @@ En todas, para la mainnet (decidido el 9/12):
 
 ### Etapa 5: revisión externa (pide D6; no la hacemos nosotros)
 
-- [ ] Actualizar [EXTERNAL-REVIEW.md](EXTERNAL-REVIEW.md): 5.1.6, un
-      checkpoint por bloque y el perfil de la mainnet.
+- [x] Actualizar [EXTERNAL-REVIEW.md](EXTERNAL-REVIEW.md): 5.1.6, un
+      checkpoint por bloque y el perfil de la mainnet (10/12, con la 5.2.0
+      y el coinbase de varias salidas).
 - [ ] Contratar la revisión. El alcance mínimo es:
   - el circuito y su solidez, clásica y frente a un adversario cuántico;
   - el consenso y los checkpoints;
@@ -391,17 +400,46 @@ En todas, para la mainnet (decidido el 9/12):
 ### Etapa 6: exchanges y listado
 
 - [ ] Kit de la mainnet probado de punta a punta con Bitnex.
+  - [x] **Ensayo del kit, 10/12**, en la PC con el perfil de la mainnet y
+        todo desechable:
+    - tres nodos 5.2.0 con `--pre-genesis yes` y una autoridad de 2 de 3 de
+      prueba, más XMRig con 2 hilos por el Stratum;
+    - el premine le pagó a una clienta; la clienta, a la dirección integrada
+      del cliente 42. El depósito llegó con su código y quedó `finalized`
+      con el checkpoint del bloque 5;
+    - los dos ejemplos (Python y TypeScript) anduvieron:
+      - el depósito, contado una vez;
+      - el retiro y su reintento con el mismo `request_id`: el mismo txid,
+        sin un segundo pago;
+      - los errores `-32004`, `-32002`, `-32003` y `-32006`, y el 401 con
+        un token incorrecto;
+    - arreglado: el ejemplo de TypeScript usaba `constructor(public code…)`,
+      que Node no corre sin compilar.
+  - [ ] Bitnex: hoy está fijo en la testnet (`ZOKA_TESTNET`, prefijo
+        `zqtest2`). Para la mainnet necesita una red configurable, el prefijo
+        `ZQ` y el RPC en el puerto de la mainnet. Se le propone al usuario;
+        no se toca sin su OK.
 - [ ] SafeTrade: la integración técnica hoy en la testnet; el listado, con la
       mainnet (ya acordado).
-- [ ] Datos para los sitios de precios: emisión, circulante, explorador,
-      contacto (`zokanetwork@proton.me`).
+- [x] Datos para los sitios de precios: emisión, circulante, explorador,
+      contacto (`zokanetwork@proton.me`). Están en
+      [LISTADO-DATOS.md](LISTADO-DATOS.md) (10/12); la API y el explorador de
+      la mainnet quedan para cuando existan.
 - [ ] Avisar a Blockspot (hoy lista «Zoka Quantic (ZKA)») que la moneda de la
       mainnet es ZOKA, y usar ZOKA en webs, papers y anuncios de la mainnet.
-- [ ] Referencia completa de `quantic-pq-wallet-rpc` en la guía para
+      El correo está escrito en [LISTADO-DATOS.md](LISTADO-DATOS.md); lo
+      manda el usuario.
+- [x] Referencia completa de `quantic-pq-wallet-rpc` en la guía para
       exchanges, con ejemplos cortos en TypeScript y Python: depósito,
       confirmación (`finalized`) y retiro. No hace falta un SDK por lenguaje:
       el RPC con JSON se llama desde cualquiera, como `monero-wallet-rpc`
-      (decidido el 8/12).
+      (decidido el 8/12). Hecho el 10/12: secciones 8 y 9 de
+      [EXCHANGE-INTEGRATION.md](EXCHANGE-INTEGRATION.md) y
+      [exchange-examples/](exchange-examples/), probados en el ensayo.
+- [ ] Para la próxima versión del nodo (solo textos, sin consenso): el RPC
+      contesta `-32003` con «--to is not a mainnet v2 address», un texto de
+      la línea de comandos. Tendría que decir que el destino no es una
+      dirección de la mainnet.
 
 ### Etapa 7: el día del lanzamiento (pide todo lo anterior, D7 y D8)
 
