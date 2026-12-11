@@ -23,6 +23,7 @@ En el repositorio van solo sus partes públicas.
 | El bloque 1 | `zoka quantic-pq genesis --db CARPETA_NUEVA --network mainnet --to ZQKEY… --out genesis-block.json` |
 | Fijar el génesis en el código | `python scripts/mainnet-genesis.py --zoka target/release/zoka.exe --to ZQKEY…` (mina el bloque 1, fija el hash y pasa el manifiesto a `active`) |
 | Un nodo de ensayo | `zoka quantic-pq-node serve --network mainnet --pre-genesis yes --seeds none …` |
+| ZSilent Mainnet en un ensayo (después de la 5.2.0) | abrirla con `ZOKA_PRE_GENESIS=yes` en el entorno: su nodo la hereda. Solo cuenta mientras el binario no fije el génesis; en otra cadena se ignora |
 
 ## Antes del día L
 
