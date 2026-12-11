@@ -68,8 +68,8 @@ usuario de ese día:
 - **Circulante:** `/supply/circulating` y `/supply/max` en el API (etapa 3).
 - **Reanotarse:** ZKAPriv y la billetera web vuelven a anotar sus direcciones
   si pasó una semana (etapa 3).
-- **Alertas por correo** desde Cloudflare, en `tools/alerts-worker/`; falta
-  desplegarlas (etapa 4).
+- **Alertas por correo** desde Cloudflare, en `tools/alerts-worker/`: en
+  línea desde el 10/12, vigilando la testnet (etapa 4).
 
 **No está:**
 
@@ -84,10 +84,6 @@ usuario de ese día:
   del teléfono y firma.
 - **No hay semillas, claves de autoridad, billetera del premine ni génesis de
   la mainnet.**
-- **Las alertas no están en línea:** si la autoridad deja de firmar, nadie se
-  entera. Hoy pesa más, porque Bitnex frena los retiros hasta que haya
-  checkpoint. El programa ya está escrito (10/12); falta desplegarlo con el OK
-  del usuario.
 
 ## Decisiones del usuario
 
@@ -352,10 +348,12 @@ En todas, para la mainnet (decidido el 9/12):
   Manda un correo cuando empieza un problema, lo repite cada 6 horas y avisa
   cuando se resuelve.
   - [x] programa y pruebas;
-  - [ ] desplegarlo (pide OK):
-    - activar Email Routing en zoka.network y verificar la casilla;
-    - crear el KV y desplegar con la cuenta 443112…;
-    - sumar la mainnet a `NETWORKS` cuando tenga API.
+  - [x] desplegado el 10/12 con el OK del usuario: Email Routing en
+    zoka.network, la casilla verificada, el KV creado y el Worker
+    `zoka-alertas` en la cuenta 443112…, vigilando la testnet;
+  - [x] prueba: una red falsa que no contesta mandó el correo a las 21:50 del
+    10/12, a la segunda revisión fallida; después se sacó;
+  - [ ] sumar la mainnet a `NETWORKS` cuando tenga API.
 - [ ] **Manuales de operación:**
   - recuperar una semilla;
   - clave de autoridad perdida o comprometida;
