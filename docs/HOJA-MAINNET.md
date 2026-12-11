@@ -108,6 +108,14 @@ Cada una dice qué etapa frena. La recomendación va primero.
   se informa aparte como reserva.
 - **Orden:** primero todo el código; el alquiler de servidores (D4) va al
   final.
+- **Coinbase con varias salidas:** se hace ahora, antes de la mainnet, con un
+  tope de 64 salidas. Un pool les paga a sus mineros en el bloque mismo, y
+  P2Pool queda listo sin otra actualización. En la mainnet rige desde el
+  bloque 2; en la testnet, por altura, con la release que fije esa altura.
+  Antes estaba atada a la suba del tope de pagos (27/11), pero las salidas
+  del coinbase no llevan prueba: se separan.
+- **Ingreso de los mineros al terminar la emisión:** queda como decisión
+  pendiente (D9).
 
 | # | Decisión | Recomendación | Frena |
 | --- | --- | --- | --- |
@@ -119,6 +127,7 @@ Cada una dice qué etapa frena. La recomendación va primero.
 | D6 | **Revisión externa y recompensas:** quién la hace, presupuesto, y montos del programa de recompensas que promete `SECURITY.md` | Pedir presupuestos ya, con [EXTERNAL-REVIEW.md](EXTERNAL-REVIEW.md) actualizado. Es lo que más tarda y no depende del código | 5 |
 | D7 | **Asesoramiento legal y fiscal** del premine y del listado | Hacerlo en paralelo; no frena lo técnico | 7 |
 | D8 | **Día de lanzamiento** | Cuando pase la revisión externa y el ensayo de la etapa 2 salga limpio | 7 |
+| D9 | **Los mineros cuando termina la emisión** (unos 7,4 años después del génesis): cobran solo las comisiones, que son fijas, así que como mucho unos 0,013 ZOKA por bloque con 16 pagos. La página de tokenomics promete suministro fijo, sin emisión de cola | Decidirlo junto con la economía de la mainnet. Hay tiempo: se puede cambiar por altura (comisiones o capacidad), pero cuanto antes se diga, mejor | — |
 
 ## Etapas
 
@@ -142,12 +151,15 @@ queda escrito con su valor y el lugar del código:
       emisión queda igual a la de la testnet hasta que el usuario decida D1.
       La dificultad inicial (16 bits) se revisa con el ensayo.
 - [x] Prueba v4 desde el bloque 1 y regla de autoridad (híbrida, k de n).
+- [x] Coinbase de hasta 64 salidas desde el bloque 2 (decidido el 10/12, rama
+      `coinbase-varias-salidas`). En la testnet falta fijar la altura
+      (`ledger::TESTNET_COINBASE_OUTPUTS_HEIGHT`) con la release que la traiga.
 - [x] Documento [MAINNET-PROTOCOLO.md](MAINNET-PROTOCOLO.md) con la tabla.
       Cualquier cambio posterior va por altura, como en la testnet.
 
 Las mejoras ya planeadas no frenan la mainnet: entran después, por altura.
-Son la coinbase con varias salidas para pools, la comisión según la ocupación
-y la poda de pruebas debajo de un checkpoint.
+Son la comisión según la ocupación y la poda de pruebas debajo de un
+checkpoint.
 
 ### Etapa 1: la mainnet en el código (pide D1 y D2)
 
@@ -417,8 +429,9 @@ En todas, para la mainnet (decidido el 9/12):
 - Retirar los checkpoints del equipo a medida que crezca la cadena, con un
   criterio público. Antes, darles a los exchanges otra regla de finalidad
   (Bitnex hoy depende de ellos).
-- Pools: el RPC del estilo monerod (opción A), la coinbase con varias salidas
-  y la comisión según la ocupación, todo por altura.
+- Pools: el RPC del estilo monerod (opción A) y la comisión según la
+  ocupación, por altura. La coinbase con varias salidas ya sale con la
+  mainnet.
 - La poda de pruebas debajo de un checkpoint y, más adelante, la agregación.
 - La testnet sigue para probar cada actualización antes que la mainnet.
 - iOS, según la adopción.

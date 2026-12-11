@@ -73,6 +73,7 @@ de abrir la red**: su hora es el punto de partida de la dificultad.
 | Memo | 512 bytes cifrados con la nota | `wallet::MEMO_BYTES` |
 | Ventana de anclas | 30 bloques (un pago vence si su ancla sale de la ventana) | `ledger::ANCHOR_WINDOW` |
 | Maduración de la coinbase | 60 bloques | `ledger::maturity` |
+| Salidas de la coinbase | Hasta 64 desde el bloque 2 (el 1, el premine, paga a una sola dirección). Si son varias, cada una vale algo. Así un pool les paga a sus mineros en el bloque mismo (decidido el 10/12) | `ledger::coinbase_outputs_allowed`, `model::MAX_COINBASE_OUTPUTS` |
 | Prueba | Versión 4 (la angosta) desde el bloque 1; la versión 3 nunca vale | `ledger::proof_v4_height` |
 | Cifrado de las notas | X-Wing (ML-KEM-768 + X25519) | `zoka-pq-pool` |
 
@@ -115,7 +116,6 @@ están.
 Ninguno de estos puntos frena la mainnet. Se agregan después por altura,
 probados antes en la testnet:
 
-- la coinbase con varias salidas, para los pools;
 - la comisión según la ocupación del bloque;
 - la poda de pruebas debajo de un checkpoint, y más adelante la agregación;
 - el retiro de los checkpoints del equipo, con un criterio público.

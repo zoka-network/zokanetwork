@@ -18,7 +18,7 @@ Quantic v1)» describe la red de Orchard y queda como antecedente.
 | Pagos desde una billetera de servidor | Hecho con el kit de exchanges (`quantic-pq-wallet-rpc`, `transfer` idempotente) |
 | xmrig-proxy delante del Stratum (muchos equipos, una conexión, una dirección) | Probado el 28/11: guía en [XMRIG-PROXY.md](XMRIG-PROXY.md) |
 | RPC con los nombres de `monerod` para el software de pools | Falta |
-| Coinbase que le paga a varios | **No existe:** el consenso v3 exige una sola salida en el coinbase (`Statement::validate`, `crates/zoka-pq-pool/src/model.rs`) |
+| Coinbase que le paga a varios | **En la rama `coinbase-varias-salidas` (10/12):** hasta 64 salidas, por altura. En la mainnet rige desde el bloque 2; en la testnet, desde la altura que fije su release. El nodo reparte la recompensa por peso (`stark::template_paying`), pero todavía no hay ninguna API ni Stratum que lo use |
 
 ### Qué cambió desde octubre
 
@@ -28,6 +28,7 @@ Quantic v1)» describe la red de Orchard y queda como antecedente.
   ser caro en cómputo.
 - **Pero el coinbase tiene exactamente una salida.** Pagarle a varios en el
   bloque es una actualización de red por altura, como la de la prueba v4.
+  Está armada desde el 10/12 (ver la decisión de esa fecha, más abajo).
 - **Entran 16 pagos por bloque.** Un pool con custodia que le paga a 200
   mineros ocupa 12 bloques y medio enteros, compitiendo con los pagos de todos.
   Por bytes entrarían unos 40: un bloque admite 32 MiB y un pago v4 pesa
@@ -102,6 +103,32 @@ El usuario delegó la decisión. Queda así:
    suba con la ocupación: ver [TOPE-DE-PAGOS.md](TOPE-DE-PAGOS.md). Hasta
    entonces, 16 pagos por bloque.
 4. **C** queda para después de la mainnet, si hay mineros suficientes.
+
+### Decisión (10/12/2026): el coinbase de varias salidas, ahora
+
+El usuario decidió no esperar a la suba del tope de pagos. Lo que frenaba esa
+suba era el peso de las pruebas, y las salidas del coinbase no llevan prueba.
+
+- **Tope:** 64 salidas (`model::MAX_COINBASE_OUTPUTS`). Una billetera liviana
+  baja 100 bloques por página, y cada salida pesa unos 2,6 KB. Con 64 salidas,
+  el peor caso es de unos 25 MB por página, cuando el tope de una página es de
+  64 MB. Se puede subir por altura.
+- **Altura:** en la mainnet, desde el bloque 2 (el 1 es el premine). En la
+  testnet, `ledger::TESTNET_COINBASE_OUTPUTS_HEIGHT` queda en `None` hasta la
+  release que la active: un nodo con este código sigue la testnet de hoy sin
+  cambios. En regtest, desde el bloque 6, para ensayarlo en las pruebas.
+- **Reglas:** si hay más de una salida, cada una vale algo. Una salida de
+  valor cero solo le pesaría a cada billetera que escanea. Antes de la altura,
+  un coinbase de varias salidas se rechaza (`coinbase outputs`).
+- **Reparto:** `stark::split_reward` divide la recompensa por peso, redondea
+  hacia abajo y le da el resto a la primera. Una parte que da cero espera a un
+  bloque siguiente. El Stratum y la API de minería siguen pagándole a una
+  dirección. Lo que lo expone (el RPC de `monerod` o P2Pool) es otro paso.
+- **Las apps:** ZKAPriv y la billetera web ya leen cada salida del coinbase
+  como una nota más, porque su código de escaneo no cambió (prueba
+  `a_light_wallet_spends_its_share_of_a_shared_coinbase`). Antes de la altura
+  de la testnet tienen que actualizarse los nodos: las semillas, el
+  explorador, ZSilent (que trae el nodo) y el nodo de Bitnex.
 
 ### Probado (28/11/2026): xmrig-proxy
 
