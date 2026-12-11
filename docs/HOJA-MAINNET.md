@@ -324,6 +324,24 @@ En todas, para la mainnet (decidido el 9/12):
 - [ ] **Billetera web:** la build ya sabe ser de la mainnet; falta el sitio
       (por ejemplo `wallet.zoka.network` para la mainnet y otro para la
       testnet) y su API.
+  - [x] **Ensayo del 10/12** contra los nodos del ensayo del kit, con un
+        nodo de `--public-api`:
+    - restauró 24 palabras de prueba y mostró «Zoka Quantic Mainnet», ZOKA
+      y una dirección `ZQ…` de 63 caracteres. Otro nodo la encontró por su
+      directorio;
+    - recibió 50 ZOKA y le pagó 20,25 al exchange (cliente 43): la prueba
+      se hizo en el navegador en segundos. El exchange lo acreditó una vez
+      y quedó `finalized`;
+    - sin saldo, la pantalla de envío avisa bien («not enough mature
+      funds»).
+  - Lo que enseñó: **una billetera liviana no sigue la mainnet mientras
+    [quantic-mainnet.json](../crates/zoka-light/authority/quantic-mainnet.json)
+    no tenga claves**. Marca «Offline» porque no puede verificar ningún
+    checkpoint, y es lo correcto. Para el ensayo se armó una WASM aparte con
+    la autoridad de prueba, en una copia que después se borró. Para la
+    prueba de T−7, la billetera web y ZKAPriv tienen que salir con las
+    claves de la ceremonia, y el ensayo tiene que firmar con esas mismas
+    claves.
 - [ ] **ZokaScan:**
   - [x] la build ya sabe ser de la mainnet (direcciones `ZQ`, depósitos con
         su código, `ZQKEY` explicada);
