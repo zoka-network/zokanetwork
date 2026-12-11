@@ -1,6 +1,6 @@
 # Zoka Quantic: scope for an external security review
 
-November 2026, node 5.1.x, testnet v3. This document is for reviewers and
+December 2026, node 5.2.0, testnet v3. This document is for reviewers and
 auditors. It says what Zoka Quantic is, which code is in scope, which
 properties must hold, and which questions matter most. Every statement points
 to code. When this document and the code disagree, the code is what runs, and
@@ -8,7 +8,8 @@ the disagreement is a finding.
 
 Zoka Quantic runs as a **testnet** today. The mainnet waits for an external
 review to pass (target: Q4 2027) and starts from a new genesis with the same
-software. Testnet coins have no value.
+software. Testnet coins have no value. The mainnet is already in the code as
+a separate profile (section 2a), so the review covers what will launch.
 
 An internal red-team review of testnet v3 was published on 12 November 2026
 (<https://github.com/zoka-network/audit>). It was not a third-party audit.
@@ -27,7 +28,9 @@ A proof-of-work coin with one shielded pool and no transparent outputs:
 - **Consensus**: RandomX (`rx/0`) over a Monero-shaped 76-byte blob, so stock
   XMRig mines it. 120-second blocks with ASERT difficulty.
 - **Checkpoints**: team keys sign checkpoints with Ed25519 **and** ML-DSA-65,
-  k of n (2 of 3 on the testnet). Nodes never reorganise below one.
+  k of n (2 of 3 on the testnet), one per block, 3 blocks under the tip.
+  Nodes never reorganise below one. Signers exchange partial signatures over
+  the peer protocol until k of them meet.
 - **Transport**: iroh (QUIC) with a required hybrid X25519MLKEM768 key exchange.
 
 The goal: every part that protects funds or past privacy rests on hashes or
@@ -41,17 +44,33 @@ lattices, not on discrete logarithms.
 | Proof system configuration | Plonky3 0.8.0 (pinned): FRI over KoalaBear, Keccak for the FRI Merkle tree and the transcript, 160 queries, blowup 8, transcript domains per version | `crates/zoka-pq-pool/src/transfer.rs`, `transfer/margin.rs` |
 | Hash and domains | Poseidon2 (KoalaBear, width 32) inside the circuit, domain separation (`OWNER`, `NOTE`, `NULLIFIER`, `TREE`, `HIDE`, `RHO`, `COINBASE_RHO`) | `crates/zoka-pq-pool/src/crypto.rs`, `model.rs` |
 | Note model | `owner`, `hide`, `cm`, `nf`, `rho` derivation (Faerie Gold), coinbase openings | `crates/zoka-pq-pool/src/model.rs`, `ledger.rs`; [QUANTIC-V2-FORMATO.md](QUANTIC-V2-FORMATO.md) (Spanish) |
-| Ledger rules | Double spends across branches, anchor window (30 blocks), coinbase maturity (60), emission, exact fee (100 atoms per input), shapes 2/4/8 → 2, 16 transactions and 32 MiB per block, proof-version activation by height | `crates/zoka-pq-pool/src/ledger.rs`, `transaction.rs` |
+| Ledger rules | Double spends across branches, anchor window (30 blocks), coinbase maturity (60), emission, exact fee (100 atoms per input), shapes 2/4/8 → 2, 16 transactions and 32 MiB per block, activation by height (proof version; coinbase outputs, up to 64) | `crates/zoka-pq-pool/src/ledger.rs`, `transaction.rs` |
 | Transaction format and txid | Encoding, what the txid and the proof bind, malleability | `crates/zoka-pq-pool/src/transaction.rs` |
 | Keys, addresses, envelopes | Key derivation from the 24-word phrase, full / short / integrated addresses, envelope encryption and the sender-recovery path, view keys | `crates/zoka-pq-pool/src/wallet.rs`, `integrated.rs`, `scan.rs` |
 | Node consensus and storage | Block validation, compact state root, branch records, reorganisation, mempool admission | `src/quantic/stark.rs` (records, ledger per branch, mempool), `stark_node.rs`, `src/state/chain.rs` |
 | Proof of work | Blob construction, target comparison, ASERT | `src/mining/pow.rs`, `src/quantic/difficulty.rs`, `stark_stratum.rs` |
-| Checkpoints | k-of-n hybrid signatures, which nodes obey them, rollback limits | `crates/zoka-light/src/checkpoint.rs`, `src/checkpoint_authority.rs`, `src/hybrid_signature.rs` |
+| Checkpoints | k-of-n hybrid signatures, rotation of the key set by height, partial signatures between signers (`PARTIALS`), which nodes obey them, rollback limits | `crates/zoka-light/src/checkpoint.rs`, `src/checkpoint_authority.rs`, `src/hybrid_signature.rs`, `src/quantic/stark_node.rs` |
 | Networking | Peer protocol, message limits, bans, hybrid TLS, relays | `src/quantic/stark_net.rs`, `stark_peers.rs`, `src/network/pq_tls.rs`, `src/network/relays.rs` |
-| Address directory | Publishing short addresses with an Argon2id stamp, resolution checked against the digest | `crates/zoka-light/src/directory.rs`, `src/quantic/stark_directory.rs` |
+| Address directory | Publishing short addresses with an Argon2id stamp, resolution checked against the digest, eviction of the least recently used entry when full | `crates/zoka-light/src/directory.rs`, `src/quantic/stark_directory.rs` |
 | Light wallet engine | Scanning, note selection, reservations, several pending payments, change detection, the integrated-address tag | `crates/zoka-pq-pool/src/light.rs` |
 | Wallet servers and apps | The exchange JSON-RPC server, the command-line wallet, the browser wallet (WebAssembly), the phone engine | `src/quantic/stark_wallet.rs`, `stark_wallet/rpc.rs`, `crates/zoka-pq-wallet-wasm`, `src/quantic/stark_mobile.rs` |
 | Release signing | Hybrid signature over `SHA256SUMS`, key handling | `src/release_signing.rs`; [release-verification.md](release-verification.md) |
+
+## 2a. The mainnet profile
+
+The mainnet runs the same rules as the testnet with its own parameters. It
+has no genesis yet: block 1 (the premine) is mined on launch day and its hash
+is then compiled in. Parameters, with the code that sets each one, are in
+[MAINNET-PROTOCOLO.md](MAINNET-PROTOCOLO.md) (Spanish). In short:
+
+| Parameter | Mainnet | Code |
+| --- | --- | --- |
+| Chain id, pool network | `zoka-quantic-mainnet`, network 1 | `src/economics.rs`, `src/quantic/stark.rs` (`Profile::MAINNET`) |
+| Coin, addresses | ZOKA; one public form `ZQ…` of 63 characters (digest of the full key plus an 8-byte client code), full key `ZQKEY…` | `crates/zoka-pq-pool/src/wallet.rs`, `integrated.rs` |
+| Proof | Version 4 from block 1; version 3 never valid | `ledger::proof_v4_height` |
+| Coinbase | One output in block 1 (the premine), up to 64 from block 2 | `ledger::coinbase_outputs_allowed` |
+| Difficulty | ASERT anchored on block 2, so the genesis can be made ahead of the launch; 16 initial bits, 12 minimum | `src/quantic/difficulty.rs`, `quantic::asert_anchor_height` |
+| Checkpoint authority | A compiled k-of-n file. Its environment variables (used for rehearsals) are ignored once the genesis is in the binary | `crates/zoka-light/authority/quantic-mainnet.json`, `checkpoint_authority::authority_env_allowed` |
 
 ## 3. Out of scope
 
@@ -106,6 +125,14 @@ lattices, not on discrete logarithms.
 5. Is the envelope construction (X-Wing, the associated data, the
    sender-recovery key) sound, and do view keys reveal only what they claim?
 6. Can a peer or relay stall sync, split nodes, or exhaust memory?
+7. Can the activation of coinbase outputs by height (up to 64, each worth
+   something when there are several) be used to inflate, to collide two
+   notes' `rho`, or to make light wallets miscount?
+8. Can a node be made to accept a checkpoint from partial signatures it
+   gathered from peers that it would not accept from the signers directly?
+9. Light wallets (phone and browser) trust checkpoints and whoever serves
+   their scan pages. Is what they verify (headers, the state root they
+   rebuild, checkpoint signatures) enough for what they claim?
 
 ## 6. Known limitations (not findings)
 
@@ -116,6 +143,10 @@ lattices, not on discrete logarithms.
 - **Integrated addresses of one wallet share its short address**, so anyone can
   tell they belong to the same wallet (as with Monero's integrated addresses).
 - **Block capacity**: 16 transactions per block.
+- **Hardware wallets are not possible yet**: the spend key is a witness of the
+  proof, so whoever proves holds it. Splitting the key needs a new circuit.
+- **After the emission ends** (about 7.4 years after the genesis) miners earn
+  only the fixed fees. What replaces the subsidy is an open decision.
 - **Metadata**: relays and peers see IP addresses. Tor is optional, and Tor's
   own handshake is classical.
 - **The browser wallet** is only as trustworthy as the code the site serves.
@@ -129,8 +160,27 @@ lattices, not on discrete logarithms.
 - Node tests: `cargo test --release --features quantic-pq --lib quantic:: -- --test-threads=1`.
 - Fuzzing: [FUZZING.md](FUZZING.md) (Spanish).
 - A local chain: `--network regtest` (SHA-3 instead of RandomX, 2-block
-  maturity, v4 from block 8).
+  maturity, v4 from block 8, coinbase outputs from block 6).
 - The proof v4 change: [PROOF-V4.md](PROOF-V4.md). Exchange integration:
   [EXCHANGE-INTEGRATION.md](EXCHANGE-INTEGRATION.md).
 
-Reporting: see [SECURITY.md](../SECURITY.md).
+## 8. What we ask in a quote
+
+The review can be quoted as a whole or in these four parts, in this order of
+importance:
+
+1. **The circuit and its soundness**, classical and against a quantum
+   adversary (questions 1 to 3). This is the part we cannot judge ourselves.
+2. **Consensus and checkpoints**: ledger rules, node validation, activation
+   by height, the checkpoint authority (questions 3, 4, 7 and 8).
+3. **Envelopes and keys**: X-Wing envelopes, view keys, addresses
+   (question 5).
+4. **The light wallet** and the wallet servers (question 9 and property 6).
+
+For each part we would like the estimated effort, the earliest start,
+whether a re-test of the fixes is included, and whether the report may be
+published. Findings are fixed on the testnet first, by height. The code is
+open; we pin the commit the review starts from.
+
+Contact: <zokanetwork@proton.me>. Reporting a vulnerability: see
+[SECURITY.md](../SECURITY.md).
