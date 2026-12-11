@@ -299,10 +299,27 @@ The same software, methods and flows, with these differences:
 | Coin | ZKA | ZOKA (the JSON fields keep their `_zka` names) |
 | Addresses | `zqtest2…`, deposit addresses `zqtesti2…` | `ZQ…`, always 63 characters; deposit addresses are `ZQ…` too, with the customer code inside |
 | Full address | `zqtest2…` (long form) | `ZQKEY…` |
+| `get_info` → `network` | `zoka-quantic-testnet-v3` | `zoka-quantic-mainnet` |
 
 A testnet node and a mainnet node can run on the same machine: they use other
 ports and other data folders. Keep a separate wallet, token and RPC port for
-each network.
+each network, and give the mainnet its own network code in your backend, so
+testnet balances and deposits never mix with mainnet ones. At start, check
+that `get_info` returns the `network` you expect.
+
+Three things that break code written for the testnet:
+
+- **Letter case.** Testnet addresses are all lowercase; mainnet addresses are
+  base58 and mix upper and lower case. Never change their case, and widen any
+  rule in your code or database that expects lowercase. A rule that only
+  checks the shape: `^ZQ[1-9A-HJ-NP-Za-km-z]{61}$`. `validate_address` is the
+  real check: it verifies the checksum and says which kind the address is.
+- **One shape for both kinds.** On the testnet the prefix tells a deposit
+  address (`zqtesti2…`) from the wallet's own (`zqtest2…`); on the mainnet both
+  are `ZQ…`. Use `validate_address` or `split_integrated_address` to tell them
+  apart.
+- **`ZQKEY…` is not a deposit address.** It is a full address (the long form);
+  customers may paste it to withdraw to, and `transfer` accepts it.
 
 ## 10. Security
 

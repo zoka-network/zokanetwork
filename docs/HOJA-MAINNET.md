@@ -443,14 +443,22 @@ En todas, para la mainnet (decidido el 9/12):
         un token incorrecto;
     - arreglado: el ejemplo de TypeScript usaba `constructor(public code…)`,
       que Node no corre sin compilar.
-  - [ ] Bitnex: hoy está fijo en la testnet (`ZOKA_TESTNET`, prefijo
-        `zqtest2`). Para la mainnet necesita una red configurable, el prefijo
-        `ZQ` y el RPC en el puerto de la mainnet. La propuesta, archivo por
-        archivo, quedó escrita el 11/12 fuera de los repositorios
-        (`bitnex-mainnet-propuesta.md` en la raíz de la PC, sin subir).
-        Incluye un perfil por `ZOKA_NETWORK`, el código de red
-        `zoka-mainnet` y una migración que acepte las direcciones `ZQ…`.
-        Bitnex no se toca sin el OK del usuario.
+  - [ ] **Bitnex como ensayo de listado.** Bitnex es un proyecto local del
+        usuario, no un exchange en marcha: su valor es hacer antes y en casa
+        lo que va a hacer cada exchange que liste ZOKA. Solo usa la release
+        pública, la guía y los ejemplos; cada tropiezo se arregla en la guía
+        o el kit. Hoy está fijo en la testnet (`ZOKA_TESTNET`, prefijo
+        `zqtest2`). La propuesta, archivo por archivo, quedó escrita el 11/12
+        fuera de los repositorios (`bitnex-mainnet-propuesta.md` en la raíz
+        de la PC, sin subir). Incluye un perfil por `ZOKA_NETWORK`, el código
+        de red `zoka-mainnet`, una migración que acepte las direcciones `ZQ…`
+        y las fallas a propósito del ensayo. El ensayo en la PC solo espera
+        el OK del usuario para tocar Bitnex.
+    - [x] Lo que ya enseñó leer su código: las direcciones de la mainnet
+          mezclan mayúsculas (Bitnex tiene reglas solo en minúscula), las dos
+          clases tienen la misma forma y conviene fijar la red con el
+          `network` de `get_info`. Está en la sección 9 de
+          EXCHANGE-INTEGRATION.md (11/12).
 - [ ] SafeTrade: la integración técnica hoy en la testnet; el listado, con la
       mainnet (ya acordado).
 - [x] Datos para los sitios de precios: emisión, circulante, explorador,

@@ -117,7 +117,8 @@ autoridad, la comisión según la ocupación.
    en el código y se publica la versión con la fecha estimada.
 4. **Antes de la altura**, en este orden:
    - los dos VPS (`vps-actualizar-binario.ps1`), el explorador y la PC;
-   - avisar a los exchanges (Bitnex, SafeTrade) con la versión y la altura;
+   - avisar a los exchanges que listan ZOKA (hoy SafeTrade) con la versión y
+     la altura, y actualizar el nodo de Bitnex, el exchange de prueba;
    - ZSilent, y si hace falta ZKAPriv y la billetera web;
    - el anuncio en Discord, que manda el usuario.
 5. **En la altura:** mirar que el primer bloque nuevo pase en las semillas y
@@ -133,8 +134,9 @@ la altura sin problemas.
 ## 4. La autoridad se frenó y los exchanges esperan
 
 **Síntoma:** el correo dice «La autoridad no firma: el último checkpoint es
-del bloque X y la cadena va por el Y». Los depósitos no quedan `finalized` y
-Bitnex frena los retiros hasta que haya checkpoint.
+del bloque X y la cadena va por el Y». Los depósitos no quedan `finalized`, y
+un exchange que retira solo con checkpoint (como Bitnex, el de prueba) frena
+los retiros hasta que lo haya.
 
 1. **¿Cuántas autoridades firman?** Se necesitan dos. Mirar el registro de
    cada una (los dos VPS con `journalctl -u zoka-seed`, la PC en ZSilent o en
@@ -152,8 +154,8 @@ Bitnex frena los retiros hasta que haya checkpoint.
    depósitos se acreditan tarde; los fondos están seguros». Los pagos se
    siguen minando: solo falta la firma que los da por finales.
 5. **Al volver:** el correo `[Zoka] Resuelto en …` llega solo. Confirmar en
-   Bitnex que los depósitos pendientes se acreditaron y que los retiros
-   salieron.
+   Bitnex, el exchange de prueba, que los depósitos pendientes se acreditaron
+   y que los retiros salieron: si ahí anda, anda para los demás.
 
 Un exchange que no quiera esperar puede acreditar por confirmaciones en vez
 de checkpoints. Es su decisión y su riesgo; la guía para exchanges explica las
