@@ -21,7 +21,7 @@ use protocol::{
         self as rules, maturity, subsidy, Frontier, Ledger, LedgerState, ANCHOR_WINDOW,
         MAX_BLOCK_BYTES, MAX_BLOCK_TRANSACTIONS,
     },
-    transaction::{coinbase, Transaction},
+    transaction::{coinbase_paying, Payment, Transaction},
     wallet::Address,
 };
 pub use zoka_pq_pool as protocol;
@@ -503,20 +503,65 @@ pub fn template(
     txs: Vec<Transaction>,
     timestamp: u64,
 ) -> Result<Block, String> {
-    if to.network != profile.network {
+    template_paying(storage, profile, parent, &[(to.clone(), 1)], txs, timestamp)
+}
+
+/// `reward` split among `shares` (address, weight) in proportion to the
+/// weights, rounded down; what rounding leaves goes to the first share. A
+/// share that comes to nothing is left out (a later block pays it), unless
+/// none comes to anything: then the first takes the whole, even if it is 0.
+pub fn split_reward(reward: u64, shares: &[(Address, u64)]) -> Result<Vec<Payment>, String> {
+    let total: u128 = shares.iter().map(|(_, weight)| u128::from(*weight)).sum();
+    let (first, _) = shares.first().ok_or("a block pays at least one address")?;
+    if total == 0 {
+        return Err("the shares of a reward weigh nothing".into());
+    }
+    let mut payments: Vec<Payment> = shares
+        .iter()
+        .map(|(to, weight)| {
+            // At most `reward`: a weight is at most the total.
+            let value = u128::from(reward) * u128::from(*weight) / total;
+            Payment::new(to.clone(), value as u64)
+        })
+        .collect();
+    let paid: u64 = payments.iter().map(|payment| payment.value).sum();
+    payments[0].value += reward - paid;
+    payments.retain(|payment| payment.value > 0);
+    if payments.is_empty() {
+        payments.push(Payment::new(first.clone(), reward));
+    }
+    Ok(payments)
+}
+
+/// [`template`] for a block whose reward several addresses share, as
+/// [`split_reward`] divides it: a pool that pays its miners in the block
+/// itself. More than one address needs a block from the network upgrade on
+/// (`ledger::coinbase_outputs_allowed`).
+pub fn template_paying(
+    storage: &RocksDbStorage,
+    profile: Profile,
+    parent: &Block,
+    shares: &[(Address, u64)],
+    txs: Vec<Transaction>,
+    timestamp: u64,
+) -> Result<Block, String> {
+    if shares.iter().any(|(to, _)| to.network != profile.network) {
         return Err(format!("{} requires a {} v2 address", profile.chain_id, profile.name));
     }
     let mut state = branch(storage, profile, parent)?;
     let height = state.height().checked_add(1).ok_or("height overflow")?;
+    let allowed = rules::coinbase_outputs_allowed(profile.network, height);
+    if shares.len() > allowed {
+        return Err(format!(
+            "block {height} of the {} pays at most {allowed} address(es)",
+            profile.name
+        ));
+    }
     let fees = txs.iter().try_fold(0u64, |v, tx| {
         v.checked_add(tx.statement.fee).ok_or("fee overflow")
     })?;
-    let cb = coinbase(
-        to,
-        subsidy(height).checked_add(fees).ok_or("reward overflow")?,
-        height,
-    )
-    .map_err(err)?;
+    let reward = subsidy(height).checked_add(fees).ok_or("reward overflow")?;
+    let cb = coinbase_paying(&split_reward(reward, shares)?, height).map_err(err)?;
     rules::apply(&mut state, &cb, &txs).map_err(err)?;
     let record = state.into_record();
     let mut all = vec![cb];
@@ -735,6 +780,95 @@ mod tests {
             &genesis
         )
         .is_err());
+    }
+
+    /// A reward split by weight: rounded down, the rest to the first share,
+    /// and a share that comes to nothing waits for a later block.
+    #[test]
+    fn a_reward_is_split_by_weight() {
+        let to = |seed: u8| Account::from_seed(&[seed; 32], 3, 0).unwrap().address();
+        let values = |reward, weights: &[u64]| {
+            let shares: Vec<_> = weights
+                .iter()
+                .enumerate()
+                .map(|(i, weight)| (to(40 + i as u8), *weight))
+                .collect();
+            split_reward(reward, &shares)
+                .unwrap()
+                .iter()
+                .map(|payment| payment.value)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(12 * ATOMS, &[3, 1]), vec![9 * ATOMS, 3 * ATOMS]);
+        assert_eq!(values(10, &[1, 1, 1]), vec![4, 3, 3]);
+        assert_eq!(values(1, &[1, 1, 1]), vec![1]);
+        assert_eq!(values(10, &[0, 1]), vec![10]);
+        assert_eq!(values(0, &[1, 1]), vec![0]);
+        assert_eq!(values(u64::MAX, &[u64::MAX, u64::MAX]).iter().sum::<u64>(), u64::MAX);
+        assert!(split_reward(10, &[]).is_err());
+        assert!(split_reward(10, &[(to(40), 0)]).is_err());
+    }
+
+    /// From the network upgrade on, a node mines a block whose reward
+    /// several miners share, another node imports it, and each share is in
+    /// the ledger a wallet rebuilds. Before it, no template pays two.
+    #[test]
+    fn a_block_shared_by_several_miners_from_the_upgrade_on() {
+        let (a_dir, b_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let a = RocksDbStorage::new(a_dir.path()).unwrap();
+        let b = RocksDbStorage::new(b_dir.path()).unwrap();
+        let alice = Account::from_seed(&[31; 32], 3, 0).unwrap();
+        let bob = Account::from_seed(&[32; 32], 3, 0).unwrap();
+        let carol = Account::from_seed(&[33; 32], 3, 0).unwrap();
+        let shares = [(bob.address(), 3), (carol.address(), 1)];
+        let upgrade = zoka_pq_pool::ledger::REGTEST_COINBASE_OUTPUTS_HEIGHT;
+        let both = |block: &Block| {
+            apply_block(&a, CHAIN, block).unwrap();
+            apply_block(&b, CHAIN, block).unwrap();
+        };
+        let mut tip = P.genesis_parent();
+        let mut time = 1_700_000_000;
+        while tip.header.block_height + 1 < u64::from(upgrade) {
+            if tip.header.block_height > 0 {
+                let refused = template_paying(&a, P, &tip, &shares, vec![], time).unwrap_err();
+                assert!(refused.contains("at most 1 address"), "{refused}");
+            }
+            let block = mine(&a, P, &tip, &alice.address(), vec![], time).unwrap();
+            both(&block);
+            (tip, time) = (block, time + 120);
+        }
+
+        let mut shared = template_paying(&a, P, &tip, &shares, vec![], time).unwrap();
+        let target = super::super::compact_target_for_child(&a, CHAIN, &tip).unwrap();
+        super::super::solve_pow(CHAIN, &mut shared, target).unwrap();
+        both(&shared);
+        assert_eq!(b.get_last_block_hash().unwrap(), shared.header.hash);
+        let cb = decode(&shared).unwrap().remove(0);
+        let values: Vec<u64> = cb.openings.iter().map(|opening| opening.value).collect();
+        assert_eq!(values, vec![9 * ATOMS, 3 * ATOMS]);
+        for (index, (miner, value)) in [(&bob, 9 * ATOMS), (&carol, 3 * ATOMS)].into_iter().enumerate() {
+            let (note, _) = miner
+                .receive(cb.statement.commitments[index], &cb.envelopes[index])
+                .unwrap();
+            assert_eq!(note.value, value);
+        }
+
+        // Regtest rewards wait two blocks; then both shares are in the tree.
+        (tip, time) = (shared, time + 120);
+        for _ in 0..2 {
+            let block = mine(&a, P, &tip, &alice.address(), vec![], time).unwrap();
+            both(&block);
+            (tip, time) = (block, time + 120);
+        }
+        let ledger = full_ledger(&b, P, &tip).unwrap();
+        let held: Vec<_> = (0..ledger.tree.len() as u32)
+            .filter_map(|i| ledger.tree.commitment(i))
+            .collect();
+        assert!(cb.statement.commitments.iter().all(|cm| held.contains(cm)));
+        assert_eq!(
+            branch(&b, P, &tip).unwrap().state().issued,
+            PREMINE + u64::from(upgrade + 1) * 12 * ATOMS
+        );
     }
 
     // The compact state answers "spent on this branch?" without a full
