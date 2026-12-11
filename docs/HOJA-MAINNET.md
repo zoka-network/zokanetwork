@@ -307,9 +307,16 @@ En todas, para la mainnet (decidido el 9/12):
         Lleva el `zoka.exe` 5.2.0 exacto (`1171dc36…`) y el manifiesto de la
         mainnet. Queda en `target/zsilent-mainnet-5.2.0/`, sin publicar ni
         instalar. No se firma: el de T−7 se vuelve a armar con el génesis;
-  - [ ] **no puede abrir un nodo antes del génesis:** su nodo arranca sin
-        `--pre-genesis yes`, así que no sirve para el ensayo ni para la prueba
-        de T−7. Falta la decisión de cómo pasárselo (pregunta al usuario).
+  - [x] **abrir un nodo antes del génesis** (decidido el 11/12: una variable
+        de entorno). Su nodo arranca sin `--pre-genesis yes`, así que el nodo
+        ahora también acepta `ZOKA_PRE_GENESIS=yes`, y ZSilent la hereda
+        (solo agrega `ZOKA_PQ_PASSWORD` a su entorno). Cuenta solo en una
+        mainnet sin génesis en el binario; en cualquier otra cadena se
+        ignora, y después del génesis no hace nada. La flag, en cambio, sigue
+        rechazándose fuera de la mainnet. Probado con el binario: los cinco
+        casos (sin nada, `=no`, `=yes`, testnet con la variable sobrante,
+        testnet con la flag). Entra en la próxima versión del nodo; el MSI de
+        arriba todavía lleva la 5.2.0, que no la conoce.
 - [ ] **ZKAPriv (la de la mainnet):**
   - [x] id de paquete propio (`com.zoka.zkapriv.mainnet`); convive con
         ZKAPriv Testnet en el mismo teléfono;
@@ -320,7 +327,10 @@ En todas, para la mainnet (decidido el 9/12):
         DPAPI); sin ella el armado de la mainnet falla. Certificado
         `CN=ZKAPriv, O=Zoka Network`, SHA-256 `37:24:83:6F:…:13:69:61:A7`.
         Falta la copia en D:, que hace el usuario con `-Respaldar`;
-  - [ ] probarla en el teléfono de 32 bits.
+  - [ ] probarla en el teléfono de 32 bits. **Decidido el 11/12: en T−7**,
+        con las claves de la ceremonia y la API https. No se hace una
+        versión de ensayo: el motor que comparte con la billetera web ya pasó
+        el ensayo del 10/12.
 - [ ] **Billetera web:** la build ya sabe ser de la mainnet; falta el sitio
       (por ejemplo `wallet.zoka.network` para la mainnet y otro para la
       testnet) y su API.
@@ -435,8 +445,12 @@ En todas, para la mainnet (decidido el 9/12):
       que Node no corre sin compilar.
   - [ ] Bitnex: hoy está fijo en la testnet (`ZOKA_TESTNET`, prefijo
         `zqtest2`). Para la mainnet necesita una red configurable, el prefijo
-        `ZQ` y el RPC en el puerto de la mainnet. Se le propone al usuario;
-        no se toca sin su OK.
+        `ZQ` y el RPC en el puerto de la mainnet. La propuesta, archivo por
+        archivo, quedó escrita el 11/12 fuera de los repositorios
+        (`bitnex-mainnet-propuesta.md` en la raíz de la PC, sin subir).
+        Incluye un perfil por `ZOKA_NETWORK`, el código de red
+        `zoka-mainnet` y una migración que acepte las direcciones `ZQ…`.
+        Bitnex no se toca sin el OK del usuario.
 - [ ] SafeTrade: la integración técnica hoy en la testnet; el listado, con la
       mainnet (ya acordado).
 - [x] Datos para los sitios de precios: emisión, circulante, explorador,

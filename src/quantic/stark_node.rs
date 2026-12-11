@@ -1212,6 +1212,46 @@ async fn new_state(path: PathBuf, wanted: Option<Profile>) -> Result<NodeState, 
         .map_err(err)?
 }
 
+/// Whether a node may serve a mainnet whose genesis this binary does not fix
+/// yet, which only a rehearsal does (`docs/MAINNET-GENESIS.md`): a node that
+/// served it by mistake would follow whatever block 1 it is offered first.
+///
+/// Two ways to ask: `--pre-genesis yes`, or `ZOKA_PRE_GENESIS=yes` for a node
+/// a wallet starts (ZSilent passes no flag of its own; its node inherits the
+/// variable). The variable counts only for such a mainnet and is ignored on
+/// every other chain, so one left behind cannot change what a node follows:
+/// once the genesis is in the binary it does nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PreGenesis {
+    flag: bool,
+    env: bool,
+}
+
+impl PreGenesis {
+    fn parse(flag: Option<&str>, env: Option<&str>) -> Result<Self, String> {
+        let flag = match flag {
+            None => false,
+            Some("yes") => true,
+            Some(_) => return Err("--pre-genesis must be yes".into()),
+        };
+        Ok(Self { flag, env: env.is_some_and(|value| value.trim() == "yes") })
+    }
+
+    fn check(self, profile: Profile) -> Result<(), String> {
+        if profile.is_pre_genesis_mainnet() && !(self.flag || self.env) {
+            return Err(format!(
+                "{} has no genesis in this binary yet: only a rehearsal serves it, with \
+                 --pre-genesis yes (or ZOKA_PRE_GENESIS=yes)",
+                profile.chain_id
+            ));
+        }
+        if self.flag && !profile.is_pre_genesis_mainnet() {
+            return Err("--pre-genesis is only for the mainnet before its genesis is fixed".into());
+        }
+        Ok(())
+    }
+}
+
 async fn serve(options: Options) -> Result<(), String> {
     let db = PathBuf::from(options.required("--db")?);
     let identity_path = PathBuf::from(options.required("--identity")?);
@@ -1253,20 +1293,13 @@ async fn serve(options: Options) -> Result<(), String> {
         return Err("--interval must be 1..86400 seconds".into());
     }
     let network = options.network()?;
-    let pre_genesis = match options.get("--pre-genesis") {
-        None => false,
-        Some("yes") => true,
-        Some(_) => return Err("--pre-genesis must be yes".into()),
-    };
-    let refuse_pre_genesis = |profile: Profile| {
-        format!(
-            "{} has no genesis in this binary yet: only a rehearsal serves it, with --pre-genesis yes",
-            profile.chain_id
-        )
-    };
+    let pre_genesis = PreGenesis::parse(
+        options.get("--pre-genesis"),
+        std::env::var("ZOKA_PRE_GENESIS").ok().as_deref(),
+    )?;
     // Before a database is created for it.
-    if let Some(wanted) = network.filter(|p| p.is_pre_genesis_mainnet() && !pre_genesis) {
-        return Err(refuse_pre_genesis(wanted));
+    if let Some(wanted) = network.filter(|p| p.is_pre_genesis_mainnet()) {
+        pre_genesis.check(wanted)?;
     }
     let authority_dir = options.get("--authority").map(PathBuf::from);
     let announce = match options.get("--announce") {
@@ -1294,15 +1327,7 @@ async fn serve(options: Options) -> Result<(), String> {
     }
     let state = new_state(db, network).await?;
     let profile = state.profile;
-    // A mainnet without its genesis in the binary is only for the rehearsal
-    // (`docs/MAINNET-GENESIS.md`): a node that serves it by mistake would
-    // follow whatever block 1 it is offered first.
-    if profile.is_pre_genesis_mainnet() && !pre_genesis {
-        return Err(refuse_pre_genesis(profile));
-    }
-    if pre_genesis && !profile.is_pre_genesis_mainnet() {
-        return Err("--pre-genesis is only for the mainnet before its genesis is fixed".into());
-    }
+    pre_genesis.check(profile)?;
     let bind = match api_option {
         Some(bind) => bind,
         None => profile.default_api().parse().map_err(err)?,
@@ -2020,7 +2045,8 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             println!("Zoka Quantic node (STARK). --network regtest (default for a new --db: CPU test PoW),\n\
 testnet (zoka-quantic-testnet-v3: RandomX, ASERT) or mainnet (zoka-quantic-mainnet: RandomX,\n\
 ASERT from block 2; until its genesis is in the binary only a rehearsal serves it, with\n\
---pre-genesis yes). An existing --db keeps its chain.\n\
+--pre-genesis yes, or ZOKA_PRE_GENESIS=yes for a node a wallet starts). An existing --db\n\
+keeps its chain.\n\
   serve --db DIR --identity FILE [--network NAME] [--api 127.0.0.1:9140 (mainnet: 9240)]\n\
         [--descriptor-out FILE]\n\
         [--peer DESCRIPTOR ...] [--seeds builtin|none|MANIFEST] [--relay N0|none]\n\
@@ -2209,6 +2235,38 @@ mod tests {
             .err()
             .unwrap();
         assert!(refused.contains("must be yes"), "{refused}");
+    }
+
+    /// ZOKA_PRE_GENESIS=yes lets the node a wallet starts join a rehearsal,
+    /// and only that: on any other chain it is ignored, unlike the flag.
+    /// (Tested without touching the process environment, which other tests
+    /// read at the same time.)
+    #[test]
+    fn the_pre_genesis_variable_counts_only_for_a_mainnet_without_genesis() {
+        let mainnet = Profile::MAINNET;
+        let testnet = Profile::TESTNET;
+        let none = PreGenesis::parse(None, None).unwrap();
+        let env = PreGenesis::parse(None, Some(" yes\n")).unwrap();
+        let flag = PreGenesis::parse(Some("yes"), None).unwrap();
+        // Any other value of the variable asks for nothing.
+        assert_eq!(PreGenesis::parse(None, Some("no")).unwrap(), none);
+        assert_eq!(PreGenesis::parse(None, Some("")).unwrap(), none);
+        assert!(PreGenesis::parse(Some("no"), Some("yes")).unwrap_err().contains("must be yes"));
+        // A chain other than a pre-genesis mainnet ignores the variable and
+        // refuses the flag.
+        assert_eq!(env.check(testnet), Ok(()));
+        assert_eq!(none.check(testnet), Ok(()));
+        assert!(flag.check(testnet).unwrap_err().contains("only for the mainnet"));
+        if mainnet.genesis.is_some() {
+            // Fixed genesis: the mainnet is a chain like any other.
+            assert_eq!(env.check(mainnet), Ok(()));
+            assert_eq!(none.check(mainnet), Ok(()));
+            return;
+        }
+        let refused = none.check(mainnet).unwrap_err();
+        assert!(refused.contains("--pre-genesis yes") && refused.contains("ZOKA_PRE_GENESIS=yes"));
+        assert_eq!(env.check(mainnet), Ok(()));
+        assert_eq!(flag.check(mainnet), Ok(()));
     }
 
     /// A key ceremony's key: both halves in a new folder, read back, never
