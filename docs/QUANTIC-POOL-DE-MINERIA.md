@@ -114,9 +114,10 @@ suba era el peso de las pruebas, y las salidas del coinbase no llevan prueba.
   el peor caso es de unos 25 MB por página, cuando el tope de una página es de
   64 MB. Se puede subir por altura.
 - **Altura:** en la mainnet, desde el bloque 2 (el 1 es el premine). En la
-  testnet, `ledger::TESTNET_COINBASE_OUTPUTS_HEIGHT` queda en `None` hasta la
-  release que la active: un nodo con este código sigue la testnet de hoy sin
-  cambios. En regtest, desde el bloque 6, para ensayarlo en las pruebas.
+  testnet, desde el bloque **25.000** (`ledger::TESTNET_COINBASE_OUTPUTS_HEIGHT`,
+  fijado por el nodo 5.3.0; cerca del 16/12/2026). Un nodo anterior a la
+  5.3.0 rechaza el primer coinbase compartido y se queda atrás. En regtest,
+  desde el bloque 6, para ensayarlo en las pruebas.
 - **Reglas:** si hay más de una salida, cada una vale algo. Una salida de
   valor cero solo le pesaría a cada billetera que escanea. Antes de la altura,
   un coinbase de varias salidas se rechaza (`coinbase outputs`).
