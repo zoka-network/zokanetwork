@@ -1,18 +1,18 @@
-# Zoka Quantic: scope for an external security review
+# Zoka Quantic: scope for a security review
 
-December 2026, node 5.2.0, testnet v3. This document is for reviewers and
+December 2026, node 5.3.0, testnet v3. This document is for reviewers and
 auditors. It says what Zoka Quantic is, which code is in scope, which
 properties must hold, and which questions matter most. Every statement points
 to code. When this document and the code disagree, the code is what runs, and
 the disagreement is a finding.
 
-Zoka Quantic runs as a **testnet** today. The mainnet waits for an external
-review to pass (target: Q4 2027) and starts from a new genesis with the same
-software. Testnet coins have no value. The mainnet is already in the code as
+Zoka Quantic runs as a **testnet** today. The mainnet launches in February
+2027 from a new genesis with the same software; the team and its users review
+it, and findings go to the contact in [SECURITY.md](../SECURITY.md). Testnet coins have no value. The mainnet is already in the code as
 a separate profile (section 2a), so the review covers what will launch.
 
 An internal red-team review of testnet v3 was published on 12 November 2026
-(<https://github.com/zoka-network/audit>). It was not a third-party audit.
+(<https://github.com/zoka-network/audit>).
 
 ## 1. What Zoka Quantic is
 

@@ -5,8 +5,9 @@ shielded note: the chain shows neither amounts nor addresses. This guide covers
 everything an exchange needs: a node, a wallet server, deposits with a tag per
 customer, withdrawals that are never paid twice, and when a deposit is final.
 
-**Status.** Zoka Quantic runs as a **testnet** today; the mainnet targets Q4
-2027, once an external review passes. Integrate on the testnet now: the mainnet
+**Status.** Zoka Quantic runs as a **testnet** today; the mainnet launches in
+February 2027, and its exact date is announced a week before. Integrate on the
+testnet now: the mainnet
 uses the same software, methods and flows. The only change is `--network`.
 
 ## 1. Architecture
