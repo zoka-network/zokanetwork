@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     economics::{
-        chain_uses_randomx, pow_algorithm_for_chain, QUANTIC_PQ_MAINNET_CHAIN_ID,
-        QUANTIC_PQ_MAINNET_GENESIS, QUANTIC_PQ_REGTEST_CHAIN_ID, QUANTIC_PQ_TESTNET_CHAIN_ID,
-        QUANTIC_PQ_TESTNET_GENESIS,
+        chain_uses_randomx, pow_algorithm_for_chain, MAINNET_OPENING_ENV,
+        QUANTIC_PQ_MAINNET_CHAIN_ID, QUANTIC_PQ_MAINNET_GENESIS, QUANTIC_PQ_MAINNET_OPENING,
+        QUANTIC_PQ_REGTEST_CHAIN_ID, QUANTIC_PQ_TESTNET_CHAIN_ID, QUANTIC_PQ_TESTNET_GENESIS,
     },
     state::chain::genesis_parent_for,
     storage::RocksDbStorage,
@@ -32,13 +32,17 @@ const RECORD_KEY: &str = "quantic:stark:record:";
 pub const MEMPOOL_BYTES: usize = 128 * 1024 * 1024;
 
 /// A STARK v2 chain: its id, the pool's network byte (which also selects the
-/// address prefix) and, once launched, the hash of its block 1.
+/// address prefix) and, once launched, the hash of its block 1 and the time
+/// it opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Profile {
     pub chain_id: &'static str,
     pub network: u8,
     pub name: &'static str,
     pub genesis: Option<&'static str>,
+    /// The mainnet's opening time (Unix seconds): no block after the genesis
+    /// may be dated earlier (`economics::QUANTIC_PQ_MAINNET_OPENING`).
+    pub opening: Option<u64>,
 }
 impl Profile {
     /// Local chain: CPU test PoW at a fixed difficulty.
@@ -47,6 +51,7 @@ impl Profile {
         network: 3,
         name: "regtest",
         genesis: None,
+        opening: None,
     };
     /// RandomX (XMRig) and ASERT, like the v1 testnet it replaces.
     pub const TESTNET: Self = Self {
@@ -54,16 +59,19 @@ impl Profile {
         network: 2,
         name: "testnet",
         genesis: QUANTIC_PQ_TESTNET_GENESIS,
+        opening: None,
     };
     /// The mainnet (`docs/HOJA-MAINNET.md`): RandomX, network 1 (`ZQ…`, coin `ZOKA`).
     /// Its ASERT is anchored on block 2 (`super::asert_anchor_height`), so
-    /// the genesis can be made ahead of the launch. Without a fixed genesis
-    /// it is pre-genesis.
+    /// the genesis can be made ahead of the launch, and no block after the
+    /// genesis is dated before its opening ([`Self::opening_time`]). Without
+    /// a fixed genesis it is pre-genesis.
     pub const MAINNET: Self = Self {
         chain_id: QUANTIC_PQ_MAINNET_CHAIN_ID,
         network: 1,
         name: "mainnet",
         genesis: QUANTIC_PQ_MAINNET_GENESIS,
+        opening: QUANTIC_PQ_MAINNET_OPENING,
     };
     pub const ALL: [Self; 3] = [Self::REGTEST, Self::TESTNET, Self::MAINNET];
 
@@ -93,6 +101,20 @@ impl Profile {
     /// The mainnet before its block 1 is fixed in the binary.
     pub fn is_pre_genesis_mainnet(&self) -> bool {
         *self == Self::MAINNET && self.genesis.is_none()
+    }
+    /// The time before which no block after the genesis is valid: the one
+    /// fixed with the mainnet's genesis, or in a rehearsal before it the one
+    /// in [`MAINNET_OPENING_ENV`]. Other chains have none.
+    pub fn opening_time(&self) -> Option<u64> {
+        if self.chain_id != QUANTIC_PQ_MAINNET_CHAIN_ID {
+            return None;
+        }
+        if self.opening.is_some() || self.genesis.is_some() {
+            return self.opening;
+        }
+        std::env::var(MAINNET_OPENING_ENV)
+            .ok()
+            .and_then(|value| value.trim().parse().ok())
     }
     /// Where the node's local API listens by default: the mainnet has its
     /// own port, so a testnet node and a mainnet node can share a computer.
@@ -454,6 +476,11 @@ pub fn validate(
     {
         return Err("STARK block timestamp".into());
     }
+    if let Some(opening) = profile.opening_time() {
+        if block.header.block_height > 1 && block.header.timestamp < opening {
+            return Err(format!("STARK block dated before the {} opens", profile.name));
+        }
+    }
     if nullifiers(&txs) != block.private_nullifiers {
         return Err("STARK nullifier commitment".into());
     }
@@ -566,11 +593,22 @@ pub fn template_paying(
     let record = state.into_record();
     let mut all = vec![cb];
     all.extend(txs);
-    let timestamp = timestamp.max(
+    let mut timestamp = timestamp.max(
         super::median_time_past(storage, parent)
             .map_err(err)?
             .saturating_add(1),
     );
+    // Before the opening there is nothing to mine after the genesis: a block
+    // dated at the opening is valid only within the 2 h a clock may lead.
+    if let Some(opening) = profile.opening_time().filter(|_| height > 1) {
+        if timestamp.saturating_add(super::MAX_FUTURE_SECS) < opening {
+            return Err(format!(
+                "mining paused: the {} opens at {opening} (Unix time)",
+                profile.name
+            ));
+        }
+        timestamp = timestamp.max(opening);
+    }
     let mut block = Block::new(
         parent.header.hash.clone(),
         timestamp,
@@ -992,6 +1030,14 @@ mod tests {
         assert!(Profile::MAINNET.is_public() && Profile::TESTNET.is_public() && !P.is_public());
         assert!(Profile::MAINNET.xmrig_compatible());
         assert_eq!(Profile::MAINNET.pow_algorithm(), "zoka-randomx-v1");
+        // RandomX keyed by the chain: work done for one chain is not work
+        // for the other, at any height.
+        for height in [1, 2, 10_000] {
+            assert_ne!(
+                crate::mining::pow::epoch_seed(Profile::MAINNET.chain_id, height),
+                crate::mining::pow::epoch_seed(Profile::TESTNET.chain_id, height)
+            );
+        }
         assert_eq!(Profile::MAINNET.is_pre_genesis_mainnet(), Profile::MAINNET.genesis.is_none());
         assert!(!Profile::TESTNET.is_pre_genesis_mainnet() && !P.is_pre_genesis_mainnet());
         assert_ne!(Profile::MAINNET.default_api(), Profile::TESTNET.default_api());
@@ -1088,6 +1134,120 @@ mod tests {
             target(&at(12, launch + 600), launch),
             asert_target(&initial, 600, 10)
         );
+    }
+
+    /// The mainnet opens at a time fixed with its genesis. Whoever mines
+    /// block 2 cannot date it back to the genesis, which would anchor the
+    /// ASERT days behind the clock and make the first thousands of blocks
+    /// cheap: no block after the genesis is dated before the opening, and the
+    /// ASERT starts there, on schedule.
+    #[test]
+    fn no_mainnet_block_is_dated_before_its_opening() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let genesis_time = 1_700_000_000;
+        let opening = genesis_time + 3 * 86_400;
+        let mainnet = Profile {
+            genesis: None,
+            opening: Some(opening),
+            ..Profile::MAINNET
+        };
+        assert_eq!(mainnet.opening_time(), Some(opening));
+        let cold = Account::from_seed(&[6; 32], 1, 0).unwrap();
+        let miner = Account::from_seed(&[9; 32], 1, 0).unwrap();
+        // Block 1, the premine, is made days before the opening.
+        let parent = mainnet.genesis_parent();
+        let genesis = template(&db, mainnet, &parent, &cold.address(), vec![], genesis_time).unwrap();
+        assert_eq!(genesis.header.timestamp, genesis_time);
+        let validated = validate(&db, mainnet, &genesis, &parent).unwrap();
+        store(&db, &genesis, &validated).unwrap();
+
+        // Until 2 h before the opening there is no block 2 to mine...
+        let max_future = super::super::MAX_FUTURE_SECS;
+        let paused = template(&db, mainnet, &genesis, &miner.address(), vec![], opening - max_future - 1)
+            .unwrap_err();
+        assert!(paused.contains("mining paused"), "{paused}");
+        // ...and from then on the template is dated at the opening at least.
+        let block2 =
+            template(&db, mainnet, &genesis, &miner.address(), vec![], opening - max_future).unwrap();
+        assert_eq!(block2.header.timestamp, opening);
+        let later = template(&db, mainnet, &genesis, &miner.address(), vec![], opening + 90).unwrap();
+        assert_eq!(later.header.timestamp, opening + 90);
+
+        // A block 2 dated back, to the genesis or to a second before the
+        // opening, is refused; the one at the opening passes.
+        let dated = |time: u64| {
+            let mut block = block2.clone();
+            block.header.timestamp = time;
+            block.header.hash = block.compute_hash();
+            block
+        };
+        for time in [genesis_time + 1, opening - 1] {
+            let refused = validate(&db, mainnet, &dated(time), &genesis).err().unwrap();
+            assert!(refused.contains("before the mainnet opens"), "{refused}");
+        }
+        let validated = validate(&db, mainnet, &block2, &genesis).unwrap();
+        // The same block 2 dated back is valid without the rule: the attack
+        // it closes.
+        let unruled = Profile {
+            genesis: Some("unused"),
+            opening: None,
+            ..mainnet
+        };
+        assert_eq!(unruled.opening_time(), None);
+        validate(&db, unruled, &dated(genesis_time + 1), &genesis).unwrap();
+
+        // The ASERT is anchored on block 2, at the opening, and its child
+        // keeps the starting target.
+        store(&db, &block2, &validated).unwrap();
+        assert_eq!(
+            super::super::anchor_time_for_new_block(&db, 1, &block2).unwrap(),
+            Some(opening)
+        );
+        let initial = super::super::difficulty::target_for_bits(
+            super::super::difficulty::initial_difficulty_bits(zoka_quantic::Network::Mainnet),
+        );
+        assert_eq!(
+            super::super::target_for_child(&db, mainnet.chain_id, &block2).unwrap(),
+            initial
+        );
+        // A block 3 before the opening is refused too.
+        let block3 = template(&db, mainnet, &block2, &miner.address(), vec![], opening + 120).unwrap();
+        let mut early3 = block3.clone();
+        early3.header.timestamp = opening - 1;
+        early3.header.hash = early3.compute_hash();
+        assert!(validate(&db, mainnet, &early3, &block2).is_err());
+        validate(&db, mainnet, &block3, &block2).unwrap();
+    }
+
+    /// The opening is fixed with the genesis, never one without the other.
+    /// Before the genesis a rehearsal sets it with a variable that a
+    /// launched mainnet ignores, and the other chains have none.
+    #[test]
+    fn the_opening_comes_with_the_genesis() {
+        assert_eq!(
+            crate::economics::QUANTIC_PQ_MAINNET_GENESIS.is_some(),
+            crate::economics::QUANTIC_PQ_MAINNET_OPENING.is_some()
+        );
+        // A past opening: harmless to any test that reads it meanwhile.
+        std::env::set_var(MAINNET_OPENING_ENV, " 1000 ");
+        let rehearsal = Profile {
+            genesis: None,
+            opening: None,
+            ..Profile::MAINNET
+        }
+        .opening_time();
+        let launched = Profile {
+            genesis: Some("00"),
+            opening: Some(5_000),
+            ..Profile::MAINNET
+        }
+        .opening_time();
+        let others = [Profile::TESTNET.opening_time(), P.opening_time()];
+        std::env::remove_var(MAINNET_OPENING_ENV);
+        assert_eq!(rehearsal, Some(1_000));
+        assert_eq!(launched, Some(5_000));
+        assert_eq!(others, [None, None]);
     }
 
     /// The testnet keeps the rule it launched with: ASERT from block 1, the

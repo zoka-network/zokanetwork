@@ -21,7 +21,8 @@ En el repositorio van solo sus partes públicas.
 | La identidad P2P de una semilla | `zoka quantic-pq-node identity --identity ARCHIVO --network mainnet` (imprime el `endpoint_id` y el `ml_dsa_key_id`) |
 | La billetera fría del premine | `zoka quantic-pq-wallet new --network mainnet --dir CARPETA --name premine --json` (muestra la frase una sola vez; `address` es la dirección completa `ZQKEY…` que pide el génesis, y `short_address` la `ZQ…` de 63 caracteres que se comparte) |
 | El bloque 1 | `zoka quantic-pq genesis --db CARPETA_NUEVA --network mainnet --to ZQKEY… --out genesis-block.json` |
-| Fijar el génesis en el código | `python scripts/mainnet-genesis.py --zoka target/release/zoka.exe --to ZQKEY…` (mina el bloque 1, fija el hash y pasa el manifiesto a `active`) |
+| Fijar el génesis en el código | `python scripts/mainnet-genesis.py --zoka target/release/zoka.exe --to ZQKEY… --opening "AAAA-MM-DD HH:MM"` (mina el bloque 1, fija el hash y la hora de apertura en UTC, y pasa el manifiesto a `active`) |
+| La apertura en un ensayo | `ZOKA_MAINNET_OPENING=<segundos Unix>` en el entorno de cada nodo. Como las variables de la autoridad, solo cuenta mientras el binario no fije el génesis |
 | Un nodo de ensayo | `zoka quantic-pq-node serve --network mainnet --pre-genesis yes --seeds none …` |
 | ZSilent Mainnet en un ensayo (después de la 5.2.0) | abrirla con `ZOKA_PRE_GENESIS=yes` en el entorno: su nodo la hereda. Solo cuenta mientras el binario no fije el génesis; en otra cadena se ignora |
 
@@ -81,6 +82,9 @@ zoka quantic-pq-node serve --db ensayo\db --identity ensayo\nodo.json --network 
   `ZOKA_CHECKPOINT_AUTHORITY_*`. Con el génesis fijo, la mainnet las ignora.
 - Hay que medir el arranque de la dificultad: los bloques 1, 2 y 3 piden 16
   bits y después la ASERT cuenta desde la hora del bloque 2.
+- La apertura se ensaya con `ZOKA_MAINNET_OPENING` en todos los nodos: un
+  bloque 2 fechado antes se rechaza, y hasta 2 h antes de la apertura el
+  Stratum responde «mining paused».
 - El ensayo se tira al terminar. Su bloque 1 no es el de la mainnet.
 
 ### 5. T−7
@@ -101,19 +105,25 @@ escribe el anuncio y se aprueba.
 2. **Génesis.** Mina el bloque 1 a 16 bits con RandomX, en todos los núcleos
    menos uno, con el premine a la dirección fría. Es cuestión de suerte: en
    la PC tardó 6 s el 8/12 y 5 minutos el 9/12 (se esperan unos 5 minutos). Después fija el hash en
-   `economics::QUANTIC_PQ_MAINNET_GENESIS` y pasa el manifiesto a `active`:
+   `economics::QUANTIC_PQ_MAINNET_GENESIS` y la hora de apertura en
+   `economics::QUANTIC_PQ_MAINNET_OPENING`, y pasa el manifiesto a `active`:
 
    ```text
-   python scripts/mainnet-genesis.py --zoka target\release\zoka.exe --to ZQKEY…
+   python scripts/mainnet-genesis.py --zoka target\release\zoka.exe --to ZQKEY… --opening "2027-02-15 18:00"
    ```
 
+   La apertura va en UTC y es la hora anunciada. Tiene que quedar después de
+   publicar las releases y encender las semillas.
+
    El script se niega a seguir en estos casos:
-   - el génesis ya está fijo;
+   - el génesis o la apertura ya están fijos;
+   - la apertura ya pasó, o está a más de 30 días;
    - el manifiesto no tiene semillas;
    - la autoridad no tiene al menos dos claves;
    - la dirección no es una completa `ZQKEY…`.
 
-   Deja `genesis-block.json` y `genesis.json` en su carpeta de trabajo.
+   Deja `genesis-block.json` y `genesis.json` (con la apertura) en su carpeta
+   de trabajo.
 
 3. **Compilar y probar con el hash fijo.**
 
@@ -143,12 +153,18 @@ escribe el anuncio y se aprueba.
 7. **Sitios y anuncio.** Se despliegan los sitios y se envía el anuncio.
    El anuncio dice de frente:
    - el premine y su destino;
-   - que los checkpoints son del equipo;
-   - que no hay cifras de seguridad prometidas.
+   - que los checkpoints son del equipo.
 
-**No se mina el bloque 2 antes de abrir la red.** La dificultad cuenta desde la
-hora del bloque 2. Si se mina antes, la cadena arranca atrasada y los
-primeros bloques salen baratos.
+**La red abre a la hora fijada.** Es regla de consenso: ningún bloque después
+del génesis puede tener una hora anterior a la apertura.
+
+- Hasta 2 h antes, los nodos no arman el bloque 2.
+- Desde ahí, lo fechan en la apertura.
+- La dificultad cuenta desde la hora del bloque 2, que nunca es anterior a la
+  apertura. Así nadie puede fecharlo hacia atrás para arrancar con bloques
+  baratos.
+- El que mina antes de hora va adelantado respecto del horario, y la ASERT
+  le sube la dificultad.
 
 ## T+1 h
 
