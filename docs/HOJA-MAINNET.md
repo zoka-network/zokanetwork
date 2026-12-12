@@ -58,14 +58,18 @@ está en las etapas, más abajo.
   `mining::`) pasa: 342 pruebas, 0 fallas. Se saltean 3 marcadas a mano, que
   piden Tor o los archivos de la prueba en WebAssembly.
 
-### Fase 2 (22 al 26/12): nodo 5.3.0 para la testnet [publica]
+### Fase 2 (adelantada: publicar cerca del 14/12): nodo 5.3.0 para la testnet [publica]
 
 - [ ] Junta `coinbase-varias-salidas`, la fase 1 y `ZOKA_PRE_GENESIS`.
-- [ ] `TESTNET_COINBASE_OUTPUTS_HEIGHT` unos 5 días después de la release.
+- [x] `TESTNET_COINBASE_OUTPUTS_HEIGHT` = 25.000, cerca del 16/12. El
+      usuario la adelantó el 12/12; antes era la 34.000, cerca del 29/12.
+- [ ] `--share-to` en el Stratum: un nodo reparte cada bloque entre una
+      lista de direcciones. Es lo que mina el bloque compartido de prueba.
 - [ ] Firmada y publicada como la 5.2.0, en los VPS, el explorador, la PC,
       ZSilent Testnet y el nodo de Bitnex.
-- [ ] En esa altura, un coinbase que les paga a varias direcciones. Después
-      la testnet anda al menos 4 semanas antes del génesis.
+- [ ] Después del 25.000, con los VPS, el explorador y Bitnex en la 5.3.0,
+      el primer coinbase compartido, minado desde la PC con `--share-to`.
+      Después la testnet anda al menos 4 semanas antes del génesis.
 
 ### Fase 3 (27/12 al 9/1): ensayo general 2 en la PC
 
@@ -261,8 +265,8 @@ queda escrito con su valor y el lugar del código:
       La dificultad inicial (16 bits) se revisa con el ensayo.
 - [x] Prueba v4 desde el bloque 1 y regla de autoridad (híbrida, k de n).
 - [x] Coinbase de hasta 64 salidas desde el bloque 2 (decidido el 10/12, rama
-      `coinbase-varias-salidas`). En la testnet falta fijar la altura
-      (`ledger::TESTNET_COINBASE_OUTPUTS_HEIGHT`) con la release que la traiga.
+      `coinbase-varias-salidas`). En la testnet, desde el bloque 25.000
+      (`ledger::TESTNET_COINBASE_OUTPUTS_HEIGHT`), con el nodo 5.3.0.
 - [x] Documento [MAINNET-PROTOCOLO.md](MAINNET-PROTOCOLO.md) con la tabla.
       Cualquier cambio posterior va por altura, como en la testnet.
 
