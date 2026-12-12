@@ -216,9 +216,12 @@ pub fn proof_version_for(network: u8, height: u32) -> u32 {
 }
 
 /// The first block of the testnet whose coinbase may pay more than one
-/// address. `None` until the release that brings it fixes the height: a
-/// network upgrade at a height, like proof v4, never a new chain.
-pub const TESTNET_COINBASE_OUTPUTS_HEIGHT: Option<u32> = None;
+/// address: a network upgrade at a height, like proof v4, never a new chain.
+/// Fixed by node 5.3.0 (12/12/2026, testnet at block 22,007, about 726
+/// blocks a day): around 16/12/2026, after the release, so that seeds,
+/// explorer, ZSilent and exchanges update first. A node before 5.3.0 refuses
+/// a shared coinbase and stays behind from the first one.
+pub const TESTNET_COINBASE_OUTPUTS_HEIGHT: Option<u32> = Some(25_000);
 /// The same for regtest: low, so the tests rehearse the upgrade.
 pub const REGTEST_COINBASE_OUTPUTS_HEIGHT: u32 = 6;
 
