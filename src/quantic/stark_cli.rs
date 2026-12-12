@@ -707,7 +707,7 @@ One atom = 0.000001 ZKA. No public chain or wallet path is selected automaticall
                 if !flag(args, "--phrase-stdin") {
                     return Err("restore requires --phrase-stdin".into());
                 }
-                let phrase = secret_line("recovery phrase")?;
+                let phrase = super::stark::protocol::wallet::normalize_phrase(&secret_line("recovery phrase")?);
                 let mnemonic = Mnemonic::parse_in_normalized(Language::English, &phrase)
                     .map_err(|_| "invalid recovery phrase".to_string())?;
                 let entropy = Zeroizing::new(mnemonic.to_entropy());

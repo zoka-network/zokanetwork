@@ -243,6 +243,21 @@ impl ShortAddress {
     }
 }
 
+/// A recovery phrase as every Zoka wallet reads it before BIP-39: its words
+/// in lower case (a phone capitalizes the first one), one space apart, however
+/// they were typed or pasted. The node, ZSilent, ZKAPriv and the web wallet
+/// all go through here, so the same words restore the same wallet in each.
+pub fn normalize_phrase(phrase: &str) -> Zeroizing<String> {
+    let mut words = Zeroizing::new(String::with_capacity(phrase.len()));
+    for word in phrase.split_whitespace() {
+        if !words.is_empty() {
+            words.push(' ');
+        }
+        words.extend(word.chars().flat_map(char::to_lowercase));
+    }
+    words
+}
+
 pub struct Account {
     pub network: u8,
     /// Its place among the accounts of its seed: 0 is the main address,
@@ -735,6 +750,20 @@ pub fn encrypt_note(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Capitals, extra spaces, tabs and line breaks do not change a phrase.
+    #[test]
+    fn a_phrase_reads_the_same_however_it_is_typed() {
+        for typed in [
+            "abandon abandon art",
+            "Abandon abandon art",
+            "  abandon   abandon\tart\n",
+            "ABANDON\r\nABANDON ART",
+        ] {
+            assert_eq!(normalize_phrase(typed).as_str(), "abandon abandon art", "{typed:?}");
+        }
+        assert_eq!(normalize_phrase(" \n ").as_str(), "");
+    }
+
     #[test]
     fn recipient_sender_and_network_are_bound() {
         let alice = Account::from_seed(&[1; 32], 3, 0).unwrap();
