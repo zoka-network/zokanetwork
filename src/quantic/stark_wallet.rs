@@ -198,7 +198,8 @@ fn phrase_of(seed: &[u8; 32]) -> Result<Zeroizing<String>, String> {
 }
 
 fn seed_of(phrase: &str) -> Result<Zeroizing<[u8; 32]>, String> {
-    let mnemonic = Mnemonic::parse_in_normalized(Language::English, phrase.trim())
+    let phrase = super::stark::protocol::wallet::normalize_phrase(phrase);
+    let mnemonic = Mnemonic::parse_in_normalized(Language::English, &phrase)
         .map_err(|_| "invalid recovery phrase".to_string())?;
     let entropy = Zeroizing::new(mnemonic.to_entropy());
     let seed: [u8; 32] = entropy
@@ -610,8 +611,10 @@ fn resolve(text: &str, profile: Profile, api: &str) -> Result<(Address, Option<u
         Ok(integrated) => (integrated.short, Some(integrated.tag)),
         Err(_) => (
             ShortAddress::decode(text, profile.network).map_err(|_| {
+                // The same text for `--to` and the RPC's `transfer`
+                // (-32003): it says which network, not which flag.
                 format!(
-                    "--to is not a {} v2 address: full, short or integrated",
+                    "the destination is not a {} address: use a full, short or integrated address of this network",
                     profile.name
                 )
             })?,
@@ -1208,6 +1211,46 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The launch vectors (`docs/MAINNET-VECTORES.md`) from the phrase, as
+    /// ZSilent, the RPC and the CLI read it: typed with capitals, extra
+    /// spaces or line breaks it is the same wallet. The document lists the
+    /// very values of the table.
+    #[test]
+    fn the_mainnet_launch_vectors_from_the_phrase() {
+        use crate::quantic::stark::protocol::vectors::{zoka_id_code, MAINNET, TAGS};
+        let doc = include_str!("../../docs/MAINNET-VECTORES.md");
+        for vector in &MAINNET {
+            let mut first_capital = vector.phrase.to_string();
+            first_capital[..1].make_ascii_uppercase();
+            let typed = [
+                vector.phrase.to_string(),
+                first_capital,
+                vector.phrase.to_uppercase(),
+                format!("  {}\r\n", vector.phrase.replace(' ', "  \n")),
+            ];
+            for phrase in &typed {
+                assert_eq!(*seed_of(phrase).unwrap(), vector.entropy, "{phrase:?}");
+            }
+            let full = Account::from_seed(&vector.entropy, 1, 0).unwrap().address();
+            // What `quantic-pq-wallet` shows as the wallet's short address.
+            assert_eq!(short_of(&full.encode().unwrap(), Profile::MAINNET), vector.address);
+            let short = full.short_address().unwrap();
+            for value in [vector.phrase, vector.full_start, vector.full_sha256, vector.address, vector.id] {
+                assert!(doc.contains(value), "the document lacks {value}");
+            }
+            for (tag, (deposit, id)) in TAGS.iter().zip(vector.deposits) {
+                assert_eq!(IntegratedAddress::new(short, *tag).encode(), deposit);
+                assert_eq!(zoka_id_code(deposit, 1).as_deref(), Some(id));
+                assert!(doc.contains(deposit) && doc.contains(id), "the document lacks {deposit}");
+                assert!(doc.contains(&tag.to_string()), "the document lacks code {tag}");
+            }
+        }
+        // A phrase with a word missing or out of the list is refused.
+        let short = MAINNET[0].phrase.rsplit_once(' ').unwrap().0;
+        assert!(seed_of(short).is_err());
+        assert!(seed_of(&MAINNET[0].phrase.replace("art", "arts")).is_err());
     }
 
     fn base(dir: &Path) -> Vec<String> {

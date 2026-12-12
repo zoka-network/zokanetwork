@@ -46,12 +46,8 @@ fn supported(network: u8) -> bool {
 /// La semilla de 24 palabras BIP-39 en inglés: sus 256 bits de entropía, como
 /// en ZSilent y en ZKAPriv (`Account::from_seed(semilla, red, 0)`).
 fn seed_of(phrase: &str) -> Result<Zeroizing<[u8; 32]>, &'static str> {
-    let normalized = phrase
-        .trim()
-        .to_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    // The same cleaning as the node, ZSilent and ZKAPriv.
+    let normalized = zoka_pq_pool::wallet::normalize_phrase(phrase);
     let mnemonic = Mnemonic::parse_in_normalized(Language::English, &normalized)
         .map_err(|_| "those are not valid recovery words")?;
     let entropy = Zeroizing::new(mnemonic.to_entropy());
@@ -499,6 +495,33 @@ mod tests {
     // El vector de BIP-39 de 24 palabras con entropía 0x00...: la misma semilla
     // que usan ZSilent y ZKAPriv para esas palabras.
     const ZEROS: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+
+    /// Los vectores del lanzamiento (`docs/MAINNET-VECTORES.md`): la web lee
+    /// la frase como el nodo, ZSilent y ZKAPriv, y da las mismas direcciones,
+    /// los mismos códigos de depósito y el mismo Zoka ID.
+    #[test]
+    fn los_vectores_de_la_mainnet() {
+        use zoka_pq_pool::vectors::{MAINNET, TAGS};
+        for vector in &MAINNET {
+            for phrase in [
+                vector.phrase.to_string(),
+                vector.phrase.to_uppercase(),
+                format!(" {}\n", vector.phrase.replace(' ', "\t ")),
+            ] {
+                assert_eq!(*seed_of(&phrase).unwrap(), vector.entropy, "{phrase:?}");
+            }
+            let full = Account::from_seed(&vector.entropy, 1, 0).unwrap().address();
+            let text = full.encode().unwrap();
+            assert_eq!(short_of(&text, 1), vector.address);
+            assert_eq!(zoka_id_input_of(&text, 1), vector.address);
+            for (tag, (deposit, _)) in TAGS.iter().zip(vector.deposits) {
+                assert_eq!(address_kind(deposit, 1), "integrated");
+                assert_eq!(integrated_short(deposit, 1), vector.address);
+                assert_eq!(integrated_tag(deposit, 1), tag.to_string());
+                assert_eq!(zoka_id_input_of(deposit, 1), deposit);
+            }
+        }
+    }
 
     /// Una dirección más de la misma semilla: distinta de la principal, la
     /// misma que deriva cualquier otra billetera con esa frase, y el estado
