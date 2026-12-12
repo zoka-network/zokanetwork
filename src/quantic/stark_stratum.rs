@@ -11,7 +11,8 @@ use super::{
         self,
         protocol::{
             integrated::IntegratedAddress,
-            ledger::subsidy,
+            ledger::{coinbase_outputs_allowed, subsidy},
+            model::MAX_COINBASE_OUTPUTS,
             wallet::{Address, ShortAddress},
         },
     },
@@ -29,10 +30,18 @@ fn looks_like_v2_address(login: &str) -> bool {
         .any(|prefix| login.starts_with(prefix))
 }
 
+/// The payout key of every login when the node pays a fixed list
+/// (`--share-to`): one job for all its miners.
+const SHARED: &str = "share-to";
+
 pub struct StarkBackend {
     state: NodeState,
     /// Pays logins that are not addresses (worker names), as `--mine-to`.
     default_address: Option<Address>,
+    /// `--share-to`: every block found through this Stratum pays these
+    /// addresses (full, or short through the directory), split by weight,
+    /// whatever the login. Empty: each login pays itself.
+    shares: Vec<(String, u64)>,
 }
 
 impl StarkBackend {
@@ -49,7 +58,53 @@ impl StarkBackend {
         Ok(Self {
             state,
             default_address,
+            shares: vec![],
         })
+    }
+
+    /// A node that pays every block it mines to `shares` (address, weight),
+    /// as a pool pays its members in the block itself. Before the chain's
+    /// coinbase upgrade a block pays one address: the first takes it all.
+    /// A short address is looked up when a block is built, so the directory
+    /// may learn it after the node starts.
+    pub fn with_shares(mut self, shares: Vec<(String, u64)>) -> Result<Self, String> {
+        let profile = self.state.profile;
+        if shares.len() > MAX_COINBASE_OUTPUTS {
+            return Err(format!("--share-to takes at most {MAX_COINBASE_OUTPUTS} addresses"));
+        }
+        for (text, weight) in &shares {
+            if *weight == 0 {
+                return Err(format!("--share-to {text}: a weight is at least 1"));
+            }
+            if Address::decode(text, profile.network).is_err()
+                && ShortAddress::decode(text, profile.network).is_err()
+            {
+                return Err(format!(
+                    "--share-to {text} is not a full or short {} address (a deposit address \
+                     with a customer code does not work: a block reward carries no memo)",
+                    profile.name
+                ));
+            }
+        }
+        self.shares = shares;
+        Ok(self)
+    }
+
+    /// A full address, or the one this node's directory has for a short one.
+    fn resolve(&self, text: &str) -> Result<Address, String> {
+        let network = self.state.profile.network;
+        if let Ok(address) = Address::decode(text, network) {
+            return Ok(address);
+        }
+        let short = ShortAddress::decode(text, network).map_err(|e| e.to_string())?;
+        match stark_directory::lookup(&self.state.storage, &short) {
+            Ok(Some((full, _))) => Ok(full),
+            Ok(None) => Err(format!(
+                "this node does not know the short address {text}: publish the \
+                 wallet's address on it, or log in with the full v2 address"
+            )),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     /// Wait for a crypto worker slot. Callers are blocking threads.
@@ -69,21 +124,19 @@ impl Backend for StarkBackend {
     }
 
     fn payout_for(&self, login: &str) -> Result<String, String> {
+        // The node's operator chose who is paid (--share-to): every login,
+        // a worker name or an address, mines the same shared block.
+        if !self.shares.is_empty() {
+            return Ok(SHARED.to_string());
+        }
         let login = login.trim();
         let profile = self.state.profile;
         if let Ok(address) = Address::decode(login, profile.network) {
             return address.encode().map_err(|e| e.to_string());
         }
         // A short address pays its full one, if this node's directory has it.
-        if let Ok(short) = ShortAddress::decode(login, profile.network) {
-            return match stark_directory::lookup(&self.state.storage, &short) {
-                Ok(Some((full, _))) => full.encode().map_err(|e| e.to_string()),
-                Ok(None) => Err(format!(
-                    "this node does not know the short address {login}: publish the \
-                     wallet's address on it, or log in with the full v2 address"
-                )),
-                Err(error) => Err(error.to_string()),
-            };
+        if ShortAddress::decode(login, profile.network).is_ok() {
+            return self.resolve(login)?.encode().map_err(|e| e.to_string());
         }
         // A deposit address of an exchange: its customer code would be lost,
         // because a block reward carries no memo.
@@ -122,7 +175,17 @@ impl Backend for StarkBackend {
 
     fn template(&self, payout: &str) -> Result<(Block, u64), String> {
         let profile = self.state.profile;
-        let to = Address::decode(payout, profile.network).map_err(|e| e.to_string())?;
+        let mut pays = if payout == SHARED && !self.shares.is_empty() {
+            self.shares
+                .iter()
+                .map(|(text, weight)| Ok((self.resolve(text)?, *weight)))
+                .collect::<Result<Vec<_>, String>>()?
+        } else {
+            vec![(
+                Address::decode(payout, profile.network).map_err(|e| e.to_string())?,
+                1,
+            )]
+        };
         let _permit = self.permit()?;
         let (parent, transactions) = {
             let _gate = self.state.gate.lock().map_err(|_| "node gate poisoned")?;
@@ -138,13 +201,19 @@ impl Backend for StarkBackend {
             .iter()
             .try_fold(0u64, |sum, tx| sum.checked_add(tx.statement.fee))
             .ok_or("fee overflow")?;
+        // Before the coinbase upgrade (and for block 1, the premine) a block
+        // pays one address: the first share takes it all.
+        let next = u32::try_from(parent.header.block_height.saturating_add(1)).map_err(|e| e.to_string())?;
+        if pays.len() > coinbase_outputs_allowed(profile.network, next) {
+            pays.truncate(1);
+        }
         // As with the built-in miner, a block arriving meanwhile only makes
         // this template stale; it is still valid on its parent.
-        let block = stark::template(
+        let block = stark::template_paying(
             &self.state.storage,
             profile,
             &parent,
-            &to,
+            &pays,
             transactions,
             super::now_secs(),
         )?;
@@ -232,6 +301,75 @@ mod tests {
             .store(&backend.state.storage, 3, &record)
             .unwrap();
         assert_eq!(backend.payout_for(&short).unwrap(), encoded);
+    }
+
+    /// `--share-to`: every login mines one shared block. Before the coinbase
+    /// upgrade the first address takes the whole reward; from it on the
+    /// reward is split by weight, a short address once the directory knows
+    /// it, and the blocks are valid on the chain.
+    #[test]
+    fn share_to_pays_its_list_from_the_coinbase_upgrade_on() {
+        use crate::{quantic::stark::protocol::ledger::{REGTEST_COINBASE_OUTPUTS_HEIGHT, ATOMS}, state::chain::apply_block};
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        let bob = Account::from_seed(&[53; 32], 3, 0).unwrap();
+        let carol = Account::from_seed(&[54; 32], 3, 0).unwrap();
+        let stranger = Account::from_seed(&[55; 32], 3, 0).unwrap();
+        let backend = |shares: Vec<(String, u64)>| {
+            StarkBackend::new(state.clone(), None).and_then(|b| b.with_shares(shares))
+        };
+        let bob_full = bob.address().encode().unwrap();
+        let carol_short = carol.address().short().unwrap();
+        // Weights of at least 1, addresses of this chain, at most 64.
+        assert!(backend(vec![(bob_full.clone(), 0)]).is_err());
+        let testnet = Account::from_seed(&[53; 32], 2, 0).unwrap().address().short().unwrap();
+        assert!(backend(vec![(testnet, 1)]).is_err());
+        assert!(backend(vec![(bob_full.clone(), 1); 65]).is_err());
+        let backend = backend(vec![(bob_full.clone(), 3), (carol_short.clone(), 1)]).unwrap();
+
+        // Any login, a worker name or someone else's address, mines for the list.
+        let stranger_full = stranger.address().encode().unwrap();
+        for login in ["rig-01", stranger_full.as_str()] {
+            assert_eq!(backend.payout_for(login).unwrap(), SHARED);
+        }
+        // Carol's short address needs the directory.
+        let err = backend.template(SHARED).err().unwrap();
+        assert!(err.contains("does not know the short address"), "{err}");
+        let record = stark_directory::AddressRecord::new(&carol.address()).unwrap();
+        state.directory.store(&state.storage, 3, &record).unwrap();
+
+        let mine = |backend: &StarkBackend| {
+            let (mut block, reward) = backend.template(SHARED).unwrap();
+            let parent = state.tip().unwrap();
+            let target =
+                crate::quantic::compact_target_for_child(&state.storage, P.chain_id, &parent).unwrap();
+            crate::quantic::solve_pow(P.chain_id, &mut block, target).unwrap();
+            apply_block(&state.storage, P.chain_id, &block).unwrap();
+            let values: Vec<u64> = stark::decode(&block).unwrap()[0]
+                .openings
+                .iter()
+                .map(|opening| opening.value)
+                .collect();
+            (block, reward, values)
+        };
+        let upgrade = u64::from(REGTEST_COINBASE_OUTPUTS_HEIGHT);
+        while state.tip().map_or(0, |tip| tip.header.block_height) + 1 < upgrade {
+            let (block, _, values) = mine(&backend);
+            let height = block.header.block_height;
+            let expected = if height == 1 { PREMINE } else { 12 * ATOMS };
+            assert_eq!(values, vec![expected], "block {height} pays bob alone");
+        }
+        let (block, reward, values) = mine(&backend);
+        assert_eq!(block.header.block_height, upgrade);
+        assert_eq!((reward, values), (12 * ATOMS, vec![9 * ATOMS, 3 * ATOMS]));
+        let cb = stark::decode(&block).unwrap().remove(0);
+        let (note, _) = carol
+            .receive(cb.statement.commitments[1], &cb.envelopes[1])
+            .unwrap();
+        assert_eq!(note.value, 3 * ATOMS);
+        assert!(stranger
+            .receive(cb.statement.commitments[0], &cb.envelopes[0])
+            .is_err());
     }
 
     async fn call(
