@@ -515,13 +515,27 @@ pub const QUANTIC_PQ_REGTEST_V2_CHAIN_ID: &str = "zoka-quantic-regtest-v2";
 
 /// La mainnet de Zoka Quantic (`docs/HOJA-MAINNET.md`): el protocolo de la
 /// testnet v3, con la prueba v4 desde su primer bloque, la red 1 del pool
-/// (direcciones `zq2…`, integradas `zqi2…`) y RandomX. No se reinicia nunca,
-/// así que su id no lleva número de versión.
+/// (direcciones `ZQ…` de 63 caracteres y completas `ZQKEY…`) y RandomX. No se
+/// reinicia nunca, así que su id no lleva número de versión.
 pub const QUANTIC_PQ_MAINNET_CHAIN_ID: &str = "zoka-quantic-mainnet";
 /// Su bloque 1, con el premine, lo crea `zoka quantic-pq-node genesis`
 /// (`docs/MAINNET-GENESIS.md`), y su hash se fija acá. Mientras sea `None` la mainnet está «antes del génesis»: el nodo
 /// no la sirve sin `--pre-genesis`.
 pub const QUANTIC_PQ_MAINNET_GENESIS: Option<&str> = None;
+/// La hora de apertura de la mainnet (segundos Unix). Se fija junto con el
+/// génesis (`scripts/mainnet-genesis.py`) y es regla de consenso: ningún
+/// bloque después del génesis puede tener una hora anterior.
+///
+/// La razón: la ASERT de la mainnet se ancla en la hora del bloque 2, y esa
+/// hora la elige quien lo mina. Si el génesis se crea días antes de abrir, un
+/// bloque 2 fechado justo después del génesis haría que la red figurara días
+/// atrasada y saldrían miles de bloques a la dificultad mínima. Con la hora de
+/// apertura nadie puede fecharlo antes, y como un bloque no puede adelantarse
+/// más de 2 h al reloj, tampoco se puede minar antes de esas 2 h.
+pub const QUANTIC_PQ_MAINNET_OPENING: Option<u64> = None;
+/// La variable que da la hora de apertura en un ensayo de la mainnet, solo
+/// mientras el génesis no está fijo en el binario (como las de la autoridad).
+pub const MAINNET_OPENING_ENV: &str = "ZOKA_MAINNET_OPENING";
 
 /// El byte de red del pool STARK (`zoka-pq-pool`) de una cadena v2.
 pub fn stark_pool_network(chain_id: &str) -> Option<u8> {
