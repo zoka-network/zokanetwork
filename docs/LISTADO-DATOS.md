@@ -38,7 +38,7 @@ Circulating supply:  Mined coins, without the premine (reported separately as th
 Supply endpoints:    <mainnet API>/supply/total        issued so far, in ZOKA, plain text
                      <mainnet API>/supply/circulating  issued without the premine
                      <mainnet API>/supply/max          23000000
-Mainnet launch:      Target Q4 2027, after an external security review
+Mainnet launch:      February 2027 (exact date announced a week before)
 Website:             https://zoka.network
 Explorer:            <mainnet explorer>  (testnet: https://zokascan.cc)
 Whitepaper:          https://zoka.network/ZOKA_Quantic_Whitepaper.pdf
@@ -61,9 +61,9 @@ Antes de mandarla:
 ## Mensaje para Blockspot (en inglés)
 
 Lo que dice, en castellano: que listan «Zoka Quantic (ZKA)»; que ZKA es la
-moneda de la testnet y no tiene valor; que la mainnet sale con la moneda ZOKA,
-con fecha objetivo en el cuarto trimestre de 2027 y después de una revisión
-externa; que cuando salga les mandamos el ticker, el suministro, el
+moneda de la testnet y no tiene valor; que la mainnet sale con la moneda ZOKA
+en febrero de 2027, con la fecha exacta anunciada una semana antes; que cuando
+salga les mandamos el ticker, el suministro, el
 explorador y las direcciones del API; y pide que, mientras tanto, la ficha
 diga que es la testnet.
 
@@ -75,8 +75,8 @@ Hello Blockspot team,
 You list Zoka Quantic as "Zoka Quantic (ZKA)". Thank you for including us.
 
 ZKA is the coin of our testnet, and testnet coins have no value. The mainnet
-will launch with its own coin, ZOKA, from a new genesis. The target is Q4 2027,
-after an external security review.
+will launch with its own coin, ZOKA, from a new genesis in February 2027. We
+will announce the exact date a week before.
 
 When the mainnet launches we will send you its ticker, supply figures, explorer
 and API endpoints (total, circulating and max supply). Until then, could the

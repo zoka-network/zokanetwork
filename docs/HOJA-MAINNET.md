@@ -8,14 +8,111 @@ tacha al terminarlo, con su commit.
 sea crear el génesis, publicar y encender. Eso abarca el código, las apps, los
 servidores, las claves, el kit para exchanges y la documentación.
 
-**Lo que no depende de nosotros:** la regla del usuario es que la mainnet sale
-solo si pasa una revisión externa (objetivo: Q4 2027). Todo lo demás se puede
-dejar listo antes. La revisión no se reemplaza con pruebas propias, y a los
-usuarios no se les promete una cantidad de bits de seguridad ni un nivel del
-NIST.
+**La fecha:** la mainnet sale en **febrero de 2027** (decidido el 12/12). La
+revisión la hacen el equipo y los usuarios: pruebas propias, la testnet
+abierta, el código público y el programa de recompensas. El camino está en
+[el mapa](#mapa-al-lanzamiento-febrero-de-2027). Los textos dicen lo que la
+red hace, sin cifras de bits de seguridad ni niveles del NIST.
 
 Las claves privadas y las frases **nunca** van a este repositorio ni a ningún
 documento: solo sus partes públicas.
+
+## Mapa al lanzamiento (febrero de 2027)
+
+Aprobado el 12/12. Va en la rama `mainnet-febrero`, con un commit por paso.
+Lo que sale para afuera (releases, `main`, servidores, sitios) se marca
+**[publica]** y pide el OK del usuario en el momento. El detalle de cada cosa
+está en las etapas, más abajo.
+
+### Fase 1 (12 al 19/12): revisión interna y arreglos antes del génesis
+
+- [x] **1c. Hora de apertura** (decisión del 12/12):
+  - `economics::QUANTIC_PQ_MAINNET_OPENING` se fija junto con el hash
+    (`scripts/mainnet-genesis.py --opening`);
+  - ningún bloque después del génesis puede tener una hora anterior;
+  - el bloque 2 ya no se puede fechar hacia atrás para arrancar con bloques
+    baratos;
+  - en los ensayos, la hora va en `ZOKA_MAINNET_OPENING`, que vale solo antes
+    del génesis.
+- [x] **1d.** El texto del error `-32003` del RPC.
+- [x] **1a. Direcciones** (12/12):
+  - vectores fijos de frase → `ZQKEY…` → `ZQ…` → direcciones de depósito →
+    Zoka ID ([MAINNET-VECTORES.md](MAINNET-VECTORES.md)), probados en
+    `zoka-pq-pool`, el nodo y el WASM de la web;
+  - la misma limpieza de la frase en el nodo, la línea de comandos, ZKAPriv y
+    la web (`normalize_phrase`). Antes, una frase con la primera palabra en
+    mayúscula, como la escribe el teclado del teléfono, solo andaba en la
+    web.
+- [x] **1b. Consenso de minería con pruebas** (12/12):
+  - ASERT y semilla de RandomX: la semilla de la mainnet es distinta de la de
+    la testnet en cualquier altura;
+  - reglas del coinbase en el ledger real de la mainnet
+    (`the_mainnet_ledger_from_the_premine_on`):
+    - premine de una sola salida, gastable en el bloque 2;
+    - bloque 2 que les paga a dos mineros con la suma exacta;
+    - maduración de 60 bloques;
+  - elección de cadena y checkpoints, horas y hash del génesis;
+  - compuertas de antes del génesis y redes separadas.
+
+  La batería completa (`quantic::`, `state::`, `checkpoint_authority::` y
+  `mining::`) pasa: 342 pruebas, 0 fallas. Se saltean 3 marcadas a mano, que
+  piden Tor o los archivos de la prueba en WebAssembly.
+
+### Fase 2 (22 al 26/12): nodo 5.3.0 para la testnet [publica]
+
+- [ ] Junta `coinbase-varias-salidas`, la fase 1 y `ZOKA_PRE_GENESIS`.
+- [ ] `TESTNET_COINBASE_OUTPUTS_HEIGHT` unos 5 días después de la release.
+- [ ] Firmada y publicada como la 5.2.0, en los VPS, el explorador, la PC,
+      ZSilent Testnet y el nodo de Bitnex.
+- [ ] En esa altura, un coinbase que les paga a varias direcciones. Después
+      la testnet anda al menos 4 semanas antes del génesis.
+
+### Fase 3 (27/12 al 9/1): ensayo general 2 en la PC
+
+- [ ] El bloque 2 con hora vieja se rechaza, y la apertura normal anda.
+- [ ] Coinbase de varias salidas que maduran y se gastan.
+- [ ] La misma frase da la misma `ZQ…` en ZSilent, la web, la CLI y el RPC.
+- [ ] Bitnex como ensayo de listado (en una rama local de Bitnex).
+- [ ] Fallas:
+  - una semilla caída;
+  - una y dos autoridades caídas;
+  - rotación de clave por altura;
+  - recuperación desde un respaldo.
+- [ ] Dificultad inicial fijada con el hashrate de la testnet.
+
+### Fase 4 (5 al 20/1): servidores y claves
+
+- [ ] Un nodo de la mainnet en cada VPS de hoy, al lado del de la testnet,
+      con servicio, puertos y carpeta propios. Antes se mide la memoria y el
+      disco.
+- [ ] Ceremonia de 2 de 3 (PC + VPS 1 + VPS 2) con claves nuevas, y la
+      billetera del premine creada sin conexión.
+- [ ] API, explorador y billetera web de la mainnet, y la mainnet en las
+      alertas.
+
+### Fase 5 (20 al 31/1): apps, textos y ensayo 3 en los VPS
+
+- [ ] Ensayo 3 sobre los VPS con las claves de la ceremonia.
+- [ ] Apps de la mainnet con esas claves. El APK se prueba en el teléfono de
+      32 bits.
+- [ ] Textos [publica]: sin la condición de la revisión externa en
+      `SECURITY.md`, `EXTERNAL-REVIEW.md`, la hoja de ruta de zoka.network
+      (pasa a febrero de 2027), los papers y el anuncio.
+- [ ] Montos del programa de recompensas (se deciden en enero) y papers 3.0.
+
+### Fase 6 (T−7, primera semana de febrero)
+
+- [ ] Código congelado; binarios, MSI y APK probados contra el ensayo 3.
+- [ ] Anuncio escrito y aprobado; aviso a SafeTrade y a Blockspot (lo manda
+      el usuario).
+- [ ] El usuario elige el día cuando el ensayo 3 sale sin fallas.
+
+### Fase 7 (día L) [publica]
+
+- [ ] Génesis, hash y hora de apertura fijados, compilar, firmar y publicar,
+      semillas y autoridad, sitios y anuncio
+      ([MAINNET-GENESIS.md](MAINNET-GENESIS.md)).
+- [ ] Controles a T+1 h y T+24 h.
 
 ## Dónde estamos
 
@@ -38,8 +135,9 @@ documento: solo sus partes públicas.
 - **Releases firmadas** (clave `61c2afa5…`) y `zoka release verify`.
 - **Revisiones propias:** fuzzing (6 objetivos), barrido del circuito y
   `cargo audit`.
-- **Documentos:** `SECURITY.md` y el alcance para la revisión externa
-  ([EXTERNAL-REVIEW.md](EXTERNAL-REVIEW.md)).
+- **Documentos:** `SECURITY.md` y [EXTERNAL-REVIEW.md](EXTERNAL-REVIEW.md),
+  que en la fase 5 pasa a ser la guía de la revisión del equipo y de los
+  usuarios.
 - **Direcciones y moneda de la mainnet (9/12):** una sola forma pública `ZQ…`
   de 63 caracteres con el código de cliente adentro (0 = la billetera), la
   completa `ZQKEY…`, Zoka ID con el código incluido y la moneda **ZOKA** (la
@@ -117,16 +215,27 @@ Cada una dice qué etapa frena. La recomendación va primero.
 - **Ingreso de los mineros al terminar la emisión:** queda como decisión
   pendiente (D9).
 
+**Respuestas del usuario del 12/12:**
+
+- **Fecha:** la mainnet sale en febrero de 2027, con el mapa de arriba.
+- **Revisión:** la hacen el equipo y los usuarios. Se saca la condición de
+  la revisión externa de los planes y de los textos, junto con los avisos
+  que la mencionan. Los textos dicen lo que la red hace.
+- **D2:** el ancla en el bloque 2 más una hora de apertura fija en el
+  binario. Ningún bloque después del génesis puede tener una hora anterior.
+- **D4:** los dos VPS de hoy. La mainnet corre al lado de la testnet, con
+  servicios, puertos y carpetas propios.
+
 | # | Decisión | Recomendación | Frena |
 | --- | --- | --- | --- |
 | D1 | **Economía de la mainnet** | **Decidida el 10/12:** igual que la testnet | — |
-| D2 | **Arranque de la dificultad.** La ASERT se ancla en la hora del génesis: cada hora entre el bloque 1 y la apertura son unos 30 bloques baratos para el primero que mine | Anclarla en el primer bloque después del génesis (es consenso, pero antes del génesis no cuesta nada) y ensayarlo en la etapa 2 | 1 |
+| D2 | **Arranque de la dificultad.** La ASERT se anclaba en la hora del génesis: cada hora entre el bloque 1 y la apertura eran unos 30 bloques baratos para el primero que minara | **Decidida:** ancla en el bloque 2 (8/12) y hora de apertura fija en el binario (12/12), así el bloque 2 no se puede fechar hacia atrás | — |
 | D3 | **Apps por red** | **Decidida el 10/12:** una app por red, con la red fija al compilar | — |
-| D4 | **Servidores de la mainnet:** los dos VPS de hoy (4 CPU, 7 GB, más de 70 GB libres: alcanza) o dos VPS nuevos | Dos VPS nuevos solo para la mainnet. El VPS 2 compila y corre fuzzing, y una clave de autoridad de la mainnet no debería vivir en una máquina de compilación | 4 |
+| D4 | **Servidores de la mainnet:** los dos VPS de hoy (4 CPU, 7 GB, más de 70 GB libres) o dos VPS nuevos | **Decidida el 12/12:** los dos VPS de hoy, con la mainnet al lado de la testnet | — |
 | D5 | **Custodia de las claves:** autoridad de 2 de 3 (PC + 2 VPS, como en la testnet) y billetera del premine | Mismo esquema de 2 de 3 con claves nuevas, y una billetera del premine creada sin conexión, con la frase solo en papel; al génesis le alcanza su dirección | 4 |
-| D6 | **Revisión externa y recompensas:** quién la hace, presupuesto, y montos del programa de recompensas que promete `SECURITY.md` | Pedir presupuestos ya, con [EXTERNAL-REVIEW.md](EXTERNAL-REVIEW.md) actualizado. Es lo que más tarda y no depende del código | 5 |
+| D6 | **Revisión y recompensas** | **Decidida el 12/12:** la revisión es del equipo y de los usuarios. Quedan los montos del programa de recompensas de `SECURITY.md`, que se deciden en enero | 5 |
 | D7 | **Asesoramiento legal y fiscal** del premine y del listado | Hacerlo en paralelo; no frena lo técnico | 7 |
-| D8 | **Día de lanzamiento** | Cuando pase la revisión externa y el ensayo de la etapa 2 salga limpio | 7 |
+| D8 | **Día de lanzamiento** | En febrero de 2027. El usuario elige el día cuando el ensayo 3 (fase 5) sale sin fallas | 7 |
 | D9 | **Los mineros cuando termina la emisión** (unos 7,4 años después del génesis): cobran solo las comisiones, que son fijas, así que como mucho unos 0,013 ZOKA por bloque con 16 pagos. La página de tokenomics promete suministro fijo, sin emisión de cola | Decidirlo junto con la economía de la mainnet. Hay tiempo: se puede cambiar por altura (comisiones o capacidad), pero cuanto antes se diga, mejor | — |
 
 ## Etapas
@@ -408,22 +517,20 @@ En todas, para la mainnet (decidido el 9/12):
   - actualizar por altura;
   - qué hacer si la autoridad se frena con exchanges esperando.
 
-### Etapa 5: revisión externa (pide D6; no la hacemos nosotros)
+### Etapa 5: revisión del equipo y de los usuarios (decidida el 12/12)
 
 - [x] Actualizar [EXTERNAL-REVIEW.md](EXTERNAL-REVIEW.md): 5.1.6, un
       checkpoint por bloque y el perfil de la mainnet (10/12, con la 5.2.0
       y el coinbase de varias salidas).
-- [ ] Contratar la revisión. El alcance mínimo es:
-  - el circuito y su solidez, clásica y frente a un adversario cuántico;
+- [ ] La revisión interna de la fase 1, con pruebas:
+  - el circuito;
   - el consenso y los checkpoints;
   - las envolturas X-Wing y las claves de vista;
   - la billetera liviana.
 - [ ] Abrir el programa de recompensas antes de la mainnet, como promete
-      `SECURITY.md`.
-- [ ] Corregir lo que encuentren, en la testnet por altura, y pedir la
-      verificación de las correcciones.
-- [ ] La testnet v3 andando sin problemas durante la revisión: es la otra
-      condición del 21/10.
+      `SECURITY.md` (montos en enero).
+- [ ] Corregir lo que aparezca, en la testnet por altura.
+- [ ] La testnet v3 andando sin problemas hasta el génesis.
 
 ### Etapa 6: exchanges y listado
 
@@ -476,10 +583,10 @@ En todas, para la mainnet (decidido el 9/12):
       (decidido el 8/12). Hecho el 10/12: secciones 8 y 9 de
       [EXCHANGE-INTEGRATION.md](EXCHANGE-INTEGRATION.md) y
       [exchange-examples/](exchange-examples/), probados en el ensayo.
-- [ ] Para la próxima versión del nodo (solo textos, sin consenso): el RPC
-      contesta `-32003` con «--to is not a mainnet v2 address», un texto de
-      la línea de comandos. Tendría que decir que el destino no es una
-      dirección de la mainnet.
+- [x] Para la próxima versión del nodo (solo textos, sin consenso): el RPC
+      contestaba `-32003` con «--to is not a mainnet v2 address», un texto de
+      la línea de comandos. Desde el 12/12 dice «the destination is not a
+      mainnet address» (rama `mainnet-febrero`, sale en la 5.3.0).
 
 ### Etapa 7: el día del lanzamiento (pide todo lo anterior, D7 y D8)
 
@@ -487,20 +594,19 @@ En todas, para la mainnet (decidido el 9/12):
       el hash del génesis; anuncio escrito y aprobado.
 - [ ] **T−0:**
   1. minar el bloque 1 con el premine a la dirección fría;
-  2. fijar su hash y compilar;
+  2. fijar su hash y la hora de apertura, y compilar;
   3. firmar las sumas;
   4. publicar las releases;
   5. encender las semillas y la autoridad;
   6. desplegar los sitios;
   7. enviar el anuncio.
 
-  Ese tiempo es la ventana que cubre D2.
+  La red abre a la hora fijada: antes, nadie puede minar el bloque 2 (D2).
 - [ ] **T+1 h:** checkpoints de a uno por bloque, pares externos conectados,
       primeros pagos y explorador al día.
 - [ ] **El anuncio dice de frente:**
   - el premine y su destino;
-  - que los checkpoints son del equipo y el criterio para retirarlos;
-  - que no hay cifras de seguridad prometidas.
+  - que los checkpoints son del equipo y el criterio para retirarlos.
 
 ### Después del lanzamiento
 
@@ -517,10 +623,6 @@ En todas, para la mainnet (decidido el 9/12):
   web (`zoka-pq-wallet-wasm`) como paquete. Va fuera de la cadena, así que no
   pide ninguna actualización de red.
 
-## Orden sugerido
+## Orden
 
-1. Ya mismo, sin esperar nada: **D6** (pedir presupuestos de la revisión,
-   que es lo más lento) y la **etapa 0**.
-2. Con **D1 y D2:** la **etapa 1**, y enseguida el **ensayo (etapa 2)**.
-3. Con **D3, D4 y D5:** las **etapas 3 y 4**, en paralelo.
-4. Con el informe de la revisión: correcciones, **etapa 6** y **etapa 7**.
+El de [el mapa](#mapa-al-lanzamiento-febrero-de-2027), con sus fechas.
