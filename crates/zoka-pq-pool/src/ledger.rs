@@ -763,6 +763,115 @@ mod tests {
         ledger.apply(&reward, &[payment]).unwrap();
     }
 
+    /// The mainnet's ledger from its premine on, as it will run on launch
+    /// day: block 1 pays the premine to one address and carries nothing
+    /// else; the premine is spendable in block 2; from block 2 a coinbase
+    /// may pay several miners, exactly the subsidy plus the fees; and every
+    /// share joins the tree 60 blocks later. A refused block changes nothing.
+    #[test]
+    fn the_mainnet_ledger_from_the_premine_on() {
+        use crate::{
+            model::Input,
+            transaction::{self, Payment},
+            wallet::Account,
+        };
+        const MAINNET: u8 = 1;
+        let cold = Account::from_seed(&[11; 32], MAINNET, 0).unwrap();
+        let miner_a = Account::from_seed(&[12; 32], MAINNET, 0).unwrap();
+        let miner_b = Account::from_seed(&[13; 32], MAINNET, 0).unwrap();
+        assert_eq!(maturity(MAINNET), 60);
+        assert_eq!((subsidy(1), subsidy(2)), (PREMINE, 12 * ATOMS));
+        assert_eq!(coinbase_outputs_allowed(MAINNET, 2), crate::model::MAX_COINBASE_OUTPUTS);
+        let mut ledger = Ledger::new(MAINNET).unwrap();
+        let unchanged = |ledger: &Ledger, before: &[u8]| {
+            assert_eq!(postcard::to_allocvec(ledger).unwrap(), before);
+        };
+
+        // Block 1: the premine to one address, not shared.
+        let before = postcard::to_allocvec(&ledger).unwrap();
+        let shared_premine = transaction::coinbase_paying(
+            &[
+                Payment::new(cold.address(), PREMINE - ATOMS),
+                Payment::new(miner_a.address(), ATOMS),
+            ],
+            1,
+        )
+        .unwrap();
+        assert!(matches!(
+            ledger.apply(&shared_premine, &[]),
+            Err(Error::Ledger("coinbase outputs"))
+        ));
+        let more = transaction::coinbase(&cold.address(), PREMINE + 1, 1).unwrap();
+        assert!(matches!(ledger.apply(&more, &[]), Err(Error::Ledger("coinbase reward"))));
+        unchanged(&ledger, &before);
+        let genesis = transaction::coinbase(&cold.address(), PREMINE, 1).unwrap();
+        ledger.apply(&genesis, &[]).unwrap();
+        // The premine is in the tree at once.
+        assert_eq!((ledger.issued, ledger.tree.len()), (PREMINE, 1));
+
+        // Block 2 spends from the premine and pays two miners.
+        let (note, _) = cold.receive(cm_of(&genesis, 0), &genesis.envelopes[0]).unwrap();
+        let fee = conventional_fee(1, 2);
+        let payment = transaction::transfer(
+            &cold,
+            ledger.tree.root(),
+            vec![Input {
+                key: cold.spend.clone(),
+                note,
+                path: ledger.tree.path(0).unwrap(),
+            }],
+            vec![
+                Payment::new(miner_a.address(), ATOMS),
+                Payment::new(cold.address(), PREMINE - ATOMS - fee),
+            ],
+            fee,
+            proof_version_for(MAINNET, 2),
+        )
+        .unwrap();
+        let reward = |extra: u64| {
+            transaction::coinbase_paying(
+                &[
+                    Payment::new(miner_a.address(), 9 * ATOMS),
+                    Payment::new(miner_b.address(), 3 * ATOMS + extra),
+                ],
+                2,
+            )
+            .unwrap()
+        };
+        // The shares add up to the subsidy plus the fees, not a unit more
+        // or less.
+        let before = postcard::to_allocvec(&ledger).unwrap();
+        for wrong in [reward(0), reward(fee + 1)] {
+            assert!(matches!(
+                ledger.apply(&wrong, std::slice::from_ref(&payment)),
+                Err(Error::Ledger("coinbase reward"))
+            ));
+            unchanged(&ledger, &before);
+        }
+        let block2 = reward(fee);
+        ledger.apply(&block2, &[payment]).unwrap();
+        assert_eq!(ledger.issued, PREMINE + 12 * ATOMS);
+        // The payment's two outputs are in the tree; the shares are not.
+        assert_eq!(ledger.tree.len(), 3);
+
+        // The shares wait 60 blocks: block 62 adds them.
+        let position = |ledger: &Ledger, cm: Digest| {
+            (0..ledger.tree.len() as u32).find(|&i| ledger.tree.commitment(i) == Some(cm))
+        };
+        while ledger.height < 2 + maturity(MAINNET) {
+            let next = ledger.height + 1;
+            assert_eq!(position(&ledger, cm_of(&block2, 0)), None, "matured before block {next}");
+            let cb = transaction::coinbase(&miner_b.address(), subsidy(next), next).unwrap();
+            ledger.apply(&cb, &[]).unwrap();
+        }
+        let first = position(&ledger, cm_of(&block2, 0)).expect("the first share matured");
+        assert_eq!(position(&ledger, cm_of(&block2, 1)), Some(first + 1));
+        let (share, _) = miner_b.receive(cm_of(&block2, 1), &block2.envelopes[1]).unwrap();
+        assert_eq!(share.value, 3 * ATOMS + fee);
+        // Blocks 2 to 62: 61 subsidies of 12 ZOKA.
+        assert_eq!(ledger.issued, PREMINE + 61 * 12 * ATOMS);
+    }
+
     fn cm_of(tx: &Transaction, index: usize) -> Digest {
         tx.statement.commitments[index]
     }
