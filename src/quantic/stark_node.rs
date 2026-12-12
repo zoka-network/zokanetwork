@@ -90,7 +90,7 @@ impl Options {
                 return Err(format!("invalid option {name}"));
             }
             let values = result.0.entry(name.to_owned()).or_default();
-            if name != "--peer" && !values.is_empty() {
+            if !["--peer", "--share-to"].contains(&name) && !values.is_empty() {
                 return Err(format!("duplicate option {name}"));
             }
             values.push(value.to_owned());
@@ -108,6 +108,27 @@ impl Options {
     }
     fn peers(&self) -> &[String] {
         self.0.get("--peer").map(Vec::as_slice).unwrap_or(&[])
+    }
+    /// `--share-to ADDRESS[:WEIGHT]`, repeated or comma-separated: who the
+    /// node's Stratum pays every block to, and in what proportion (weight 1
+    /// when left out).
+    fn shares(&self) -> Result<Vec<(String, u64)>, String> {
+        let mut shares = vec![];
+        for value in self.0.get("--share-to").map(Vec::as_slice).unwrap_or(&[]) {
+            for item in value.split(',').map(str::trim).filter(|item| !item.is_empty()) {
+                let (address, weight) = match item.rsplit_once(':') {
+                    Some((address, weight)) => (
+                        address,
+                        weight
+                            .parse::<u64>()
+                            .map_err(|_| format!("--share-to {item}: the weight is a whole number"))?,
+                    ),
+                    None => (item, 1),
+                };
+                shares.push((address.trim().to_string(), weight));
+            }
+        }
+        Ok(shares)
     }
     fn network(&self) -> Result<Option<Profile>, String> {
         self.get("--network").map(Profile::named).transpose()
@@ -1358,6 +1379,15 @@ async fn serve(options: Options) -> Result<(), String> {
         .get("--stratum")
         .map(|v| v.parse().map_err(err))
         .transpose()?;
+    let shares = options.shares()?;
+    if !shares.is_empty() {
+        if stratum.is_none() {
+            return Err("--share-to pays the blocks of this node's Stratum: add --stratum HOST:PORT".into());
+        }
+        if miner.is_some() {
+            return Err("--share-to pays every block to its list, whatever the login: leave out --mine-to".into());
+        }
+    }
     // RandomX chains are mined by XMRig through the Stratum; there --mine-to
     // only pays logins that are not addresses. The built-in CPU miner, which
     // solves one template to the end, is for the regtest PoW.
@@ -1376,7 +1406,7 @@ async fn serve(options: Options) -> Result<(), String> {
         }
         (Some(bind), true) => Some((
             bind,
-            Arc::new(StarkBackend::new(state.clone(), miner.clone())?),
+            Arc::new(StarkBackend::new(state.clone(), miner.clone())?.with_shares(shares)?),
         )),
         (None, _) => None,
     };
@@ -2008,6 +2038,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                     "--stream-address",
                     "--bind",
                     "--pre-genesis",
+                    "--share-to",
                 ],
             )?)
             .await
@@ -2054,6 +2085,9 @@ keeps its chain.\n\
         [--stratum 127.0.0.1:3333]   (testnet: XMRig logs in with its wallet's address, full or a\n\
         short one the node knows; --mine-to pays logins that are not addresses. Regtest:\n\
         built-in miner.)\n\
+        [--share-to ADDRESS:WEIGHT ...]   (with --stratum: every block found through it pays\n\
+        these addresses, full or short, split by weight, whatever the login; up to 64,\n\
+        repeated or comma-separated. Before the coinbase upgrade, the first one takes it all.)\n\
         [--tor 127.0.0.1:9050]   (Tor mode: only through a local tor.exe's SOCKS port, to\n\
         peers with an onion address; no UDP, no relays, a new transport id each run)\n\
         [--stream-listen 127.0.0.1:PORT --stream-address XXXX.onion:PORT]   (a seed behind an\n\
@@ -2235,6 +2269,24 @@ mod tests {
             .err()
             .unwrap();
         assert!(refused.contains("must be yes"), "{refused}");
+    }
+
+    /// `--share-to`, repeated or comma-separated, weight 1 when left out;
+    /// any other option still goes once.
+    #[test]
+    fn share_to_reads_addresses_and_weights() {
+        let parse = |items: &[&str]| {
+            let items: Vec<String> = items.iter().map(|s| s.to_string()).collect();
+            Options::parse(&items, &["--share-to", "--stratum"])
+        };
+        let options = parse(&["--share-to", "A:3, B", "--share-to=C:1"]).unwrap();
+        assert_eq!(
+            options.shares().unwrap(),
+            vec![("A".to_string(), 3), ("B".to_string(), 1), ("C".to_string(), 1)]
+        );
+        assert!(parse(&["--share-to", "A:three"]).unwrap().shares().is_err());
+        assert!(parse(&[]).unwrap().shares().unwrap().is_empty());
+        assert!(parse(&["--stratum", "a", "--stratum", "b"]).is_err());
     }
 
     /// ZOKA_PRE_GENESIS=yes lets the node a wallet starts join a rehearsal,
