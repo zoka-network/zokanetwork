@@ -222,8 +222,10 @@ está en las etapas, más abajo.
       semillas y autoridad, sitios y anuncio
       ([MAINNET-GENESIS.md](MAINNET-GENESIS.md)).
 - [ ] Controles a T+1 h y T+24 h.
-- [ ] Desde el bloque 2, cuando el premine ya se puede gastar, un solo pago de
-      la billetera fría (D10, D11):
+- [ ] Desde el bloque 2, cuando el premine ya se puede gastar, tres pagos de
+      la billetera fría (D10, D11), uno por destinatario porque cada pago
+      tiene uno solo. El vuelto de cada pago paga el siguiente cuando se
+      confirma:
   - 1.500.000 a Liquidez;
   - 1.000.000 a Comunidad;
   - 500.000 a la billetera de operaciones del equipo. Es el 20 % de
