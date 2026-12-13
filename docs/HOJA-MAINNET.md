@@ -146,8 +146,11 @@ está en las etapas, más abajo.
      palabras y hacer los tres pagos, uno por bloque: 1.500.000 a Liquidez,
      1.000.000 a Comunidad y 500.000 a Operaciones.
   5. Sacar Desarrollo de ZSilent y ver que «Tesorería» la sigue mostrando con
-     2.000.000 menos las comisiones. Si ZSilent no tiene una forma simple de
-     sacar una billetera, se agrega.
+     2.000.000 menos las comisiones. ZSilent no lo tenía: se agregó el 13/12
+     en la rama `sacar-billetera` (b647716), en Settings › Wallets › Remove,
+     con la frase confirmada y el nombre escrito. De paso se arregló «Clear
+     all data», que en la 5.3.0 no borraba las billeteras de Quantic (estaban
+     en otra carpeta) aunque decía que sí.
   6. Un tramo del mes: restaurar Desarrollo otra vez y pagar 83.333,33 a
      Operaciones.
   7. Una venta: pagar desde Operaciones al depósito de Bitnex (dirección con
@@ -182,7 +185,10 @@ está en las etapas, más abajo.
         página `/treasury`, en el menú solo en la mainnet; cada billetera
         con saldo, entradas, salidas (un pago cuenta lo que salió, no el
         vuelto), dirección, clave de vista y el botón «Check it yourself»
-        que la lleva a My wallet; abajo, el reparto del premine.
+        que la lleva a My wallet; abajo, el reparto del premine. Además el
+        calendario de Desarrollo (fcdc5ac): desde la hora del bloque 2
+        cuenta los tramos vencidos, compara lo que salió con lo permitido y
+        dice si va dentro del calendario o adelantada.
   - [ ] En línea, con el nodo del explorador leyendo el archivo de la
         tesorería.
 - [ ] **Circulante** en la API (`/supply/circulating`): lo emitido menos lo
