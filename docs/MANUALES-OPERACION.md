@@ -75,8 +75,17 @@ sola no alcanza.
 
 1. La red sigue con las otras dos. Que ninguna de las dos se caiga mientras
    dura el arreglo: si cae otra, no hay checkpoints (caso 4).
-2. Si hay respaldo, restaurarla: `zoka quantic-pq-node authority-restore` en
-   la máquina nueva. Fin.
+2. Si hay respaldo, restaurarla en la máquina nueva:
+   - **la PC (Windows):** «Restore encrypted backup» de ZSilent, o
+     `zoka quantic-pq-node authority-restore`;
+   - **un VPS (Linux):** `authority-restore` no sirve, porque protege la
+     clave con la cuenta de Windows, que Linux no tiene. Se vuelven a poner
+     los dos archivos cifrados (`checkpoint-authority.key` y
+     `checkpoint-authority-mldsa.key`) en `/var/lib/zoka-authority`, con
+     permisos `0700` y dueño `zoka`, y la misma contraseña en
+     `/root/zoka-authority.env`.
+
+   Fin.
 3. Si no hay respaldo, crear una clave nueva con `quantic-pq-node
    authority-keygen` y sumarla con una rotación por altura
    (CHECKPOINTS-AUTORITATIVOS.md, «Rotar una clave por altura»):

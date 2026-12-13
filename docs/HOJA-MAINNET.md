@@ -93,7 +93,14 @@ está en las etapas, más abajo.
 
   El resultado va a `docs/CAPACIDAD-MAINNET.md`, que se publica con la
   mainnet.
-- [ ] **Rotación de 2 de 3 a 4 de 6 por altura** (D12), con tres claves de
+- [x] **La regla de 2 de 3 a 4 de 6** (D12), con pruebas (13/12):
+      `two_of_three_opens_to_four_of_six_and_neither_side_signs_alone`. El
+      nodo y `zoka-light` leen el mismo archivo de autoridad y coinciden en
+      todo:
+  - antes de la altura alcanzan dos del equipo;
+  - desde ella, ni las tres del equipo ni las tres de afuera solas;
+  - sí cuatro, con cualquier mezcla.
+- [ ] **La rotación de 2 de 3 a 4 de 6 en nodos** (D12), con tres claves de
       prueba en el papel de los operadores de afuera. Además:
   - con 3 de las 6 caídas la finalidad se frena y salta la alerta;
   - con las nuestras solas no alcanza para firmar.
@@ -144,13 +151,19 @@ está en las etapas, más abajo.
   - [LISTADO-DATOS.md](LISTADO-DATOS.md), que ya trae la pregunta de los
     formularios sobre si está bloqueado;
   - el anuncio.
-- [ ] **Guía para operadores de autoridad** (D12), en
-      `docs/OPERADOR-AUTORIDAD.md`, con:
+- [x] **Guía para operadores de autoridad** (D12), escrita el 13/12 en
+      [AUTHORITY-OPERATOR.md](AUTHORITY-OPERATOR.md), en inglés porque es para
+      operadores de afuera. Trae:
   - lo que hace falta: un servidor propio, que esté prendido casi siempre,
     alertas y respaldo de la clave;
   - la ceremonia de la clave;
   - qué pasa si el operador se cae;
   - cómo se lo saca por altura.
+
+  Al escribirla salió que `authority-restore` solo anda en Windows y que
+  `authority-backup` solo acepta claves que ya están en el archivo de
+  autoridad. Quedó corregido en el manual de operación (caso 2), en
+  MAINNET-GENESIS.md y en el texto que imprime `authority-keygen`.
 
 ### Fase 6 (T−7, primera semana de febrero)
 
@@ -718,7 +731,7 @@ En todas, para la mainnet (decidido el 9/12):
 
 - **Meses 1 a 6: autoridad 4 de 6** (D12).
   - Buscar 3 operadores independientes; cada uno hace su ceremonia con la
-    guía `OPERADOR-AUTORIDAD.md`.
+    guía [AUTHORITY-OPERATOR.md](AUTHORITY-OPERATOR.md).
   - Release con la rotación por altura, probada antes en la testnet.
   - Se avisa en Discord y en la web con la fecha de la altura.
 - Más adelante, retirar los checkpoints del todo a medida que crezca la
