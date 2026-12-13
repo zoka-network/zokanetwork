@@ -39,9 +39,17 @@ zoka quantic-pq-node authority-keygen --authority <carpeta> --network mainnet --
 
 - El comando crea las dos mitades en una carpeta nueva y no sobrescribe nada.
   Imprime solo la entrada pública (`label`, `ed25519`, `mldsa65`).
-- Se respalda la carpeta sin conexión (`authority-backup`) y se cifra
-  (`authority-encrypt`), como en la testnet. El respaldo no va solo al disco
-  D:.
+- Se cifra la carpeta (`authority-encrypt`) y se respalda sin conexión, como
+  en la testnet. El respaldo no va solo al disco D:.
+  - **En la PC (Windows):** `authority-backup`. Solo acepta una clave que ya
+    está en el archivo de autoridad. Antes del génesis, eso se logra con
+    `ZOKA_CHECKPOINT_AUTHORITY_FILE` apuntando al archivo con las tres
+    entradas, como en el ensayo del 10/12.
+  - **En los servidores (Linux):** se copian los dos archivos cifrados a un
+    medio sin conexión, con la contraseña guardada aparte. `authority-restore`
+    no sirve ahí, porque protege la clave con la cuenta de Windows. Para
+    restaurar, se vuelven a poner los dos archivos con la misma contraseña
+    ([MANUALES-OPERACION.md](MANUALES-OPERACION.md), caso 2).
 - Las tres entradas se pegan en
   `crates/zoka-light/authority/quantic-mainnet.json`, con `"threshold": 2`.
   Ese archivo lo compilan el nodo, ZKAPriv y la billetera web. La prueba

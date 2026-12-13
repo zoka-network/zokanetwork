@@ -1904,7 +1904,7 @@ async fn authority_keygen(options: Options) -> Result<(), String> {
             "chain_id": profile.chain_id,
             "folder": dir.display().to_string(),
             "entry": {"label": label, "ed25519": ed25519, "mldsa65": mldsa65},
-            "next": "Back the folder up offline (authority-backup) and encrypt it (authority-encrypt). Only the entry goes into the chain's authority file."
+            "next": "Encrypt the folder (authority-encrypt) and copy its two encrypted files offline, with the password kept apart. authority-backup accepts the key once it is in a release's authority file. Only the entry goes into the chain's authority file."
         }))
     })
     .await
