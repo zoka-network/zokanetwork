@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# Arma el minero CLI de Zoka Quantic Testnet v2 para Linux:
-# <salida>/zoka-cli-miner-<versión>-linux-x64.tar.gz
+# Arma el minero CLI de Zoka Quantic para Linux:
+# <salida>/zoka-cli-miner-<versión>-linux-x64.tar.gz (testnet)
+# <salida>/zoka-cli-miner-mainnet-<versión>-linux-x64.tar.gz
+#
+# El de la mainnet suma el archivo "network" y su propia guía, como
+# build-cli-miner.ps1 -Network mainnet.
 #
 # Como build-cli-miner.ps1 (el de Windows): el binario tiene que ser la versión
 # de Cargo.toml y traer el nodo y la wallet v2 (feature quantic-pq); además no
@@ -9,13 +13,19 @@
 # todos los archivos, y al lado del archivo, el hash del archivo. No publica
 # nada.
 #
-# Uso: build-cli-miner-linux.sh <carpeta del repo> <binario zoka> <carpeta de salida>
+# Uso: build-cli-miner-linux.sh <carpeta del repo> <binario zoka> <carpeta de salida> [testnet|mainnet]
 set -euo pipefail
 
 REPO="$(cd "$1" && pwd)"
 ZOKA="$2"
 OUT="$3"
+NETWORK="${4:-testnet}"
 MAX_GLIBC="2.31"
+case "$NETWORK" in
+    mainnet) DOCS="$REPO/packaging/cli-miner/mainnet"; DATA_NAME="quantic-mainnet"; PREFIX="zoka-cli-miner-mainnet" ;;
+    testnet) DOCS="$REPO/packaging/cli-miner"; DATA_NAME="quantic-testnet-v3"; PREFIX="zoka-cli-miner" ;;
+    *) echo "The network must be testnet or mainnet" >&2; exit 1 ;;
+esac
 
 # Un archivo exportado desde Windows puede conservar CRLF. La versión no
 # incluye ese CR, igual que al leerla en el empaquetador de PowerShell.
@@ -26,9 +36,12 @@ reported="$("$ZOKA" --version)"
 [ "$reported" = "zoka $version" ] || { echo "The binary says '$reported', the source is $version" >&2; exit 1; }
 
 probe="$(mktemp -d)"
-ZOKA_HOME="$probe" "$ZOKA" quantic-pq-wallet list --network testnet --dir "$probe/quantic-testnet-v2" --json \
+ZOKA_HOME="$probe" "$ZOKA" quantic-pq-wallet list --network "$NETWORK" --dir "$probe/$DATA_NAME" --json \
     | grep -q '"wallets"' || { echo "The binary was built without the Zoka Quantic v2 wallet" >&2; exit 1; }
-rmdir "$probe/quantic-testnet-v2" "$probe" 2> /dev/null || true
+rmdir "$probe/$DATA_NAME" "$probe" 2> /dev/null || true
+if [ "$NETWORK" = mainnet ] && grep -q 'QUANTIC_PQ_MAINNET_GENESIS: Option<&str> = None;' "$REPO/src/economics.rs"; then
+    echo "Warning: the source fixes no mainnet genesis yet: this kit only serves a rehearsal (ZOKA_PRE_GENESIS=yes)." >&2
+fi
 
 newest="$(objdump -T "$ZOKA" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -u -V | tail -1)"
 if [ "$(printf '%s\n%s\n' "$newest" "$MAX_GLIBC" | sort -V | tail -1)" != "$MAX_GLIBC" ]; then
@@ -36,15 +49,16 @@ if [ "$(printf '%s\n%s\n' "$newest" "$MAX_GLIBC" | sort -V | tail -1)" != "$MAX_
     exit 1
 fi
 
-name="zoka-cli-miner-$version-linux-x64"
+name="$PREFIX-$version-linux-x64"
 pkg="$OUT/$name"
 [ ! -e "$pkg" ] || { echo "$pkg already exists. Move it away first; this script does not delete anything." >&2; exit 1; }
 mkdir -p "$pkg"
 install -m 755 "$ZOKA" "$pkg/zoka"
 tr -d '\r' < "$REPO/packaging/cli-miner/linux/zoka-miner.sh" > "$pkg/zoka-miner.sh"
 chmod 755 "$pkg/zoka-miner.sh"
-tr -d '\r' < "$REPO/packaging/cli-miner/README.md" > "$pkg/README.md"
-tr -d '\r' < "$REPO/packaging/cli-miner/LEEME.md" > "$pkg/LEEME.md"
+tr -d '\r' < "$DOCS/README.md" > "$pkg/README.md"
+tr -d '\r' < "$DOCS/LEEME.md" > "$pkg/LEEME.md"
+[ "$NETWORK" = mainnet ] && printf 'mainnet\n' > "$pkg/network"
 
 (cd "$pkg" && find . -type f ! -name SHA256SUMS.txt | sed 's|^\./||' | sort | xargs sha256sum > SHA256SUMS.txt)
 tar -C "$OUT" --owner=0 --group=0 -czf "$OUT/$name.tar.gz" "$name"

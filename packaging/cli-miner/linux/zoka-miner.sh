@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
-# Minero de Zoka Quantic Testnet v3 por línea de comandos, para Linux.
+# Minero de Zoka Quantic por línea de comandos, para Linux. El mismo script va
+# en el kit de la testnet y en el de la mainnet: la red sale del archivo
+# "network" que build-cli-miner-linux.sh deja al lado en el de la mainnet. Sin
+# ese archivo es la testnet, como siempre.
 #
-# Todo queda dentro de la carpeta del paquete, en ./data/quantic-testnet-v3,
-# con el mismo orden que ZSilent 4.0: node (la cadena y la identidad del nodo),
-# wallets y wallet-mirror (la copia de la cadena que leen las wallets). El nodo
-# llega a la red por los relays de n0, sin abrir puertos. Su API va en
-# 127.0.0.1:9180 y el Stratum para XMRig en 127.0.0.1:3333 (--stratum-port lo
-# cambia).
+# Todo queda dentro de la carpeta del paquete, en ./data/quantic-testnet-v3
+# (./data/quantic-mainnet en la mainnet), con el mismo orden que ZSilent: node
+# (la cadena y la identidad del nodo), wallets y wallet-mirror (la copia de la
+# cadena que leen las wallets). El nodo llega a la red por los relays de Zoka y
+# de n0, sin abrir puertos. Su API va en 127.0.0.1:9180 (9280 en la mainnet) y
+# el Stratum para XMRig en 127.0.0.1:3333 (3334 en la mainnet; --stratum-port
+# lo cambia).
 #
-# En la testnet el nodo no mina solo: mina XMRig a través de su Stratum. Si
+# El nodo no mina solo: mina XMRig a través de su Stratum. Si
 # XMRig está al lado de este script, "mine" lo arranca.
 #
 # "mine" queda vigilado: si XMRig se cierra vuelve a los 10 s, y si se cae el
@@ -25,20 +29,36 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ZOKA="$ROOT/zoka"
 NETWORK="testnet"
-DATA="$ROOT/data/quantic-testnet-v3"
-OLD="$ROOT/data/quantic-testnet-v2"
-# La testnet v3 es una cadena nueva: el nodo empieza de cero, y las wallets de
-# la v2 (las mismas frases, las mismas direcciones) pasan una sola vez.
-if [ -d "$OLD/wallets" ] && [ ! -e "$DATA/migrated-from-v2" ]; then
-    mkdir -p "$DATA/wallets"
-    cp -n "$OLD/wallets/"* "$DATA/wallets/" 2>/dev/null || true
-    : > "$DATA/migrated-from-v2"
+if [ -f "$ROOT/network" ] && [ "$(tr -d '[:space:]' < "$ROOT/network")" = "mainnet" ]; then
+    NETWORK="mainnet"
+fi
+if [ "$NETWORK" = "mainnet" ]; then
+    TITLE="Zoka Quantic Mainnet CLI miner"
+    DATA="$ROOT/data/quantic-mainnet"
+    API_PORT=9280
+    DEFAULT_STRATUM_PORT=3334
+    VIEW_KEY_PAGE="the explorer's My wallet page (zoka.network links to it)"
+    UNIT_PREFIX="zoka-mainnet-miner"
+else
+    TITLE="Zoka Quantic Testnet v3 CLI miner"
+    DATA="$ROOT/data/quantic-testnet-v3"
+    API_PORT=9180
+    DEFAULT_STRATUM_PORT=3333
+    VIEW_KEY_PAGE="https://zokascan.cc/wallet"
+    UNIT_PREFIX="zoka-miner"
+    OLD="$ROOT/data/quantic-testnet-v2"
+    # La testnet v3 es una cadena nueva: el nodo empieza de cero, y las wallets
+    # de la v2 (las mismas frases, las mismas direcciones) pasan una sola vez.
+    if [ -d "$OLD/wallets" ] && [ ! -e "$DATA/migrated-from-v2" ]; then
+        mkdir -p "$DATA/wallets"
+        cp -n "$OLD/wallets/"* "$DATA/wallets/" 2>/dev/null || true
+        : > "$DATA/migrated-from-v2"
+    fi
 fi
 NODE_DIR="$DATA/node"
 DESCRIPTOR="$NODE_DIR/peer.json"
-API_PORT=9180
 API="http://127.0.0.1:$API_PORT"
-STRATUM_PORT=3333
+STRATUM_PORT=$DEFAULT_STRATUM_PORT
 # Si el usuario eligió el puerto del Stratum, se respeta aunque esté ocupado.
 STRATUM_PORT_GIVEN=0
 XMRIG=""
@@ -351,7 +371,7 @@ mine() {
 # Arranque con el sistema: un servicio de usuario de systemd que corre "mine"
 # con las mismas opciones y lo vuelve a levantar si termina.
 autostart() {
-    local unit="zoka-miner-$WALLET.service"
+    local unit="$UNIT_PREFIX-$WALLET.service"
     local dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
     command -v systemctl > /dev/null || die "This system has no systemd. Add this line with 'crontab -e' instead:
   @reboot $ROOT/zoka-miner.sh mine --wallet $WALLET >> $DATA/autostart.log 2>&1"
@@ -365,14 +385,14 @@ autostart() {
     wallet_exists || die "There is no wallet '$WALLET' yet. Run ./zoka-miner.sh create-wallet (or restore-wallet) first."
     local args="mine --wallet $WALLET"
     [ "$THREADS" -gt 0 ] && args="$args --threads $THREADS"
-    [ "$STRATUM_PORT" != 3333 ] && args="$args --stratum-port $STRATUM_PORT"
+    [ "$STRATUM_PORT" != "$DEFAULT_STRATUM_PORT" ] && args="$args --stratum-port $STRATUM_PORT"
     [ -n "$XMRIG" ] && args="$args --xmrig $(cd "$(dirname "$XMRIG")" && pwd)/$(basename "$XMRIG")"
     [ -n "$TOR" ] && args="$args --tor $TOR"
     [ -n "$BIND" ] && args="$args --bind $BIND"
     mkdir -p "$dir"
     cat > "$dir/$unit" << UNIT
 [Unit]
-Description=Zoka Quantic CLI miner (wallet $WALLET)
+Description=$TITLE (wallet $WALLET)
 After=network-online.target
 Wants=network-online.target
 
@@ -432,7 +452,7 @@ case "$COMMAND" in
         wallet_exists || die "There is no wallet '$WALLET' yet."
         p="$(read_password "Password of wallet '$WALLET'")"
         echo "Your view key. It shows every payment and the balance of this wallet (paste it in"
-        echo "https://zokascan.cc/wallet, which reads it inside your browser); it cannot spend."
+        echo "$VIEW_KEY_PAGE, which reads it inside your browser); it cannot spend."
         echo "Share it only as you would a bank statement: it cannot be revoked."
         ZOKA_CLI_PASSWORD="$p" "$ZOKA" quantic-pq-wallet show-view-key --network "$NETWORK" --dir "$DATA" \
             --name "$WALLET" --password-env ZOKA_CLI_PASSWORD --json | sed -n 's/.*"view_key":"\([^"]*\)".*/\1/p'
@@ -479,19 +499,19 @@ case "$COMMAND" in
         echo "Both are public. To offer this node as a seed, keep it running all day and send them to the Zoka team."
         ;;
     *)
-        cat << 'EOF'
-Zoka Quantic Testnet v3 CLI miner. Commands:
+        cat << EOF
+$TITLE. Commands:
   create-wallet   a new wallet (shows its 24 words once)
   restore-wallet  a wallet from its 24 words
   get-xmrig       download XMRig 6.25.0 from its official releases and check its SHA-256
   address         the address you share to get paid
-  view-key        a key that shows your balance (zokascan.cc/wallet) and cannot spend
+  view-key        a key that shows your balance in the explorer and cannot spend
   mine            run the node, and XMRig if it is next to this script (--threads n); restarts them if they stop
   autostart       run mining as a systemd user service that starts with the system (autostart --off undoes it)
   balance         your balance
   status          height, peers and miners
   node-id         this node's public ids, to offer it as a seed
-Options: --wallet <name> (default: miner), --threads n, --stratum-port n (default: 3333),
+Options: --wallet <name> (default: miner), --threads n, --stratum-port n (default: $DEFAULT_STRATUM_PORT),
 --xmrig <path to xmrig>, --tor 127.0.0.1:9050 (optional Tor mode, through a running Tor).
 Data lives in ./data next to this script.
 EOF
