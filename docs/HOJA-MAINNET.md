@@ -83,8 +83,8 @@ está en las etapas, más abajo.
   - rotación de clave por altura;
   - recuperación desde un respaldo.
 - [ ] Dificultad inicial fijada con el hashrate de la testnet.
-- [ ] **Bloques llenos durante una hora** (D13): 16 pagos de 8 salidas por
-      bloque. Se mide:
+- [ ] **Bloques llenos durante una hora** (D13): 16 pagos por bloque, de la
+      forma más pesada (8 entradas → 2 salidas). Se mide:
   - el tiempo de validación por bloque en una máquina como los VPS
     (4 CPU, 7 GB);
   - el tamaño de los bloques y la memoria;
@@ -318,7 +318,9 @@ preguntar.
   sin reiniciar la cadena: el código ya acepta hasta 8 firmantes y un umbral
   nuevo en cada rotación.
 - **D13, capacidad:** la mainnet arranca con 16 pagos por bloque, unos 11.700
-  por día (y cada pago tiene hasta 8 salidas). En la fase 3 se mide una hora
+  por día. Cada pago tiene un solo destinatario: crea siempre 2 salidas, el
+  pago y el vuelto (`TRANSFER_OUTPUTS`), y gasta 2, 4 u 8 entradas. Un exchange
+  no puede juntar varios retiros en un pago. En la fase 3 se mide una hora
   de bloques llenos y el resultado se publica. El tope se sube por altura
   cuando el uso pase la mitad (un promedio de más de 8 pagos por bloque
   durante una semana), probado antes en la testnet.
