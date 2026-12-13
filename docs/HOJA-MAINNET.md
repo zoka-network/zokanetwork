@@ -691,6 +691,20 @@ En todas, para la mainnet (decidido el 9/12):
   - manual para integradores: [API.md](API.md), en inglés.
 - [ ] **Minero CLI y kit para exchanges:** guía con los prefijos y los puertos
       de la mainnet.
+  - [x] Minero CLI (13/12, rama `minero-mainnet`, 923d2ba7): el mismo script
+        para las dos redes; el kit de la mainnet suma un archivo `network` y su
+        guía (`packaging/cli-miner/mainnet`, inglés y castellano). Carpeta
+        `data/quantic-mainnet`, API 9280 y Stratum 3334 (el de ZSilent
+        Mainnet), y otro nombre para el arranque automático, así conviven los
+        dos kits. Se arma con `build-cli-miner.ps1 -Network mainnet` y
+        `build-cli-miner-linux.sh … mainnet` →
+        `zoka-cli-miner-mainnet-<versión>-…`; avisa si el código todavía no
+        fija el génesis. Probado armando los cuatro paquetes (Windows y Linux,
+        las dos redes) con la 5.3.0 en una copia del repo.
+  - [x] Kit para exchanges: la tabla de la mainnet ya estaba (sección 9 de
+        [EXCHANGE-INTEGRATION.md](EXCHANGE-INTEGRATION.md)); desde el 13/12
+        suma `--tx-index yes` y el enlace a [API.md](API.md).
+  - [ ] Armar los dos kits de la mainnet con el binario del génesis (T−0).
 - [ ] **zoka.network:**
   - sección de la mainnet con parámetros, descargas y verificación;
   - papers 3.0 con los parámetros congelados de la etapa 0.
