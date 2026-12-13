@@ -664,6 +664,15 @@ En todas, para la mainnet (decidido el 9/12):
     - `/supply/max`: el tope.
 
     `/supply` suma `circulating_atoms` y `circulating_zka`.
+- [x] **Mejoras de la API** (13/12, pedidas por el usuario pensando en los
+      listados; rama `api-mejoras`, sin consenso):
+  - `GET /mining` para calculadoras y listas de pools: dificultad, hashrate
+    medido en los últimos 180 bloques, tiempo promedio, recompensa y `rx/0`;
+  - índice de pagos (`serve --tx-index yes`): `/transactions/{txid}` encuentra
+    un pago a cualquier altura, no solo en los últimos 720 bloques. Es una
+    pista que se comprueba leyendo el bloque, así que una reorganización no
+    deja respuestas falsas;
+  - manual para integradores: [API.md](API.md), en inglés.
 - [ ] **Minero CLI y kit para exchanges:** guía con los prefijos y los puertos
       de la mainnet.
 - [ ] **zoka.network:**

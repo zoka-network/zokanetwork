@@ -41,6 +41,8 @@ Circulating supply:  Issued coins minus what the treasury wallets hold
 Supply endpoints:    <mainnet API>/supply/total        issued so far, in ZOKA, plain text
                      <mainnet API>/supply/circulating  issued minus what the treasury holds
                      <mainnet API>/treasury            the treasury wallets, as JSON
+Mining API:          <mainnet API>/mining  difficulty, hashrate, block reward and block time
+API reference:       https://github.com/zoka-network/zokanetwork/blob/main/docs/API.md
                      <mainnet API>/supply/max          23000000
 Mainnet launch:      February 2027 (exact date announced a week before)
 Website:             https://zoka.network
@@ -51,6 +53,23 @@ Wallets:             ZSilent (Windows), ZKAPriv (Android), web wallet (https://w
 X:                   https://x.com/zokanetwork
 Discord:             https://discord.gg/uZRPcNb3m7
 Contact:             zokanetwork@proton.me
+```
+
+Calendario de desbloqueos, para los formularios que lo piden (CoinMarketCap,
+CoinGecko). No lo leen de nuestra API: se declara en el formulario de alta o de
+actualización, y el circulante (`/supply/circulating`) lo refleja solo a
+medida que pasa:
+
+```text
+Token unlocks (all from the premine of block 1; mining emission is separate)
+At launch (block 2):  500,000 ZOKA  Development, released to the team's operations wallet
+Monthly, 24 times:     83,333.33 ZOKA  Development, on the same day of each month after launch
+                       (the last step completes 2,000,000)
+Liquidity:          1,500,000 ZOKA  released as it is used for exchange markets; no fixed dates
+Community:          1,000,000 ZOKA  released as it is paid out (bug rewards, grants); no fixed dates
+Until released, these coins sit in the treasury wallets, whose view keys are
+public; the circulating supply leaves them out.
+Live check: <mainnet explorer>/treasury and <mainnet API>/supply/circulating
 ```
 
 Antes de mandarla:
