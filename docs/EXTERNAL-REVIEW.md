@@ -1,7 +1,8 @@
 # Zoka Quantic: scope for a security review
 
-December 2026, node 5.3.0, testnet v3. This document is for reviewers and
-auditors. It says what Zoka Quantic is, which code is in scope, which
+December 2026, node 5.3.0, testnet v3. This document is for anyone who reviews
+the code: the team, the people who use the network and security researchers.
+It says what Zoka Quantic is, which code is in scope, which
 properties must hold, and which questions matter most. Every statement points
 to code. When this document and the code disagree, the code is what runs, and
 the disagreement is a finding.
@@ -55,6 +56,7 @@ lattices, not on discrete logarithms.
 | Light wallet engine | Scanning, note selection, reservations, several pending payments, change detection, the integrated-address tag | `crates/zoka-pq-pool/src/light.rs` |
 | Wallet servers and apps | The exchange JSON-RPC server, the command-line wallet, the browser wallet (WebAssembly), the phone engine | `src/quantic/stark_wallet.rs`, `stark_wallet/rpc.rs`, `crates/zoka-pq-wallet-wasm`, `src/quantic/stark_mobile.rs` |
 | Release signing | Hybrid signature over `SHA256SUMS`, key handling | `src/release_signing.rs`; [release-verification.md](release-verification.md) |
+| Public API (not consensus; node 5.4.0 on) | What each route reveals; the treasury reader (full view keys, the circulating supply, reorganisations); the transaction index, a hint checked against the block it names | `src/quantic/stark_api.rs`, `stark_treasury.rs`, `stark_txindex.rs`; [API.md](API.md) |
 
 ## 2a. The mainnet profile
 
@@ -69,8 +71,9 @@ is then compiled in. Parameters, with the code that sets each one, are in
 | Coin, addresses | ZOKA; one public form `ZQ…` of 63 characters (digest of the full key plus an 8-byte client code), full key `ZQKEY…` | `crates/zoka-pq-pool/src/wallet.rs`, `integrated.rs` |
 | Proof | Version 4 from block 1; version 3 never valid | `ledger::proof_v4_height` |
 | Coinbase | One output in block 1 (the premine), up to 64 from block 2 | `ledger::coinbase_outputs_allowed` |
+| Premine | 5,000,000 ZOKA in block 1, split into three treasury wallets (Development, Liquidity, Community) whose full view keys are published; the circulating supply leaves out what they hold | [MAINNET-GENESIS.md](MAINNET-GENESIS.md) (Spanish), `src/quantic/stark_treasury.rs` |
 | Difficulty | ASERT anchored on block 2, so the genesis can be made ahead of the launch; 16 initial bits, 12 minimum | `src/quantic/difficulty.rs`, `quantic::asert_anchor_height` |
-| Checkpoint authority | A compiled k-of-n file. Its environment variables (used for rehearsals) are ignored once the genesis is in the binary | `crates/zoka-light/authority/quantic-mainnet.json`, `checkpoint_authority::authority_env_allowed` |
+| Checkpoint authority | A compiled k-of-n file: 2 of 3 team keys at launch, 4 of 6 with three operators outside the team within six months, by height. Its environment variables (used for rehearsals) are ignored once the genesis is in the binary | `crates/zoka-light/authority/quantic-mainnet.json`, `checkpoint_authority::authority_env_allowed`; [AUTHORITY-OPERATOR.md](AUTHORITY-OPERATOR.md) |
 
 ## 3. Out of scope
 
@@ -136,13 +139,17 @@ is then compiled in. Parameters, with the code that sets each one, are in
 
 ## 6. Known limitations (not findings)
 
-- **Checkpoints are centralised** on the team's keys while the network is
-  small. They are meant to be retired as it grows.
+- **Checkpoints rest on a few keys.** The mainnet opens with two of the
+  team's three; within six months three operators outside the team join and
+  a checkpoint needs four of six. They are meant to be retired as the network
+  grows.
 - **Payment shape and fee are public**: 2, 4 or 8 inputs and 2 outputs, fee =
   100 atoms per input. They reveal the shape, nothing else.
 - **Integrated addresses of one wallet share its short address**, so anyone can
   tell they belong to the same wallet (as with Monero's integrated addresses).
-- **Block capacity**: 16 transactions per block.
+- **Block capacity**: 16 transactions per block. A full block of the heaviest
+  shape verifies in 3.3 s on a desktop CPU; disk, not CPU, is the limit
+  ([MAINNET-CAPACITY.md](MAINNET-CAPACITY.md), Spanish).
 - **Hardware wallets are not possible yet**: the spend key is a witness of the
   proof, so whoever proves holds it. Splitting the key needs a new circuit.
 - **After the emission ends** (about 7.4 years after the genesis) miners earn
@@ -164,23 +171,24 @@ is then compiled in. Parameters, with the code that sets each one, are in
 - The proof v4 change: [PROOF-V4.md](PROOF-V4.md). Exchange integration:
   [EXCHANGE-INTEGRATION.md](EXCHANGE-INTEGRATION.md).
 
-## 8. What we ask in a quote
+## 8. How to take part
 
-The review can be quoted as a whole or in these four parts, in this order of
-importance:
+The team and the people who use the network review it. Anyone can take part:
+start from the commit of the latest release, and report what you find as
+[SECURITY.md](../SECURITY.md) explains, ideally with a test or a short program
+that shows it. The bug bounty opens before the mainnet and pays from the
+Community treasury wallet, whose view key is public. Findings are fixed on the
+testnet first, by height.
+
+With little time, these four parts matter most, in this order:
 
 1. **The circuit and its soundness**, classical and against a quantum
-   adversary (questions 1 to 3). This is the part we cannot judge ourselves.
+   adversary (questions 1 to 3).
 2. **Consensus and checkpoints**: ledger rules, node validation, activation
    by height, the checkpoint authority (questions 3, 4, 7 and 8).
 3. **Envelopes and keys**: X-Wing envelopes, view keys, addresses
    (question 5).
 4. **The light wallet** and the wallet servers (question 9 and property 6).
-
-For each part we would like the estimated effort, the earliest start,
-whether a re-test of the fixes is included, and whether the report may be
-published. Findings are fixed on the testnet first, by height. The code is
-open; we pin the commit the review starts from.
 
 Contact: <zokanetwork@proton.me>. Reporting a vulnerability: see
 [SECURITY.md](../SECURITY.md).

@@ -41,9 +41,11 @@ What is in scope, what is not, and the properties that must hold are in
 
 ## Rewards
 
-A bug bounty program will open before the mainnet, together with the external
-review. Its rewards and rules will be published here. Reports sent before then
-are credited and considered for it.
+A bug bounty program opens before the mainnet. It is how the people who use
+the network take part in reviewing it. Its rewards are paid from the Community
+treasury wallet, whose view key is public, so anyone can see what was paid.
+The amounts and rules will be published here. Reports sent before then are
+credited and considered for it.
 
 ## Rules for testing
 
