@@ -114,6 +114,10 @@ pub struct NodeState {
     pub authority: Option<AuthorityKeys>,
     /// Short-address lookups and relay; its locks are independent of `gate`.
     pub directory: Arc<Directory>,
+    /// The treasury wallets this node reads for the explorer and the
+    /// circulating supply (`serve --treasury`). None: the premine is left
+    /// out whole.
+    pub treasury: Option<Arc<super::stark_treasury::TreasuryCell>>,
 }
 
 impl NodeState {
@@ -140,6 +144,7 @@ impl NodeState {
             peers,
             authority: checkpoint_authority::authority_keys_for_chain(profile.chain_id),
             directory: Arc::new(Directory::default()),
+            treasury: None,
         })
     }
 
@@ -398,6 +403,7 @@ pub fn router(state: NodeState) -> Router {
         .route("/supply/total", get(supply_total))
         .route("/supply/circulating", get(supply_circulating))
         .route("/supply/max", get(supply_max))
+        .route("/treasury", get(treasury))
         .route("/network/history", get(network_history))
         .route(
             "/transactions",
@@ -741,6 +747,7 @@ fn public_router_with(state: NodeState, gate: PublicGate) -> Router {
         .route("/supply/total", get(supply_total))
         .route("/supply/circulating", get(supply_circulating))
         .route("/supply/max", get(supply_max))
+        .route("/treasury", get(treasury))
         .route("/network/history", get(network_history))
         .route("/address/:short", get(public_address_of))
         .route("/checkpoint", get(latest_checkpoint))
@@ -1182,7 +1189,8 @@ async fn public_index(State(state): State<NodeState>) -> ApiResult<Response> {
             "/scan2?from=H&count=N":"the same with block parents and nullifiers (postcard), for light wallets that spend",
             "/supply":"issued and maximum supply (JSON)",
             "/supply/total":"issued supply in coins (ZKA; ZOKA on the mainnet), plain text",
-            "/supply/circulating":"issued supply without the premine, which is reported apart as a reserve, plain text",
+            "/supply/circulating":"issued supply the published treasury wallets do not hold (without a treasury: without the premine), plain text",
+            "/treasury":"the published treasury wallets: address, view key, balance and latest movements",
             "/supply/max":"the most coins there will ever be, plain text",
             "/network/history":"this node's peers and the network's work, every 5 minutes for 24 hours",
             "/address/{short}":"the full address behind a short one, if this node knows it",
@@ -1306,30 +1314,40 @@ async fn scan_page(
     Extension(permit): Extension<WorkPermit>,
 ) -> ApiResult<Response> {
     blocking(permit, move || {
-        let (tip, from, blocks, settled) = scan_blocks(&state, &query)?;
-        let page = ScanPage {
-            network: state.profile.network,
-            tip,
-            from,
-            blocks: blocks
-                .iter()
-                .map(|block| {
-                    Ok(ScanBlock {
-                        height: u32::try_from(block.header.block_height).map_err(ApiError::internal)?,
-                        hash: block.header.hash.clone(),
-                        timestamp: block.header.timestamp,
-                        transactions: stark::decode(block)
-                            .map_err(ApiError::internal)?
-                            .iter()
-                            .map(ScanTransaction::of)
-                            .collect(),
-                    })
-                })
-                .collect::<ApiResult<_>>()?,
-        };
+        let (page, settled) =
+            scan_page_of(&state, query.from, query.count).map_err(ApiError::internal)?;
         Ok(scan_response(page.encode().map_err(ApiError::internal)?, settled))
     })
     .await
+}
+
+/// The [`ScanPage`] from `from` (1 by default) of up to `count` blocks, and
+/// whether it can never change. Takes the gate. Also what the treasury reads
+/// (`stark_treasury`).
+pub(crate) fn scan_page_of(
+    state: &NodeState,
+    from: Option<u32>,
+    count: Option<u32>,
+) -> Result<(ScanPage, bool), String> {
+    let (tip, from, blocks, settled) =
+        scan_blocks(state, &ScanQuery { from, count }).map_err(|e| e.message)?;
+    let page = ScanPage {
+        network: state.profile.network,
+        tip,
+        from,
+        blocks: blocks
+            .iter()
+            .map(|block| {
+                Ok(ScanBlock {
+                    height: u32::try_from(block.header.block_height).map_err(|e| e.to_string())?,
+                    hash: block.header.hash.clone(),
+                    timestamp: block.header.timestamp,
+                    transactions: stark::decode(block)?.iter().map(ScanTransaction::of).collect(),
+                })
+            })
+            .collect::<Result<_, String>>()?,
+    };
+    Ok((page, settled))
 }
 
 /// [`scan_page`] for a wallet that also spends: a postcard [`ScanPage2`],
@@ -1405,6 +1423,38 @@ fn circulating(issued: u64) -> u64 {
     issued.saturating_sub(PREMINE)
 }
 
+/// What circulates, and at which height. With a treasury (D11 of the mainnet
+/// sheet, 13/12): everything issued up to the height it has read that its
+/// wallets do not hold, so what leaves them counts. Without one: [`circulating`]
+/// at the tip. None while the treasury is still on its first read.
+fn circulating_at(state: &NodeState, height: u64, issued: u64) -> ApiResult<Option<(u64, u64)>> {
+    match &state.treasury {
+        None => Ok(Some((height, circulating(issued)))),
+        Some(cell) => {
+            let seen = cell.seen().map_err(ApiError::internal)?;
+            Ok(seen.caught_up.then_some((u64::from(seen.height), seen.circulating)))
+        }
+    }
+}
+
+fn still_reading() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the treasury is still being read; retry in a minute",
+    )
+}
+
+/// The published treasury wallets: label, address, view key, balance and
+/// latest movements, as this node read them with their view keys.
+async fn treasury(State(state): State<NodeState>) -> ApiResult<Response> {
+    let cell = state
+        .treasury
+        .as_ref()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "this node publishes no treasury"))?;
+    let seen = cell.seen().map_err(ApiError::internal)?;
+    Ok(cached(json_response(StatusCode::OK, &seen.report)?, "public, max-age=30"))
+}
+
 /// Issued and maximum supply. Block 1 issued the premine; every later block
 /// issues its subsidy (fees go back to the miner, they issue nothing).
 async fn supply(
@@ -1414,9 +1464,13 @@ async fn supply(
     blocking(permit, move || {
         let (height, issued) = issued(&state)?;
         let next = subsidy(u32::try_from(height + 1).unwrap_or(u32::MAX));
+        let circulating = circulating_at(&state, height, issued)?;
         let body = serde_json::json!({
             "height":height,"issued_atoms":issued,"issued_zka":zka(issued),
-            "circulating_atoms":circulating(issued),"circulating_zka":zka(circulating(issued)),
+            "circulating_atoms":circulating.map(|(_, atoms)| atoms),
+            "circulating_zka":circulating.map(|(_, atoms)| zka(atoms)),
+            "circulating_height":circulating.map(|(at, _)| at),
+            "treasury":state.treasury.is_some(),
             "max_supply_atoms":MAX_SUPPLY,"max_supply_zka":zka(MAX_SUPPLY),
             "premine_atoms":PREMINE,"next_block_subsidy_atoms":next,
             "atoms_per_zka":ATOMS,
@@ -1454,8 +1508,9 @@ async fn supply_circulating(
     Extension(permit): Extension<WorkPermit>,
 ) -> ApiResult<Response> {
     blocking(permit, move || {
-        let (_, issued) = issued(&state)?;
-        Ok(plain_text(zka(circulating(issued))))
+        let (height, issued) = issued(&state)?;
+        let (_, atoms) = circulating_at(&state, height, issued)?.ok_or_else(still_reading)?;
+        Ok(plain_text(zka(atoms)))
     })
     .await
 }
@@ -2779,5 +2834,64 @@ mod tests {
         assert_eq!(note.value, 7 * ATOMS);
         assert!(memo.starts_with(b"from the web"));
     }
-}
 
+    /// D11 of the mainnet sheet: a node with a treasury file shows its
+    /// wallets and leaves out of the circulating supply only what they hold,
+    /// read three blocks under the tip; before its first read, it says so.
+    #[tokio::test]
+    async fn a_published_treasury_is_shown_and_left_out_of_what_circulates() {
+        use super::super::stark_treasury::{catch_up, Treasury, TreasuryCell, TREASURY_SCHEMA};
+        let (_dir, mut state) = test_state();
+        let team = Account::from_seed(&[65; 32], 3, 0).unwrap();
+        let miner = Account::from_seed(&[66; 32], 3, 0).unwrap();
+        assert_eq!(
+            get_from(&public_router(state.clone()), "/treasury", "GET").await.status(),
+            StatusCode::NOT_FOUND
+        );
+        let file = serde_json::json!({
+            "schema": TREASURY_SCHEMA,
+            "chain_id": state.profile.chain_id,
+            "wallets": [{"label": "Development", "view_key": team.view_key().unwrap().encode()}],
+        })
+        .to_string();
+        state.treasury = Some(TreasuryCell::new(Treasury::from_file(&file, state.profile).unwrap()));
+        // Block 1 pays the premine to the team; another wallet mines five more.
+        super::super::stark_node::mine_once(&state, team.address()).await.unwrap();
+        for _ in 0..5 {
+            super::super::stark_node::mine_once(&state, miner.address()).await.unwrap();
+        }
+        let public = public_router(state.clone());
+        assert_eq!(
+            get_from(&public, "/supply/circulating", "GET").await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let before = json(get_from(&public, "/supply", "GET").await).await;
+        assert_eq!(before["treasury"], true);
+        assert_eq!(before["circulating_atoms"], Value::Null);
+
+        while !catch_up(&state).unwrap() {}
+        let treasury = json(get_from(&public, "/treasury", "GET").await).await;
+        assert_eq!(treasury["height"], 3, "three blocks under the tip");
+        assert_eq!(treasury["scanning"], false);
+        assert_eq!(treasury["held_atoms"], PREMINE);
+        let wallet = &treasury["wallets"][0];
+        assert_eq!(wallet["label"], "Development");
+        assert_eq!(wallet["address"], team.address().encode().unwrap());
+        assert_eq!(wallet["balance_atoms"], PREMINE);
+        assert_eq!(wallet["recent"][0]["direction"], "in");
+        // What circulates at block 3: the two blocks the other wallet mined.
+        let circulating = subsidy(2) + subsidy(3);
+        assert_eq!(treasury["circulating_atoms"], circulating);
+        let supply = json(get_from(&public, "/supply", "GET").await).await;
+        assert_eq!(supply["height"], 6);
+        assert_eq!(supply["circulating_atoms"], circulating);
+        assert_eq!(supply["circulating_height"], 3);
+        let text = to_bytes(get_from(&public, "/supply/circulating", "GET").await.into_body(), 64)
+            .await
+            .unwrap();
+        assert_eq!(std::str::from_utf8(&text).unwrap(), zka(circulating));
+        // Reading again, with the chain as it was, changes nothing.
+        assert!(catch_up(&state).unwrap());
+        assert_eq!(state.treasury.as_ref().unwrap().seen().unwrap().height, 3);
+    }
+}

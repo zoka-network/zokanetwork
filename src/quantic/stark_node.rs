@@ -34,6 +34,7 @@ use super::{
     stark_net::{self, Client, Head, NodeDescriptor, ServerIdentity},
     stark_peers::{Manifest, PeerBook, MAX_MANIFEST_BYTES},
     stark_stratum::StarkBackend,
+    stark_treasury,
 };
 use crate::{
     checkpoint_authority::{
@@ -1227,6 +1228,38 @@ async fn history_loop(state: NodeState, mut stop: watch::Receiver<bool>) {
     }
 }
 
+/// How often the published treasury is read on, once it is up to date.
+const TREASURY_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Reads the published treasury on (`--treasury`): page after page while it
+/// is behind, then every [`TREASURY_EVERY`]. Each turn holds one API worker.
+async fn treasury_loop(state: NodeState, mut stop: watch::Receiver<bool>) {
+    loop {
+        let Ok(permit) = state.work.clone().acquire_owned().await else {
+            return;
+        };
+        let reading = state.clone();
+        let turn = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            stark_treasury::catch_up(&reading)
+        })
+        .await;
+        let caught_up = match turn {
+            Ok(Ok(caught_up)) => caught_up,
+            Ok(Err(reason)) => {
+                eprintln!("STARK treasury: {reason}");
+                true
+            }
+            Err(reason) => {
+                eprintln!("STARK treasury: {reason}");
+                true
+            }
+        };
+        let wait = if caught_up { TREASURY_EVERY } else { std::time::Duration::from_millis(50) };
+        tokio::select! { _ = stopped(&mut stop) => return, _ = tokio::time::sleep(wait) => {} }
+    }
+}
+
 async fn new_state(path: PathBuf, wanted: Option<Profile>) -> Result<NodeState, String> {
     tokio::task::spawn_blocking(move || NodeState::new(Arc::new(open_db(&path, wanted)?.0)))
         .await
@@ -1346,9 +1379,17 @@ async fn serve(options: Options) -> Result<(), String> {
     if tor.is_some() && (stream_listen.is_some() || options.get("--relay") == Some("N0")) {
         return Err("--tor runs the node over Tor alone: no --stream-listen and no relays".into());
     }
-    let state = new_state(db, network).await?;
+    let mut state = new_state(db, network).await?;
     let profile = state.profile;
     pre_genesis.check(profile)?;
+    // The treasury wallets the explorer shows and the circulating supply
+    // leaves out (`stark_treasury`, D11 of the mainnet sheet).
+    if let Some(path) = options.get("--treasury") {
+        let bytes = read_bounded(Path::new(path), stark_treasury::MAX_TREASURY_FILE_BYTES as usize)?;
+        let text = String::from_utf8(bytes).map_err(|_| "the treasury file is not UTF-8")?;
+        let treasury = stark_treasury::Treasury::from_file(&text, profile)?;
+        state.treasury = Some(stark_treasury::TreasuryCell::new(treasury));
+    }
     let bind = match api_option {
         Some(bind) => bind,
         None => profile.default_api().parse().map_err(err)?,
@@ -1602,6 +1643,9 @@ async fn serve(options: Options) -> Result<(), String> {
     }
     if let Some(signer) = signer {
         workers.push(tokio::spawn(authority_loop(state.clone(), signer, stop.clone())));
+    }
+    if state.treasury.is_some() {
+        workers.push(tokio::spawn(treasury_loop(state.clone(), stop.clone())));
     }
     // The accept loop never ends by itself: it is aborted at shutdown.
     let mut stratum_task = None;
@@ -2039,6 +2083,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                     "--bind",
                     "--pre-genesis",
                     "--share-to",
+                    "--treasury",
                 ],
             )?)
             .await
@@ -2097,6 +2142,8 @@ keeps its chain.\n\
         [--public-api 127.0.0.1:9181]   (an explorer's public API on its own loopback port,\n\
         for a tunnel to publish: reads, plus POST /transactions and /address for wallets;\n\
         any origin, its own rates; also ZOKA_PQ_PUBLIC_API)\n\
+        [--treasury FILE]   (the treasury wallets the team publishes with their full view\n\
+        keys: GET /treasury shows them, and /supply/circulating leaves out what they hold)\n\
   sync --db MIRROR_DIR [--peer DESCRIPTOR] [--network NAME] [--max-blocks 8192] [--relay N0|none]\n\
   broadcast --tx FILE [--peer DESCRIPTOR | --network NAME] [--relay N0|none]\n\
   identity --identity FILE [--network NAME]   (prints the endpoint id and ML-DSA key id a\n\
