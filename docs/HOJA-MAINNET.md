@@ -60,13 +60,14 @@ está en las etapas, más abajo.
 
 ### Fase 2 (adelantada: publicar cerca del 14/12): nodo 5.3.0 para la testnet [publica]
 
-- [ ] Junta `coinbase-varias-salidas`, la fase 1 y `ZOKA_PRE_GENESIS`.
+- [x] Junta `coinbase-varias-salidas`, la fase 1 y `ZOKA_PRE_GENESIS`.
 - [x] `TESTNET_COINBASE_OUTPUTS_HEIGHT` = 25.000, cerca del 16/12. El
       usuario la adelantó el 12/12; antes era la 34.000, cerca del 29/12.
-- [ ] `--share-to` en el Stratum: un nodo reparte cada bloque entre una
+- [x] `--share-to` en el Stratum: un nodo reparte cada bloque entre una
       lista de direcciones. Es lo que mina el bloque compartido de prueba.
-- [ ] Firmada y publicada como la 5.2.0, en los VPS, el explorador, la PC,
-      ZSilent Testnet y el nodo de Bitnex.
+- [x] Firmada y publicada como la 5.2.0, en los VPS, el explorador, la PC,
+      ZSilent Testnet y el nodo de Bitnex (12/12, ver
+      [RELEASE-NODO-5.3.0.md](RELEASE-NODO-5.3.0.md)).
 - [ ] Después del 25.000, con los VPS, el explorador y Bitnex en la 5.3.0,
       el primer coinbase compartido, minado desde la PC con `--share-to`.
       Después la testnet anda al menos 4 semanas antes del génesis.
@@ -150,7 +151,9 @@ está en las etapas, más abajo.
      en la rama `sacar-billetera` (b647716), en Settings › Wallets › Remove,
      con la frase confirmada y el nombre escrito. De paso se arregló «Clear
      all data», que en la 5.3.0 no borraba las billeteras de Quantic (estaban
-     en otra carpeta) aunque decía que sí.
+     en otra carpeta) aunque decía que sí. Desde el 13/12 está también en
+     `mainnet-apps` (f4bb58b, con la 5.3.0; 118 pruebas pasan), que es la
+     ZSilent Mainnet del ensayo.
   6. Un tramo del mes: restaurar Desarrollo otra vez y pagar 83.333,33 a
      Operaciones.
   7. Una venta: pagar desde Operaciones al depósito de Bitnex (dirección con
@@ -214,16 +217,29 @@ está en las etapas, más abajo.
 - [ ] Textos [publica]: sin la condición de la revisión externa en
       `SECURITY.md`, `EXTERNAL-REVIEW.md`, la hoja de ruta de zoka.network
       (pasa a febrero de 2027), los papers y el anuncio.
+  - [x] La hoja de ruta de la web y los papers 2.9 (12/12, publicados).
+  - [x] `SECURITY.md` y `EXTERNAL-REVIEW.md` (13/12, rama `api-mejoras`,
+        1cf82532): el programa de recompensas ya no espera una revisión de
+        afuera y paga desde la billetera Comunidad; la sección 8 dice cómo
+        sumarse en vez de qué pedir en un presupuesto; el alcance suma la
+        API, la tesorería y la apertura a 4 de 6.
+  - [ ] El anuncio.
 - [ ] Montos del programa de recompensas (se deciden en enero) y papers 3.0.
       Las recompensas se pagan desde la billetera Comunidad (D10).
 - [ ] Textos del premine [publica]: el reparto, el calendario de Desarrollo y
       las tres claves de vista, en los lugares donde hoy dice solo «5.000.000
       para el equipo, sin bloqueo»:
-  - la página de tokenomics y la sección 07 de zoka.network;
-  - los papers;
-  - [LISTADO-DATOS.md](LISTADO-DATOS.md), que ya trae la pregunta de los
-    formularios sobre si está bloqueado;
-  - el anuncio.
+  - [x] la página de tokenomics y la sección 07 de zoka.network (13/12,
+        rama `tesoreria` de zokaweb, d99da79);
+  - [x] los papers 2.10 (13/12, misma rama, aacea6a): el reparto, las claves
+        de vista, el calendario de Desarrollo y, en los checkpoints, la
+        apertura a 4 de 6. Los PDF están armados; papers.md ya no habla de
+        una revisión externa;
+  - [x] [LISTADO-DATOS.md](LISTADO-DATOS.md), que ya trae la pregunta de los
+        formularios sobre si está bloqueado;
+  - [ ] el anuncio.
+
+  Las dos ramas `tesoreria` (zokaweb y zokaexplorer) salen juntas, con OK.
 - [x] **Guía para operadores de autoridad** (D12), escrita el 13/12 en
       [AUTHORITY-OPERATOR.md](AUTHORITY-OPERATOR.md), en inglés porque es para
       operadores de afuera. Trae:

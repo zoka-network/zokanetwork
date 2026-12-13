@@ -79,8 +79,9 @@ Antes de mandarla:
   andan, por ejemplo <https://api.zokascan.cc/supply/circulating>.
 - El premine: los formularios preguntan a quién va y si está bloqueado. Desde
   el 13/12 (D10 y D11 de HOJA-MAINNET) la ficha da el reparto y la tesorería a
-  la vista. La página de tokenomics de la web todavía dice «to the Zoka team»:
-  hay que cambiarla igual antes de mandar la ficha (fase 5, se publica con OK).
+  la vista. La página de tokenomics y los papers ya lo dicen en la rama
+  `tesoreria` de zokaweb (13/12); hay que publicarlos antes de mandar la
+  ficha (fase 5, con OK).
 
 ## Mensaje para Blockspot (en inglés)
 
