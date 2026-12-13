@@ -34,7 +34,7 @@ use super::{
     stark_net::{self, Client, Head, NodeDescriptor, ServerIdentity},
     stark_peers::{Manifest, PeerBook, MAX_MANIFEST_BYTES},
     stark_stratum::StarkBackend,
-    stark_treasury,
+    stark_treasury, stark_txindex,
 };
 use crate::{
     checkpoint_authority::{
@@ -1260,6 +1260,38 @@ async fn treasury_loop(state: NodeState, mut stop: watch::Receiver<bool>) {
     }
 }
 
+/// How often the transaction index reads on, once it reached the tip.
+const TX_INDEX_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Indexes transaction ids (`--tx-index`): page after page while it is
+/// behind, then every [`TX_INDEX_EVERY`]. Each turn holds one API worker.
+async fn tx_index_loop(state: NodeState, mut stop: watch::Receiver<bool>) {
+    loop {
+        let Ok(permit) = state.work.clone().acquire_owned().await else {
+            return;
+        };
+        let reading = state.clone();
+        let turn = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            stark_txindex::catch_up(&reading)
+        })
+        .await;
+        let caught_up = match turn {
+            Ok(Ok(caught_up)) => caught_up,
+            Ok(Err(reason)) => {
+                eprintln!("STARK transaction index: {reason}");
+                true
+            }
+            Err(reason) => {
+                eprintln!("STARK transaction index: {reason}");
+                true
+            }
+        };
+        let wait = if caught_up { TX_INDEX_EVERY } else { std::time::Duration::from_millis(50) };
+        tokio::select! { _ = stopped(&mut stop) => return, _ = tokio::time::sleep(wait) => {} }
+    }
+}
+
 async fn new_state(path: PathBuf, wanted: Option<Profile>) -> Result<NodeState, String> {
     tokio::task::spawn_blocking(move || NodeState::new(Arc::new(open_db(&path, wanted)?.0)))
         .await
@@ -1356,6 +1388,11 @@ async fn serve(options: Options) -> Result<(), String> {
         pre_genesis.check(wanted)?;
     }
     let authority_dir = options.get("--authority").map(PathBuf::from);
+    let tx_index = match options.get("--tx-index") {
+        None | Some("no") => false,
+        Some("yes") => true,
+        _ => return Err("--tx-index must be yes or no".into()),
+    };
     let announce = match options.get("--announce") {
         None | Some("yes") => true,
         Some("no") => false,
@@ -1646,6 +1683,9 @@ async fn serve(options: Options) -> Result<(), String> {
     }
     if state.treasury.is_some() {
         workers.push(tokio::spawn(treasury_loop(state.clone(), stop.clone())));
+    }
+    if tx_index {
+        workers.push(tokio::spawn(tx_index_loop(state.clone(), stop.clone())));
     }
     // The accept loop never ends by itself: it is aborted at shutdown.
     let mut stratum_task = None;
@@ -2084,6 +2124,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                     "--pre-genesis",
                     "--share-to",
                     "--treasury",
+                    "--tx-index",
                 ],
             )?)
             .await
@@ -2144,6 +2185,8 @@ keeps its chain.\n\
         any origin, its own rates; also ZOKA_PQ_PUBLIC_API)\n\
         [--treasury FILE]   (the treasury wallets the team publishes with their full view\n\
         keys: GET /treasury shows them, and /supply/circulating leaves out what they hold)\n\
+        [--tx-index yes]   (index transaction ids so GET /transactions/TXID finds a payment\n\
+        at any height, not only in the last 720 blocks: for explorers and exchanges)\n\
   sync --db MIRROR_DIR [--peer DESCRIPTOR] [--network NAME] [--max-blocks 8192] [--relay N0|none]\n\
   broadcast --tx FILE [--peer DESCRIPTOR | --network NAME] [--relay N0|none]\n\
   identity --identity FILE [--network NAME]   (prints the endpoint id and ML-DSA key id a\n\
