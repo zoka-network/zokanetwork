@@ -133,6 +133,29 @@ está en las etapas, más abajo.
 - [ ] **La tesorería a la vista** (D11): la clave de vista completa de una
       billetera de prueba muestra el saldo y los gastos en el explorador
       del ensayo, y no deja gastar.
+- [ ] **El recorrido de los tokens del premine** (pedido del usuario el
+      13/12). Lo practica el usuario de punta a punta, con billeteras de
+      prueba, en una mainnet de ensayo en la PC; al final se tira todo:
+  1. Crear las cuatro billeteras como en la ceremonia, con la frase en
+     papel: Desarrollo, Liquidez, Comunidad y Operaciones.
+  2. Génesis con el premine a la `ZQKEY…` de Desarrollo.
+  3. Armar el archivo de la tesorería con las tres claves de vista, encender
+     el nodo con `serve --treasury` y ver las tres en la página «Tesorería»
+     del ZokaScan de ensayo.
+  4. En la apertura, restaurar Desarrollo en ZSilent Mainnet con sus 24
+     palabras y hacer los tres pagos, uno por bloque: 1.500.000 a Liquidez,
+     1.000.000 a Comunidad y 500.000 a Operaciones.
+  5. Sacar Desarrollo de ZSilent y ver que «Tesorería» la sigue mostrando con
+     2.000.000 menos las comisiones. Si ZSilent no tiene una forma simple de
+     sacar una billetera, se agrega.
+  6. Un tramo del mes: restaurar Desarrollo otra vez y pagar 83.333,33 a
+     Operaciones.
+  7. Una venta: pagar desde Operaciones al depósito de Bitnex (dirección con
+     código) y ver que lo acredita.
+
+  Se anota cuánto tarda cada paso y qué le cuesta al usuario. Lo que cueste
+  se arregla en ZSilent o en [MAINNET-GENESIS.md](MAINNET-GENESIS.md) antes de
+  la fase 4.
 
 ### Fase 4 (5 al 20/1): servidores y claves
 
