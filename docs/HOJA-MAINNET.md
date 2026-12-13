@@ -83,6 +83,23 @@ está en las etapas, más abajo.
   - rotación de clave por altura;
   - recuperación desde un respaldo.
 - [ ] Dificultad inicial fijada con el hashrate de la testnet.
+- [ ] **Bloques llenos durante una hora** (D13): 16 pagos de 8 salidas por
+      bloque. Se mide:
+  - el tiempo de validación por bloque en una máquina como los VPS
+    (4 CPU, 7 GB);
+  - el tamaño de los bloques y la memoria;
+  - cuánto tarda en sincronizar un nodo nuevo;
+  - cuánto tarda ZKAPriv en el teléfono de 32 bits.
+
+  El resultado va a `docs/CAPACIDAD-MAINNET.md`, que se publica con la
+  mainnet.
+- [ ] **Rotación de 2 de 3 a 4 de 6 por altura** (D12), con tres claves de
+      prueba en el papel de los operadores de afuera. Además:
+  - con 3 de las 6 caídas la finalidad se frena y salta la alerta;
+  - con las nuestras solas no alcanza para firmar.
+- [ ] **La tesorería a la vista** (D11): la clave de vista completa de una
+      billetera de prueba muestra el saldo y los gastos en el explorador
+      del ensayo, y no deja gastar.
 
 ### Fase 4 (5 al 20/1): servidores y claves
 
@@ -91,8 +108,23 @@ está en las etapas, más abajo.
       disco.
 - [ ] Ceremonia de 2 de 3 (PC + VPS 1 + VPS 2) con claves nuevas, y la
       billetera del premine creada sin conexión.
+- [ ] **Las tres billeteras de la tesorería** (D10 y D11), creadas sin
+      conexión y con la frase solo en papel:
+  - la fría del premine, que queda como **Desarrollo**;
+  - **Liquidez**;
+  - **Comunidad**.
+
+  De cada una sale su clave de vista completa
+  (`show-view-key` sin `--incoming`), que se publica.
 - [ ] API, explorador y billetera web de la mainnet, y la mainnet en las
       alertas.
+- [ ] **Página «Tesorería» en el ZokaScan de la mainnet** (D11): las tres
+      billeteras con su saldo y sus movimientos, leídos con las claves de vista
+      publicadas. Al lado, el calendario de Desarrollo, para comparar lo
+      liberado con lo prometido.
+- [ ] **Circulante** en la API (`/supply/circulating`): lo minado más lo que
+      ya salió de las tres billeteras de la tesorería, calculado con sus claves
+      de vista. Corrige la regla del 10/12, que dejaba afuera todo el premine.
 
 ### Fase 5 (20 al 31/1): apps, textos y ensayo 3 en los VPS
 
@@ -103,6 +135,22 @@ está en las etapas, más abajo.
       `SECURITY.md`, `EXTERNAL-REVIEW.md`, la hoja de ruta de zoka.network
       (pasa a febrero de 2027), los papers y el anuncio.
 - [ ] Montos del programa de recompensas (se deciden en enero) y papers 3.0.
+      Las recompensas se pagan desde la billetera Comunidad (D10).
+- [ ] Textos del premine [publica]: el reparto, el calendario de Desarrollo y
+      las tres claves de vista, en los lugares donde hoy dice solo «5.000.000
+      para el equipo, sin bloqueo»:
+  - la página de tokenomics y la sección 07 de zoka.network;
+  - los papers;
+  - [LISTADO-DATOS.md](LISTADO-DATOS.md), que ya trae la pregunta de los
+    formularios sobre si está bloqueado;
+  - el anuncio.
+- [ ] **Guía para operadores de autoridad** (D12), en
+      `docs/OPERADOR-AUTORIDAD.md`, con:
+  - lo que hace falta: un servidor propio, que esté prendido casi siempre,
+    alertas y respaldo de la clave;
+  - la ceremonia de la clave;
+  - qué pasa si el operador se cae;
+  - cómo se lo saca por altura.
 
 ### Fase 6 (T−7, primera semana de febrero)
 
@@ -117,6 +165,16 @@ está en las etapas, más abajo.
       semillas y autoridad, sitios y anuncio
       ([MAINNET-GENESIS.md](MAINNET-GENESIS.md)).
 - [ ] Controles a T+1 h y T+24 h.
+- [ ] Desde el bloque 2, cuando el premine ya se puede gastar, un solo pago de
+      la billetera fría (D10, D11):
+  - 1.500.000 a Liquidez;
+  - 1.000.000 a Comunidad;
+  - 500.000 a la billetera de operaciones del equipo. Es el 20 % de
+    Desarrollo, libre para vender desde el génesis.
+
+  Quedan 2.000.000 en Desarrollo, y se ve en la página «Tesorería».
+- [ ] Cada mes, durante 24 meses, Desarrollo libera 83.333,33 a la billetera
+      de operaciones. El último tramo ajusta el redondeo.
 
 ## Dónde estamos
 
@@ -230,6 +288,41 @@ Cada una dice qué etapa frena. La recomendación va primero.
 - **D4:** los dos VPS de hoy. La mainnet corre al lado de la testnet, con
   servicios, puertos y carpetas propios.
 
+**Respuestas del usuario del 13/12:** surgieron de una revisión de documentos
+que el usuario le pidió a otro asistente. Esa revisión no encontró fallas de
+código, pero marcó tres puntos que los exchanges y la comunidad van a
+preguntar.
+
+- **D10, reparto del premine:**
+
+  | Parte | Monto | Para qué |
+  | --- | --- | --- |
+  | Desarrollo | 2.500.000 (50 %) | Sostener el desarrollo y los servidores |
+  | Liquidez | 1.500.000 (30 %) | Mercados en exchanges y market maker |
+  | Comunidad | 1.000.000 (20 %) | Recompensas por fallas, faucet y premios a quien construya |
+
+- **D11, la tesorería a la vista:**
+  - Desarrollo, Liquidez y Comunidad van cada una en su billetera, y se
+    publica la clave de vista completa de las tres. Cualquiera ve en ZokaScan
+    el saldo y los movimientos, y nadie puede gastar con esa clave.
+  - Desarrollo libera el **20 % desde el génesis** (500.000, libres para
+    vender y sostener el desarrollo desde el primer día). El resto, 2.000.000,
+    sale en 24 tramos mensuales de 83.333,33.
+  - Es un compromiso publicado; el consenso no lo impone.
+  - La billetera de operaciones, que recibe lo liberado y desde la que se
+    vende, no se publica.
+- **D12, autoridades:** se lanza con 2 de 3, todas nuestras. Dentro de los 6
+  meses se pasa a **4 de 6**, sumando 3 operadores independientes (exchanges
+  que listen ZOKA o gente de la comunidad con nodo propio). Así, ni el equipo
+  solo ni los de afuera solos alcanzan para firmar. El cambio es por altura,
+  sin reiniciar la cadena: el código ya acepta hasta 8 firmantes y un umbral
+  nuevo en cada rotación.
+- **D13, capacidad:** la mainnet arranca con 16 pagos por bloque, unos 11.700
+  por día (y cada pago tiene hasta 8 salidas). En la fase 3 se mide una hora
+  de bloques llenos y el resultado se publica. El tope se sube por altura
+  cuando el uso pase la mitad (un promedio de más de 8 pagos por bloque
+  durante una semana), probado antes en la testnet.
+
 | # | Decisión | Recomendación | Frena |
 | --- | --- | --- | --- |
 | D1 | **Economía de la mainnet** | **Decidida el 10/12:** igual que la testnet | — |
@@ -240,6 +333,10 @@ Cada una dice qué etapa frena. La recomendación va primero.
 | D6 | **Revisión y recompensas** | **Decidida el 12/12:** la revisión es del equipo y de los usuarios. Quedan los montos del programa de recompensas de `SECURITY.md`, que se deciden en enero | 5 |
 | D7 | **Asesoramiento legal y fiscal** del premine y del listado | Hacerlo en paralelo; no frena lo técnico | 7 |
 | D8 | **Día de lanzamiento** | En febrero de 2027. El usuario elige el día cuando el ensayo 3 (fase 5) sale sin fallas | 7 |
+| D10 | **Reparto del premine** | **Decidido el 13/12:** Desarrollo 50 %, Liquidez 30 %, Comunidad 20 % | 5 |
+| D11 | **Qué se demuestra del premine** | **Decidido el 13/12:** claves de vista públicas; Desarrollo libera el 20 % al génesis y el resto en 24 meses | 4 |
+| D12 | **Autoridades independientes** | **Decidido el 13/12:** 4 de 6 dentro de los 6 meses del lanzamiento | — |
+| D13 | **Tope de pagos por bloque** | **Decidido el 13/12:** 16 al génesis, medido en la fase 3, se sube por altura con más de la mitad de uso | 3 |
 | D9 | **Los mineros cuando termina la emisión** (unos 7,4 años después del génesis): cobran solo las comisiones, que son fijas, así que como mucho unos 0,013 ZOKA por bloque con 16 pagos. La página de tokenomics promete suministro fijo, sin emisión de cola | Decidirlo junto con la economía de la mainnet. Hay tiempo: se puede cambiar por altura (comisiones o capacidad), pero cuanto antes se diga, mejor | — |
 
 ## Etapas
@@ -609,14 +706,26 @@ En todas, para la mainnet (decidido el 9/12):
 - [ ] **T+1 h:** checkpoints de a uno por bloque, pares externos conectados,
       primeros pagos y explorador al día.
 - [ ] **El anuncio dice de frente:**
-  - el premine y su destino;
-  - que los checkpoints son del equipo y el criterio para retirarlos.
+  - el reparto del premine (D10), el calendario de Desarrollo y las tres
+    claves de vista (D11);
+  - que los checkpoints arrancan con 2 de 3 del equipo y pasan a 4 de 6 con
+    operadores independientes dentro de los 6 meses (D12);
+  - el tope de pagos por bloque y su medición (D13).
 
 ### Después del lanzamiento
 
-- Retirar los checkpoints del equipo a medida que crezca la cadena, con un
-  criterio público. Antes, darles a los exchanges otra regla de finalidad
-  (Bitnex hoy depende de ellos).
+- **Meses 1 a 6: autoridad 4 de 6** (D12).
+  - Buscar 3 operadores independientes; cada uno hace su ceremonia con la
+    guía `OPERADOR-AUTORIDAD.md`.
+  - Release con la rotación por altura, probada antes en la testnet.
+  - Se avisa en Discord y en la web con la fecha de la altura.
+- Más adelante, retirar los checkpoints del todo a medida que crezca la
+  cadena, con un criterio público. Antes, darles a los exchanges otra regla
+  de finalidad (Bitnex hoy depende de ellos).
+- **Cada mes, 24 meses:** el tramo de Desarrollo (D11), visible en la página
+  «Tesorería».
+- **Capacidad** (D13): mirar el uso por bloque cada semana. Si pasa la mitad,
+  preparar la suba por altura.
 - Pools: el RPC del estilo monerod (opción A) y la comisión según la
   ocupación, por altura. La coinbase con varias salidas ya sale con la
   mainnet.
