@@ -1,14 +1,19 @@
-# Minero de Zoka Quantic Testnet v3 por línea de comandos, para Windows.
+# Minero de Zoka Quantic por línea de comandos, para Windows. El mismo script
+# va en el kit de la testnet y en el de la mainnet: la red sale del archivo
+# "network" que build-cli-miner.ps1 -Network mainnet deja al lado. Sin ese
+# archivo es la testnet, como siempre.
 #
-# Todo queda dentro de la carpeta del paquete, en .\data\quantic-testnet-v2,
-# con el mismo orden que ZSilent 4.0: node (la cadena y la identidad del nodo),
-# wallets y wallet-mirror (la copia de la cadena que leen las wallets). El nodo
-# llega a la red por los relays de Zoka y de n0, sin abrir puertos. Su API va en
-# 127.0.0.1:9180, así que puede convivir con ZSilent; el Stratum para XMRig, en
-# 127.0.0.1:3333, el mismo puerto que el Stratum de ZSilent (-StratumPort lo
-# cambia). No tiene sentido minar con los dos a la vez: se reparten la CPU.
+# Todo queda dentro de la carpeta del paquete, en .\data\quantic-testnet-v3
+# (.\data\quantic-mainnet en la mainnet), con el mismo orden que ZSilent:
+# node (la cadena y la identidad del nodo), wallets y wallet-mirror (la copia
+# de la cadena que leen las wallets). El nodo llega a la red por los relays de
+# Zoka y de n0, sin abrir puertos. Su API va en 127.0.0.1:9180 (9280 en la
+# mainnet), así que puede convivir con ZSilent (9140 y 9240); el Stratum para
+# XMRig, en 127.0.0.1:3333 (3334 en la mainnet), el mismo puerto que el
+# Stratum de ZSilent de esa red (-StratumPort lo cambia). No tiene sentido
+# minar con los dos a la vez: se reparten la CPU.
 #
-# En la testnet el nodo no mina solo: mina XMRig a través de su Stratum. Si
+# El nodo no mina solo: mina XMRig a través de su Stratum. Si
 # XMRig está al lado de este script, "mine" lo arranca. "get-xmrig" lo baja de
 # sus releases oficiales y controla el SHA-256 publicado. Si Windows Defender
 # lo borra o lo frena, los dos lo explican, abren Seguridad de Windows y
@@ -25,7 +30,8 @@ param(
     [string]$Command = "help",
     [string]$Wallet = "miner",
     [int]$Threads = 0,
-    [int]$StratumPort = 3333,
+    # 0: el de la red (3333 en la testnet, 3334 en la mainnet).
+    [int]$StratumPort = 0,
     [string]$Xmrig = "",
     # Modo Tor (opcional): el SOCKS de un Tor que ya corre, 127.0.0.1:9150 el
     # de Tor Browser o 127.0.0.1:9050 el de tor.exe.
@@ -40,22 +46,40 @@ $StratumPortGiven = $PSBoundParameters.ContainsKey("StratumPort")
 $Root = $PSScriptRoot
 $Zoka = Join-Path $Root "zoka.exe"
 $Network = "testnet"
-$Data = Join-Path $Root "data\quantic-testnet-v3"
-# La testnet v3 es una cadena nueva: el nodo empieza de cero, y las wallets de
-# la v2 (las mismas frases, las mismas direcciones) pasan una sola vez.
-$Old = Join-Path $Root "data\quantic-testnet-v2"
-$Marker = Join-Path $Data "migrated-from-v2"
-if ((Test-Path -LiteralPath (Join-Path $Old "wallets")) -and -not (Test-Path -LiteralPath $Marker)) {
-    New-Item -ItemType Directory -Force -Path (Join-Path $Data "wallets") | Out-Null
-    Get-ChildItem -LiteralPath (Join-Path $Old "wallets") -File | ForEach-Object {
-        $to = Join-Path (Join-Path $Data "wallets") $_.Name
-        if (-not (Test-Path -LiteralPath $to)) { Copy-Item -LiteralPath $_.FullName -Destination $to }
-    }
-    New-Item -ItemType File -Path $Marker | Out-Null
+$NetworkFile = Join-Path $Root "network"
+if ((Test-Path -LiteralPath $NetworkFile) -and ((Get-Content -LiteralPath $NetworkFile -Raw).Trim() -eq "mainnet")) {
+    $Network = "mainnet"
 }
+if ($Network -eq "mainnet") {
+    $Title = "Zoka Quantic Mainnet CLI miner"
+    $Data = Join-Path $Root "data\quantic-mainnet"
+    $ApiBind = "127.0.0.1:9280"
+    $DefaultStratumPort = 3334
+    $ViewKeyPage = "the explorer's My wallet page (zoka.network links to it)"
+    $AutostartName = "Zoka Mainnet CLI miner"
+} else {
+    $Title = "Zoka Quantic Testnet v3 CLI miner"
+    $Data = Join-Path $Root "data\quantic-testnet-v3"
+    $ApiBind = "127.0.0.1:9180"
+    $DefaultStratumPort = 3333
+    $ViewKeyPage = "https://zokascan.cc/wallet"
+    $AutostartName = "Zoka CLI miner"
+    # La testnet v3 es una cadena nueva: el nodo empieza de cero, y las wallets de
+    # la v2 (las mismas frases, las mismas direcciones) pasan una sola vez.
+    $Old = Join-Path $Root "data\quantic-testnet-v2"
+    $Marker = Join-Path $Data "migrated-from-v2"
+    if ((Test-Path -LiteralPath (Join-Path $Old "wallets")) -and -not (Test-Path -LiteralPath $Marker)) {
+        New-Item -ItemType Directory -Force -Path (Join-Path $Data "wallets") | Out-Null
+        Get-ChildItem -LiteralPath (Join-Path $Old "wallets") -File | ForEach-Object {
+            $to = Join-Path (Join-Path $Data "wallets") $_.Name
+            if (-not (Test-Path -LiteralPath $to)) { Copy-Item -LiteralPath $_.FullName -Destination $to }
+        }
+        New-Item -ItemType File -Path $Marker | Out-Null
+    }
+}
+if (-not $StratumPortGiven) { $StratumPort = $DefaultStratumPort }
 $NodeDir = Join-Path $Data "node"
 $Descriptor = Join-Path $NodeDir "peer.json"
-$ApiBind = "127.0.0.1:9180"
 $Api = "http://$ApiBind"
 $Stratum = "127.0.0.1:$StratumPort"
 $NodeLog = Join-Path $Data "node.log"
@@ -495,7 +519,7 @@ function Start-Mining {
 # que abre "mine" minimizado al iniciar sesión, con las mismas opciones.
 function Set-Autostart([bool]$On) {
     $startup = [Environment]::GetFolderPath("Startup")
-    $link = Join-Path $startup "Zoka CLI miner ($Wallet).lnk"
+    $link = Join-Path $startup "$AutostartName ($Wallet).lnk"
     if (-not $On) {
         if (Test-Path -LiteralPath $link) {
             Remove-Item -LiteralPath $link
@@ -510,7 +534,7 @@ function Set-Autostart([bool]$On) {
     }
     $mineArgs = @("mine", "-Wallet", $Wallet)
     if ($Threads -gt 0) { $mineArgs += @("-Threads", "$Threads") }
-    if ($StratumPort -ne 3333) { $mineArgs += @("-StratumPort", "$StratumPort") }
+    if ($StratumPort -ne $DefaultStratumPort) { $mineArgs += @("-StratumPort", "$StratumPort") }
     if ($Xmrig) { $mineArgs += @("-Xmrig", (Resolve-Path -LiteralPath $Xmrig).Path) }
     if ($Tor) { $mineArgs += @("-Tor", $Tor) }
     $shell = New-Object -ComObject WScript.Shell
@@ -519,7 +543,7 @@ function Set-Autostart([bool]$On) {
     $lnk.Arguments = "-NoProfile -ExecutionPolicy Bypass -File " + (Join-Arguments (@($PSCommandPath) + $mineArgs))
     $lnk.WorkingDirectory = $Root
     $lnk.WindowStyle = 7  # minimizada
-    $lnk.Description = "Zoka Quantic CLI miner: mine with wallet '$Wallet'"
+    $lnk.Description = "${Title}: mine with wallet '$Wallet'"
     $lnk.Save()
     Say "Mining now starts with Windows, minimized, when you sign in (wallet '$Wallet')." "Cyan"
     Say "It needs no password. To stop it from starting: dont-start-with-windows.cmd" "Cyan"
@@ -575,7 +599,7 @@ switch ($Command) {
         if (-not (Test-WalletExists)) { throw "There is no wallet '$Wallet' yet." }
         $p = Read-Password "Password of wallet '$Wallet'"
         Say "Your view key. It shows every payment and the balance of this wallet (paste it in" "Cyan"
-        Say "https://zokascan.cc/wallet, which reads it inside your browser); it cannot spend." "Cyan"
+        Say "$ViewKeyPage, which reads it inside your browser); it cannot spend." "Cyan"
         Say "Share it only as you would a bank statement: it cannot be revoked." "Yellow"
         Invoke-WithPassword $p { & $Zoka quantic-pq-wallet show-view-key --network $Network --dir $Data --name $Wallet --password-env ZOKA_CLI_PASSWORD --json } |
             ForEach-Object { if ($_ -match '"view_key":"([^"]+)"') { $Matches[1] } else { $_ } }
@@ -619,18 +643,18 @@ switch ($Command) {
         Say "Both are public. To offer this node as a seed, keep it running all day and send them to the Zoka team." "Cyan"
     }
     default {
-        Say "Zoka Quantic Testnet v3 CLI miner. Commands:"
+        Say "$Title. Commands:"
         Say "  create-wallet   a new wallet (shows its 24 words once)"
         Say "  restore-wallet  a wallet from its 24 words"
         Say "  get-xmrig       download XMRig $XmrigVersion from its official releases and check its SHA-256"
         Say "  address         the address you share to get paid"
-        Say "  view-key        a key that shows your balance (zokascan.cc/wallet) and cannot spend"
+        Say "  view-key        a key that shows your balance in the explorer and cannot spend"
         Say "  mine            run the node, and XMRig if it is next to this script (-Threads n); restarts them if they stop"
         Say "  autostart       start mining when you sign in to Windows (autostart -Off undoes it)"
         Say "  balance         your balance"
         Say "  status          height, peers and miners"
         Say "  node-id         this node's public ids, to offer it as a seed"
-        Say "Options: -Wallet <name> (default: miner), -Threads n, -StratumPort n (default: 3333), -Xmrig <path to xmrig.exe>,"
+        Say "Options: -Wallet <name> (default: miner), -Threads n, -StratumPort n (default: $DefaultStratumPort), -Xmrig <path to xmrig.exe>,"
         Say "  -Tor 127.0.0.1:9150 (optional Tor mode, through a running Tor such as Tor Browser's)."
         Say "Data lives in .\data next to this script."
     }

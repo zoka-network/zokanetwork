@@ -1,11 +1,11 @@
 # Zoka Quantic Testnet v3 CLI miner
 
 Mine the **Zoka Quantic Testnet v3** from a terminal, without the desktop
-wallet. This package is the Zoka node (`zoka`, the same one ZSilent 5.1 runs
+wallet. This package is the Zoka node (`zoka`, the same one ZSilent runs
 inside) plus a few scripts that create a wallet, download XMRig, start the node
 so XMRig can mine through it, and show your balance.
 
-> **Prefer an app?** Use **ZSilent 5.1**, the official desktop wallet for
+> **Prefer an app?** Use **ZSilent**, the official desktop wallet for
 > Windows: the same node and the same network, with buttons instead of
 > commands.
 
@@ -23,7 +23,7 @@ so XMRig can mine through it, and show your balance.
 
 | File | What for |
 | --- | --- |
-| `zoka` / `zoka.exe` | The Zoka Quantic node and wallet (version 5.1.5) |
+| `zoka` / `zoka.exe` | The Zoka Quantic node and wallet (the version in the package's name) |
 | `zoka-miner.ps1` / `zoka-miner.sh` | One script for every step below |
 | `*.cmd` (Windows) | Double-click shortcuts to that script, numbered in order: `1-create-wallet`, `2-get-xmrig`, `3-start-mining` |
 | `SHA256SUMS.txt` | The hashes of every file in the package |
@@ -46,12 +46,12 @@ Compare the file's SHA-256 with the one published next to it in the release:
 
 ```powershell
 # Windows (PowerShell)
-Get-FileHash .\zoka-cli-miner-5.1.5-windows-x64.zip -Algorithm SHA256
+Get-FileHash .\zoka-cli-miner-<version>-windows-x64.zip -Algorithm SHA256
 ```
 
 ```bash
 # Linux
-sha256sum zoka-cli-miner-5.1.5-linux-x64.tar.gz
+sha256sum zoka-cli-miner-<version>-linux-x64.tar.gz
 ```
 
 If they do not match, do not run it: download it again from the official
@@ -61,7 +61,7 @@ release.
 
 - **Windows:** unzip the package anywhere (for example in Documents) and
   double-click **`1-create-wallet.cmd`**.
-- **Linux:** `tar xzf zoka-cli-miner-5.1.5-linux-x64.tar.gz`, `cd` into the
+- **Linux:** `tar xzf zoka-cli-miner-<version>-linux-x64.tar.gz`, `cd` into the
   folder and run `./zoka-miner.sh create-wallet`.
 
 Choose a password (at least 8 characters). Then you will see **24 words**:
@@ -247,7 +247,7 @@ and an always-on node can become a
   identity get in each other's way on the network. Every install creates its
   own.
 - Your **24 words** are the backup. With them you can restore the wallet in this
-  package or in ZSilent 5.1, on any computer.
+  package or in ZSilent, on any computer.
 - You can also make an encrypted copy in a file:
   `zoka quantic-pq-wallet backup --network testnet --dir data/quantic-testnet-v3 --name miner --out <file>`
 
@@ -261,7 +261,7 @@ and an always-on node can become a
 Both listen on this computer only. Towards the internet the node uses QUIC
 (UDP) and the relays of Zoka and n0, with no open ports.
 
-The API does not clash with ZSilent 5.1's. The Stratum uses the same port as
+The API does not clash with ZSilent's (9140). The Stratum uses the same port as
 ZSilent's, though: if ZSilent's Stratum is on, pick another one with
 `zoka-miner.ps1 mine -StratumPort 3334` or `./zoka-miner.sh mine --stratum-port 3334`.
 Either way, do not mine with both at once: they share the same CPU.
