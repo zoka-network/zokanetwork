@@ -128,6 +128,85 @@ fn a_rotation_in_the_authority_file_means_the_same_in_both() {
     assert!(!both(&pair((1, 0), (3, 2), 99)), "the new key before its height");
 }
 
+/// D12 de la hoja de la mainnet: se lanza con 2 de 3 del equipo y, desde una
+/// altura, firman 4 de 6 con tres operadores de afuera. Desde ahí ni las tres
+/// claves del equipo ni las tres de afuera alcanzan solas, en el nodo y en
+/// `zoka-light` por igual.
+#[test]
+fn two_of_three_opens_to_four_of_six_and_neither_side_signs_alone() {
+    use crate::checkpoint_authority::CheckpointError;
+    use crate::economics::QUANTIC_PQ_MAINNET_CHAIN_ID as CHAIN;
+    // 0, 1 y 2 son del equipo; 3, 4 y 5, los operadores de afuera.
+    let signing: Vec<HybridSigningKey> = (0u8..6)
+        .map(|i| {
+            let ed25519 = ed25519_dalek::SigningKey::from_bytes(&[70 + i; 32]);
+            HybridSigningKey::from_parts(ed25519, &[80 + i; zoka_pq::ML_DSA_65_SEED_BYTES]).unwrap()
+        })
+        .collect();
+    let key = |i: usize| {
+        let public = signing[i].verifying_key();
+        serde_json::json!({
+            "label": format!("key {i}"),
+            "ed25519": hex::encode(public.ed25519().as_bytes()),
+            "mldsa65": hex::encode(public.mldsa().to_bytes()),
+        })
+    };
+    // Las del equipo conservan su lugar: 0, 1 y 2 antes y después.
+    let file = serde_json::json!({
+        "schema": "zoka-quantic-checkpoint-authority-v1",
+        "chain_id": CHAIN,
+        "threshold": 2,
+        "keys": [key(0), key(1), key(2)],
+        "rotations": [{
+            "from_height": 100,
+            "threshold": 4,
+            "keys": [key(0), key(1), key(2), key(3), key(4), key(5)],
+            "note": "three independent operators join",
+        }],
+    })
+    .to_string();
+    let node = crate::checkpoint_authority::authority_keys_from_file(&file, CHAIN).unwrap().unwrap();
+    let light = zoka_light::checkpoint::authority_from_file(&file, CHAIN).unwrap().unwrap();
+    assert_eq!((light.at(99).threshold(), light.at(99).keys().len()), (2, 3));
+    assert_eq!((light.at(100).threshold(), light.at(100).keys().len()), (4, 6));
+
+    let hash = "cd".repeat(32);
+    let signed = |who: &[usize], height: u64| {
+        let mut cp = SignedCheckpoint::cosign(&signing[who[0]], who[0] as u8, CHAIN, height, &hash);
+        for &i in &who[1..] {
+            assert!(cp.merge(&SignedCheckpoint::cosign(&signing[i], i as u8, CHAIN, height, &hash)));
+        }
+        cp
+    };
+    let both = |cp: &SignedCheckpoint| {
+        let in_light = zoka_light::checkpoint::SignedCheckpoint::from_json(&serde_json::to_string(cp).unwrap())
+            .unwrap()
+            .verify_with(&light)
+            .is_ok();
+        let in_node = cp.verify(&node).is_ok();
+        assert_eq!(in_node, in_light, "the node and zoka-light disagree at {}", cp.height);
+        in_node
+    };
+    assert!(both(&signed(&[0, 1], 99)), "two of the team before the height");
+    assert!(!both(&signed(&[3, 4, 5], 99)), "the operators before their height");
+    assert!(!both(&signed(&[0, 1], 100)), "two of six");
+    assert!(!both(&signed(&[0, 1, 2], 100)), "the whole team alone");
+    assert!(!both(&signed(&[3, 4, 5], 100)), "the three operators alone");
+    assert!(both(&signed(&[0, 1, 2, 4], 100)), "the team and one operator");
+    assert!(both(&signed(&[1, 2, 3, 5], 9_000)), "two and two");
+    assert!(both(&signed(&[0, 1, 2, 3, 4, 5], 100)), "all six");
+    assert_eq!(
+        signed(&[0, 1, 2], 100).verify(&node),
+        Err(CheckpointError::Incomplete { have: 3, need: 4 })
+    );
+    assert_eq!(
+        zoka_light::checkpoint::SignedCheckpoint::from_json(&serde_json::to_string(&signed(&[3, 4, 5], 100)).unwrap())
+            .unwrap()
+            .verify_with(&light),
+        Err(zoka_light::checkpoint::CheckpointError::Incomplete { have: 3, need: 4 })
+    );
+}
+
 #[test]
 fn the_real_checkpoint_verifies_in_both() {
     let node: SignedCheckpoint = serde_json::from_str(REAL).unwrap();
