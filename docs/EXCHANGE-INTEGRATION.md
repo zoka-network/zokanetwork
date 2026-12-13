@@ -37,7 +37,8 @@ Download the release and **verify its signature** before running it
 #    the node's network identity (it is created on the first start).
 export ZOKA_PQ_PASSWORD='<node identity password>'
 zoka quantic-pq-node serve --network testnet \
-  --db ./zoka/node/db --identity ./zoka/node/node.identity --api 127.0.0.1:9140
+  --db ./zoka/node/db --identity ./zoka/node/node.identity --api 127.0.0.1:9140 \
+  --tx-index yes
 
 # 2. The hot wallet. Write the recovery phrase down offline: it is shown once
 #    and it is the only way to restore the wallet.
@@ -56,6 +57,15 @@ zoka quantic-pq-wallet-rpc --network testnet --dir ./zoka/wallet --name exchange
   --password-env ZOKA_WALLET_PASSWORD --rpc-token-env ZOKA_RPC_TOKEN \
   --api http://127.0.0.1:9140 --rpc-bind 127.0.0.1:18090
 ```
+
+`--tx-index yes` (5.4.0 on) keeps a small index of transaction ids, so your
+support team can look up any payment by its txid with
+`GET http://127.0.0.1:9140/transactions/{txid}`, however old it is. The node
+builds the index in the background after it starts; until it catches up, and
+on a node without it, the lookup covers the mempool and the last 720 blocks (a
+day). The answer gives the block, its height and the confirmations, never an
+amount or an address. Every route of the node's API is described in
+[API.md](API.md).
 
 Instead of environment variables, a service can read both secrets from files
 (5.1.5 on): `--password-file FILE` and `--rpc-token-file FILE`, each holding
@@ -350,6 +360,10 @@ Three things that break code written for the testnet:
 
 ## 13. Changes to the wallet server
 
+- **5.4.0**: nothing changes in the wallet server. The node gains
+  `--tx-index yes`, so `GET /transactions/{txid}` finds a payment at any
+  height (see [Setup](#2-setup)), and `GET /mining` with the difficulty,
+  hashrate and block reward.
 - **5.1.5**: `synced` also requires the node to be in step with the network
   (`network_height`, `node_in_step`, `not_synced_reason` in `get_info`); an
   unknown `request_id` answers `-32006` instead of `-32602`; `consolidate`

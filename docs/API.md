@@ -19,7 +19,9 @@ and withdrawals: see [EXCHANGE-INTEGRATION.md](EXCHANGE-INTEGRATION.md).
 Any node serves the same API on its own machine:
 
 ```text
-zoka quantic-pq serve --network mainnet --public-api 127.0.0.1:9181 --tx-index yes
+zoka quantic-pq-node serve --network mainnet \
+  --db ./zoka/node/db --identity ./zoka/node/node.identity \
+  --public-api 127.0.0.1:9181 --tx-index yes
 ```
 
 - `--public-api` serves the read-only routes below, plus the two `POST`
