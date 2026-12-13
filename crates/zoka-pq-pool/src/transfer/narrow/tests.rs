@@ -350,3 +350,30 @@ fn what_each_version_costs() {
         }
     }
 }
+
+/// A block full of payments of one shape (D13 of the mainnet sheet): what its
+/// proofs weigh and how long verifying them takes. A node verifies a block's
+/// payments one after the other (`ledger::apply`), and the proof is nearly
+/// all of that work. Run it by name, in release, on an idle machine.
+#[test]
+#[ignore = "proves two payments and verifies two full blocks; run with --ignored"]
+fn what_a_full_block_costs() {
+    let block = crate::ledger::MAX_BLOCK_TRANSACTIONS;
+    eprintln!("\n| shape | payments | proofs | verify one by one | per payment |");
+    eprintln!("| --- | ---: | ---: | ---: | ---: |");
+    for inputs in [2, 8] {
+        let (s, w) = super::super::mutations::shape(inputs.min(3), inputs);
+        let proof = prove_transfer_as(&s, &w, PROOF_V4).unwrap();
+        let started = std::time::Instant::now();
+        for _ in 0..block {
+            verify_transfer(&s, &proof).unwrap();
+        }
+        let verifying = started.elapsed();
+        eprintln!(
+            "| {inputs}x{TRANSFER_OUTPUTS} | {block} | {:.2} MB | {:.2} s | {:.0} ms |",
+            (proof.proof.len() * block) as f64 / 1_000_000.0,
+            verifying.as_secs_f64(),
+            verifying.as_secs_f64() * 1000.0 / block as f64
+        );
+    }
+}

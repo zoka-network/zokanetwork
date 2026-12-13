@@ -83,16 +83,24 @@ está en las etapas, más abajo.
   - rotación de clave por altura;
   - recuperación desde un respaldo.
 - [ ] Dificultad inicial fijada con el hashrate de la testnet.
+- [x] **Lo que cuesta un bloque lleno** (D13), medido el 13/12 en la PC con
+      `what_a_full_block_costs` (`zoka-pq-pool`):
+  - 16 pagos de 8 entradas pesan 12,7 MB y se verifican en 3,3 s;
+  - 16 de 2 entradas pesan 11,8 MB y se verifican en 2,0 s.
+
+  El CPU no es el límite: es el disco. Con bloques llenos, la cadena crece
+  unos 9 GB por día, y los VPS tienen unos 70 GB libres. Está en
+  [MAINNET-CAPACITY.md](MAINNET-CAPACITY.md), que se publica con la mainnet.
 - [ ] **Bloques llenos durante una hora** (D13): 16 pagos por bloque, de la
-      forma más pesada (8 entradas → 2 salidas). Se mide:
+      forma más pesada (8 entradas → 2 salidas), en una red de ensayo. Se
+      mide:
   - el tiempo de validación por bloque en una máquina como los VPS
     (4 CPU, 7 GB);
   - el tamaño de los bloques y la memoria;
   - cuánto tarda en sincronizar un nodo nuevo;
   - cuánto tarda ZKAPriv en el teléfono de 32 bits.
 
-  El resultado va a `docs/CAPACIDAD-MAINNET.md`, que se publica con la
-  mainnet.
+  Se suma a [MAINNET-CAPACITY.md](MAINNET-CAPACITY.md).
 - [x] **La regla de 2 de 3 a 4 de 6** (D12), con pruebas (13/12):
       `two_of_three_opens_to_four_of_six_and_neither_side_signs_alone`. El
       nodo y `zoka-light` leen el mismo archivo de autoridad y coinciden en
@@ -330,7 +338,7 @@ preguntar.
   solo ni los de afuera solos alcanzan para firmar. El cambio es por altura,
   sin reiniciar la cadena: el código ya acepta hasta 8 firmantes y un umbral
   nuevo en cada rotación.
-- **D13, capacidad:** la mainnet arranca con 16 pagos por bloque, unos 11.700
+- **D13, capacidad:** la mainnet arranca con 16 pagos por bloque, unos 11.500
   por día. Cada pago tiene un solo destinatario: crea siempre 2 salidas, el
   pago y el vuelto (`TRANSFER_OUTPUTS`), y gasta 2, 4 u 8 entradas. Un exchange
   no puede juntar varios retiros en un pago. En la fase 3 se mide una hora
@@ -740,7 +748,10 @@ En todas, para la mainnet (decidido el 9/12):
 - **Cada mes, 24 meses:** el tramo de Desarrollo (D11), visible en la página
   «Tesorería».
 - **Capacidad** (D13): mirar el uso por bloque cada semana. Si pasa la mitad,
-  preparar la suba por altura.
+  preparar la suba por altura. Antes de subir el tope va la poda de pruebas
+  (el punto de abajo): el límite es el disco, no el CPU
+  ([MAINNET-CAPACITY.md](MAINNET-CAPACITY.md)). Mientras tanto, una alerta
+  por disco en los VPS.
 - Pools: el RPC del estilo monerod (opción A) y la comisión según la
   ocupación, por altura. La coinbase con varias salidas ya sale con la
   mainnet.
