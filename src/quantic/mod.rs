@@ -64,6 +64,8 @@ pub mod stark_stratum;
 #[cfg(feature = "quantic-pq")]
 pub mod stark_treasury;
 #[cfg(feature = "quantic-pq")]
+pub mod stark_txindex;
+#[cfg(feature = "quantic-pq")]
 pub mod stark_wallet;
 #[cfg(all(test, feature = "quantic-pq"))]
 mod zoka_light_equivalence;

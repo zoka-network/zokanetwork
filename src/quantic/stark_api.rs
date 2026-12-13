@@ -26,7 +26,7 @@ use super::stark::{
     self,
     Profile,
     protocol::{
-        ledger::{subsidy, ATOMS, MAX_SUPPLY, PREMINE},
+        ledger::{maturity, subsidy, ATOMS, MAX_SUPPLY, PREMINE},
         scan::{
             ScanBlock, ScanBlock2, ScanPage, ScanPage2, ScanTransaction, ScanTransaction2,
             MAX_SCAN_BLOCKS,
@@ -404,6 +404,7 @@ pub fn router(state: NodeState) -> Router {
         .route("/supply/circulating", get(supply_circulating))
         .route("/supply/max", get(supply_max))
         .route("/treasury", get(treasury))
+        .route("/mining", get(mining_summary))
         .route("/network/history", get(network_history))
         .route(
             "/transactions",
@@ -748,6 +749,7 @@ fn public_router_with(state: NodeState, gate: PublicGate) -> Router {
         .route("/supply/circulating", get(supply_circulating))
         .route("/supply/max", get(supply_max))
         .route("/treasury", get(treasury))
+        .route("/mining", get(mining_summary))
         .route("/network/history", get(network_history))
         .route("/address/:short", get(public_address_of))
         .route("/checkpoint", get(latest_checkpoint))
@@ -906,11 +908,56 @@ async fn block_summary(
     .await
 }
 
-/// Canonical blocks searched back from the tip for a confirmed txid: the node
-/// keeps no index of transaction ids. A day of blocks at 120 s.
+/// Canonical blocks searched back from the tip for a confirmed txid the
+/// transaction index does not have (or on a node without one). A day of
+/// blocks at 120 s.
 pub const TX_LOOKUP_BLOCKS: usize = 720;
 
-/// Where a payment is: in this node's mempool or in one of the last
+/// The canonical block that holds `id` and its height: the one the
+/// transaction index names, once read and checked, or one of the last
+/// `recent` canonical blocks. None if neither has it.
+fn locate(state: &NodeState, id: &[u8; 32], recent: usize) -> ApiResult<Option<(u64, Block)>> {
+    let holds = |block: &Block| -> ApiResult<bool> {
+        Ok(stark::decode(block).map_err(ApiError::internal)?.iter().any(|tx| tx.txid() == *id))
+    };
+    if let Some(height) = super::stark_txindex::height_of(&state.storage, id).map_err(ApiError::internal)? {
+        let block = {
+            let _gate = state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"))?;
+            state
+                .storage
+                .get_canonical_block_by_height(u64::from(height))
+                .map_err(ApiError::internal)?
+        };
+        // An entry a reorganization left behind names a block without it.
+        if let Some(block) = block.filter(|block| holds(block).unwrap_or(false)) {
+            return Ok(Some((u64::from(height), block)));
+        }
+    }
+    let tip = {
+        let _gate = state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"))?;
+        state.storage.get_chain_height().map_err(ApiError::internal)?
+    };
+    // Block by block, without holding the gate for the whole search: a
+    // reorganization meanwhile can only make this answer stale.
+    for height in (super::GENESIS_HEIGHT..=tip).rev().take(recent) {
+        let block = {
+            let _gate = state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"))?;
+            state
+                .storage
+                .get_canonical_block_by_height(height)
+                .map_err(ApiError::internal)?
+        };
+        if let Some(block) = block {
+            if holds(&block)? {
+                return Ok(Some((height, block)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Where a payment is: in this node's mempool, in the block the transaction
+/// index names (`serve --tx-index`) or in one of the last
 /// [`TX_LOOKUP_BLOCKS`] canonical blocks. Nothing about who paid whom. Before
 /// it, a wallet that had just sent could not find its own payment anywhere
 /// (3/11/2026: "not found" for a payment that was waiting in the mempool).
@@ -942,34 +989,25 @@ async fn transaction_status(
             }
             state.storage.get_chain_height().map_err(ApiError::internal)?
         };
-        // Block by block, without holding the gate for the whole search: a
-        // reorganization meanwhile can only make this answer stale.
-        for height in (super::GENESIS_HEIGHT..=tip).rev().take(TX_LOOKUP_BLOCKS) {
-            let block = {
-                let _gate = state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"))?;
-                state
-                    .storage
-                    .get_canonical_block_by_height(height)
-                    .map_err(ApiError::internal)?
-            };
-            let Some(block) = block else { continue };
-            if stark::decode(&block)
-                .map_err(ApiError::internal)?
-                .iter()
-                .any(|tx| tx.txid() == id)
-            {
-                return json_response(
-                    StatusCode::OK,
-                    &serde_json::json!({
-                        "txid":txid,"status":"confirmed","height":height,
-                        "block_hash":block.header.hash,"confirmations":tip - height + 1,
-                    }),
-                );
-            }
+        if let Some((height, block)) = locate(&state, &id, TX_LOOKUP_BLOCKS)? {
+            return json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "txid":txid,"status":"confirmed","height":height,
+                    "block_hash":block.header.hash,
+                    "confirmations":tip.max(height) - height + 1,
+                }),
+            );
         }
+        let indexed = super::stark_txindex::indexed_height(&state.storage).map_err(ApiError::internal)?;
         Err(ApiError::new(
             StatusCode::NOT_FOUND,
-            format!("not in this node's mempool nor in its last {TX_LOOKUP_BLOCKS} blocks"),
+            match indexed {
+                Some(height) => format!(
+                    "not in this node's mempool, its transaction index (to block {height}) nor its last {TX_LOOKUP_BLOCKS} blocks"
+                ),
+                None => format!("not in this node's mempool nor in its last {TX_LOOKUP_BLOCKS} blocks"),
+            },
         ))
     })
     .await
@@ -1191,6 +1229,7 @@ async fn public_index(State(state): State<NodeState>) -> ApiResult<Response> {
             "/supply/total":"issued supply in coins (ZKA; ZOKA on the mainnet), plain text",
             "/supply/circulating":"issued supply the published treasury wallets do not hold (without a treasury: without the premine), plain text",
             "/treasury":"the published treasury wallets: address, view key, balance and latest movements",
+            "/mining":"for mining calculators: difficulty, hashrate over the last 180 blocks, block reward and block time",
             "/supply/max":"the most coins there will ever be, plain text",
             "/network/history":"this node's peers and the network's work, every 5 minutes for 24 hours",
             "/address/{short}":"the full address behind a short one, if this node knows it",
@@ -1201,6 +1240,73 @@ async fn public_index(State(state): State<NodeState>) -> ApiResult<Response> {
         }
     }))?;
     Ok(cached(response, "public, max-age=300"))
+}
+
+/// Blocks the mining summary measures the network over: six hours at 120 s.
+pub const MINING_WINDOW: u64 = 180;
+
+/// What mining calculators and pool lists read (WhatToMine, MiningPoolStats
+/// and the like): the work the next block asks for, the hashrate the network
+/// showed over the last [`MINING_WINDOW`] blocks, the block reward and the
+/// block time. Headers only; nothing is decoded. The measure starts at block
+/// 3: block 1 is mined before the opening and block 2 at it, so the time
+/// between them says nothing about the network.
+async fn mining_summary(
+    State(state): State<NodeState>,
+    Extension(permit): Extension<WorkPermit>,
+) -> ApiResult<Response> {
+    blocking(permit, move || {
+        let _gate = state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"))?;
+        let tip = current_tip(state.profile, &state.storage)?;
+        let height = tip.header.block_height;
+        let anchor = anchor_time(&state)?;
+        let next = target_after(&state, &tip, anchor)?;
+        // Measured: the work the last blocks met over the time they took.
+        let first = super::GENESIS_HEIGHT + 2;
+        let start = height.saturating_sub(MINING_WINDOW - 1).max(first);
+        let mut measured = None;
+        if height >= first {
+            let mut parent = state
+                .storage
+                .get_canonical_block_by_height(start - 1)
+                .map_err(ApiError::internal)?
+                .ok_or_else(|| ApiError::internal("a canonical block is missing"))?;
+            let since = parent.header.timestamp;
+            let mut work: u128 = 0;
+            for at in start..=height {
+                let block = state
+                    .storage
+                    .get_canonical_block_by_height(at)
+                    .map_err(ApiError::internal)?
+                    .ok_or_else(|| ApiError::internal("a canonical block is missing"))?;
+                let target = target_after(&state, &parent, anchor)?;
+                work = work.saturating_add(difficulty::work_for_target(&target));
+                parent = block;
+            }
+            let span = tip.header.timestamp.saturating_sub(since).max(1);
+            measured = Some((height - start + 1, work, span));
+        }
+        let reward = subsidy(u32::try_from(height + 1).unwrap_or(u32::MAX));
+        let body = serde_json::json!({
+            "chain_id":state.profile.chain_id,"ticker":state.profile.ticker(),"decimals":6,
+            "algorithm":state.profile.xmrig_compatible().then_some("RandomX"),
+            "xmrig_algo":state.profile.xmrig_compatible().then_some("rx/0"),
+            "pow_algorithm":state.profile.pow_algorithm(),
+            "height":height,"last_block_timestamp":tip.header.timestamp,
+            "target_block_secs":difficulty::IDEAL_BLOCK_SECS,
+            "difficulty":u64::try_from(difficulty::work_for_target(&next)).unwrap_or(u64::MAX),
+            "difficulty_bits":difficulty::bits_of_target(&next),
+            "network_hashrate_hps":measured
+                .map(|(_, work, span)| u64::try_from(work / u128::from(span)).unwrap_or(u64::MAX)),
+            "average_block_secs":measured
+                .map(|(blocks, _, span)| (span as f64 / blocks as f64 * 10.0).round() / 10.0),
+            "window_blocks":measured.map_or(0, |(blocks, _, _)| blocks),
+            "block_reward_atoms":reward,"block_reward":zka(reward),
+            "coinbase_maturity_blocks":maturity(state.profile.network),
+        });
+        Ok(cached(json_response(StatusCode::OK, &body)?, "public, max-age=60"))
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -2893,5 +2999,77 @@ mod tests {
         // Reading again, with the chain as it was, changes nothing.
         assert!(catch_up(&state).unwrap());
         assert_eq!(state.treasury.as_ref().unwrap().seen().unwrap().height, 3);
+    }
+
+    #[tokio::test]
+    async fn the_transaction_index_finds_a_payment_beyond_the_recent_blocks() {
+        use super::super::stark_txindex::{self, catch_up, indexed_height};
+        let (_dir, state) = test_state();
+        let miner = Account::from_seed(&[67; 32], 3, 0).unwrap();
+        for _ in 0..6 {
+            super::super::stark_node::mine_once(&state, miner.address()).await.unwrap();
+        }
+        let second = state.storage.get_canonical_block_by_height(2).unwrap().unwrap();
+        let txid = stark::decode(&second).unwrap()[0].txid();
+        // Searching only the last block, without an index: not found.
+        assert!(locate(&state, &txid, 1).unwrap().is_none());
+        assert_eq!(indexed_height(&state.storage).unwrap(), None);
+
+        while !catch_up(&state).unwrap() {}
+        assert_eq!(indexed_height(&state.storage).unwrap(), Some(6));
+        let (height, block) = locate(&state, &txid, 1).unwrap().unwrap();
+        assert_eq!((height, block.header.hash.clone()), (2, second.header.hash.clone()));
+        let public = public_router(state.clone());
+        let found = json(get_from(&public, &format!("/transactions/{}", hex::encode(txid)), "GET").await).await;
+        assert_eq!(found["status"], "confirmed");
+        assert_eq!(found["height"], 2);
+        assert_eq!(found["confirmations"], 5);
+
+        // An entry that names a block without the id is never reported.
+        let stray = [9u8; 32];
+        state
+            .storage
+            .put_raw(&format!("quantic:stark:txindex:tx:{}", hex::encode(stray)), 3u32.to_le_bytes().to_vec())
+            .unwrap();
+        assert!(locate(&state, &stray, 720).unwrap().is_none());
+        let missing = get_from(&public, &format!("/transactions/{}", hex::encode(stray)), "GET").await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let reason = String::from_utf8(to_bytes(missing.into_body(), 4096).await.unwrap().to_vec()).unwrap();
+        assert!(reason.contains("transaction index (to block 6)"), "{reason}");
+
+        // The block it stopped at is no longer canonical: it reads back and on.
+        state
+            .storage
+            .put_raw(stark_txindex::CURSOR_KEY, br#"{"height":6,"hash":"another branch"}"#.to_vec())
+            .unwrap();
+        super::super::stark_node::mine_once(&state, miner.address()).await.unwrap();
+        while !catch_up(&state).unwrap() {}
+        assert_eq!(indexed_height(&state.storage).unwrap(), Some(7));
+        assert!(locate(&state, &txid, 1).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn the_mining_summary_gives_calculators_difficulty_hashrate_and_reward() {
+        let (_dir, state) = test_state();
+        let miner = Account::from_seed(&[68; 32], 3, 0).unwrap();
+        let public = public_router(state.clone());
+        // Two blocks: nothing measured yet, since block 2 opens the network.
+        super::super::stark_node::mine_once(&state, miner.address()).await.unwrap();
+        super::super::stark_node::mine_once(&state, miner.address()).await.unwrap();
+        let early = json(get_from(&public, "/mining", "GET").await).await;
+        assert_eq!((early["window_blocks"].clone(), early["network_hashrate_hps"].clone()), (0.into(), Value::Null));
+        for _ in 0..2 {
+            super::super::stark_node::mine_once(&state, miner.address()).await.unwrap();
+        }
+        let summary = json(get_from(&public, "/mining", "GET").await).await;
+        assert_eq!(summary["height"], 4);
+        assert_eq!(summary["window_blocks"], 2, "blocks 3 and 4");
+        assert_eq!(summary["target_block_secs"], 120);
+        assert_eq!(summary["block_reward_atoms"], subsidy(5));
+        assert_eq!(summary["coinbase_maturity_blocks"], 2);
+        assert!(summary["difficulty"].as_u64().unwrap() > 0);
+        assert!(summary["network_hashrate_hps"].as_u64().unwrap() > 0);
+        // Regtest is not RandomX: no XMRig algorithm to name.
+        assert_eq!(summary["xmrig_algo"], Value::Null);
     }
 }
