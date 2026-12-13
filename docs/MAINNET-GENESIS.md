@@ -68,11 +68,37 @@ El `endpoint_id` y el `ml_dsa_key_id` se agregan a `seed_nodes` en
 servidor tiene IP pública y `--bind`. El manifiesto sigue en `pre-genesis`
 hasta el día L.
 
-### 3. La billetera del premine (D5)
+### 3. Las billeteras de la tesorería (D5, D10 y D11)
 
-Se crea en una PC sin conexión. La frase de 24 palabras va solo en papel. Al
-génesis le alcanza la dirección completa `ZQKEY…`; la billetera no vuelve a
-conectarse hasta que haga falta gastar.
+Son tres: **Desarrollo**, que es la fría del premine, **Liquidez** y
+**Comunidad**. Se crean en una PC sin conexión, cada una con su frase de 24
+palabras solo en papel. Al génesis le alcanza la dirección completa `ZQKEY…`
+de Desarrollo; las billeteras no vuelven a conectarse hasta que haga falta
+gastar. La de operaciones, que recibe los 500.000 del día L, es aparte y no
+se publica.
+
+En la misma PC, de cada una se saca la **clave de vista completa** (sin
+`--incoming`: la de entradas no ve lo que sale, y el nodo la rechaza):
+
+```text
+zoka quantic-pq-wallet show-view-key --network mainnet --dir CARPETA --name desarrollo
+```
+
+Con las tres se arma el archivo de la tesorería, que es público:
+
+```json
+{"schema": "zoka-quantic-treasury-v1", "chain_id": "zoka-quantic-mainnet",
+ "wallets": [
+  {"label": "Development", "view_key": "zqview2…", "note": "2,500,000 ZOKA: 500,000 at launch, then 24 monthly steps of 83,333.33"},
+  {"label": "Liquidity", "view_key": "zqview2…", "note": "1,500,000 ZOKA for markets on exchanges"},
+  {"label": "Community", "view_key": "zqview2…", "note": "1,000,000 ZOKA for bug rewards, grants and contributors"}
+ ]}
+```
+
+El nodo del explorador lo lee con `serve --treasury ARCHIVO`: lo valida al
+arrancar (la red, claves completas, nombres y billeteras sin repetir) y desde
+ahí sirve `GET /treasury` y el circulante (lo emitido menos lo que tienen
+estas billeteras). Una clave de vista no deja gastar.
 
 ### 4. Ensayo (etapa 2)
 
@@ -160,7 +186,7 @@ escribe el anuncio y se aprueba.
 
 7. **Sitios y anuncio.** Se despliegan los sitios y se envía el anuncio.
    El anuncio dice de frente:
-   - el premine y su destino;
+   - el premine, su reparto y la página «Tesorería» con las claves de vista;
    - que los checkpoints son del equipo.
 
 **La red abre a la hora fijada.** Es regla de consenso: ningún bloque después
