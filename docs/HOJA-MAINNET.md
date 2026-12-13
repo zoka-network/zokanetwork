@@ -82,7 +82,25 @@ está en las etapas, más abajo.
   - una y dos autoridades caídas;
   - rotación de clave por altura;
   - recuperación desde un respaldo.
-- [ ] Dificultad inicial fijada con el hashrate de la testnet.
+- [x] Dificultad inicial fijada con el hashrate de la testnet (13/12):
+      **queda en 16 bits**.
+  - La testnet, del 29/11 al 12/12 (10.080 bloques de `/blocks/stats`):
+    entre 40 y 150 H/s casi siempre (12–13 bits), con picos de 900 a
+    1.250 H/s (16–17 bits) cuando entra un minero con XMRig.
+  - Simulación de la ASERT (vida media 1 h, piso 12) abriendo con 16 bits:
+
+    | Hashrate al abrir | Bloques en la 1.ª hora (lo previsto: 30) | Horas hasta 120 s |
+    |---|---|---|
+    | 100 H/s | 8 | 5,5 |
+    | 550 H/s | 31 | ya está |
+    | 1.100 H/s | 48 | 2,3 |
+    | 3.000 H/s | 82 | 3,1 |
+    | 10.000 H/s | 129 | 3,3 |
+
+  - Equivocarse para arriba solo hace lentas las primeras horas; para abajo
+    adelanta bloques (no suma monedas: la emisión es por bloque). 17 bits
+    convendría solo si al abrir mina la PC con XMRig y algunos más; con
+    pocos mineros serían 6,6 h lentas.
 - [x] **Lo que cuesta un bloque lleno** (D13), medido el 13/12 en la PC con
       `what_a_full_block_costs` (`zoka-pq-pool`):
   - 16 pagos de 8 entradas pesan 12,7 MB y se verifican en 3,3 s;
@@ -137,9 +155,27 @@ está en las etapas, más abajo.
       billeteras con su saldo y sus movimientos, leídos con las claves de vista
       publicadas. Al lado, el calendario de Desarrollo, para comparar lo
       liberado con lo prometido.
-- [ ] **Circulante** en la API (`/supply/circulating`): lo minado más lo que
-      ya salió de las tres billeteras de la tesorería, calculado con sus claves
-      de vista. Corrige la regla del 10/12, que dejaba afuera todo el premine.
+  - [x] Código (13/12, rama `tesoreria` de zokaexplorer, sin publicar):
+        página `/treasury`, en el menú solo en la mainnet; cada billetera
+        con saldo, entradas, salidas (un pago cuenta lo que salió, no el
+        vuelto), dirección, clave de vista y el botón «Check it yourself»
+        que la lleva a My wallet; abajo, el reparto del premine.
+  - [ ] En línea, con el nodo del explorador leyendo el archivo de la
+        tesorería.
+- [ ] **Circulante** en la API (`/supply/circulating`): lo emitido menos lo
+      que tienen las billeteras de la tesorería, leído con sus claves de vista.
+      Corrige la regla del 10/12, que dejaba afuera todo el premine.
+  - [x] Código (13/12, rama `mainnet-decisiones-1312`): el nodo del
+        explorador corre `serve --treasury ARCHIVO`; el archivo
+        (`zoka-quantic-treasury-v1`) lleva la red, y de cada billetera el
+        nombre, una nota y la clave de vista completa (una de entradas se
+        rechaza). Lee 3 bloques por debajo de la punta y vuelve a empezar si
+        hubo una reorganización. `GET /treasury` da el informe;
+        `/supply` y `/supply/circulating` usan la nueva regla, y mientras
+        lee por primera vez responden «todavía leyendo» (503) en vez de un
+        número a medias. Sin `--treasury` queda la regla vieja.
+  - [ ] El archivo de la mainnet, con las tres claves de la ceremonia, en el
+        VPS del explorador.
 
 ### Fase 5 (20 al 31/1): apps, textos y ensayo 3 en los VPS
 
@@ -592,7 +628,8 @@ En todas, para la mainnet (decidido el 9/12):
   - [x] los totales de emisión que piden los sitios de precios (10/12), en
         texto plano y en ZOKA:
     - `/supply/total`: lo emitido;
-    - `/supply/circulating`: lo emitido menos el premine;
+    - `/supply/circulating`: lo emitido menos el premine (desde el 13/12,
+      con `--treasury`, lo emitido menos lo que tiene la tesorería);
     - `/supply/max`: el tope.
 
     `/supply` suma `circulating_atoms` y `circulating_zka`.

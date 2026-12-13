@@ -31,12 +31,16 @@ Post-quantum:        STARK proofs (hash-based), X-Wing note encryption (ML-KEM-7
                      checkpoints signed with Ed25519 and ML-DSA-65
 Decimals:            6 (1 ZOKA = 1,000,000 atoms)
 Max supply:          23,000,000 ZOKA (fixed)
-Premine:             5,000,000 ZOKA in block 1, to the Zoka team, disclosed at launch
+Premine:             5,000,000 ZOKA in block 1: Development 2,500,000 (500,000 free at launch,
+                     2,000,000 released in 24 monthly steps), Liquidity 1,500,000,
+                     Community 1,000,000. The treasury wallets' full view keys are public:
+                     anyone can read their balance and movements (<mainnet explorer>/treasury)
 Emission:            12 ZOKA per block for blocks 2 to 1,051,201 (about 4 years),
                      then 6 ZOKA per block to block 1,948,801 (about 3.4 years), then fees only
-Circulating supply:  Mined coins, without the premine (reported separately as the team reserve)
+Circulating supply:  Issued coins minus what the treasury wallets hold
 Supply endpoints:    <mainnet API>/supply/total        issued so far, in ZOKA, plain text
-                     <mainnet API>/supply/circulating  issued without the premine
+                     <mainnet API>/supply/circulating  issued minus what the treasury holds
+                     <mainnet API>/treasury            the treasury wallets, as JSON
                      <mainnet API>/supply/max          23000000
 Mainnet launch:      February 2027 (exact date announced a week before)
 Website:             https://zoka.network
@@ -54,9 +58,10 @@ Antes de mandarla:
 - Cambiar `<mainnet API>` y `<mainnet explorer>` por las direcciones reales.
 - Confirmar que los tres `/supply/…` contestan en la mainnet. En la testnet ya
   andan, por ejemplo <https://api.zokascan.cc/supply/circulating>.
-- El premine: los formularios preguntan a quién va y si está bloqueado. La
-  ficha dice lo que ya publica la página de tokenomics («to the Zoka team»).
-  Si se decide un bloqueo o un destino más preciso, se cambia acá y en la web.
+- El premine: los formularios preguntan a quién va y si está bloqueado. Desde
+  el 13/12 (D10 y D11 de HOJA-MAINNET) la ficha da el reparto y la tesorería a
+  la vista. La página de tokenomics de la web todavía dice «to the Zoka team»:
+  hay que cambiarla igual antes de mandar la ficha (fase 5, se publica con OK).
 
 ## Mensaje para Blockspot (en inglés)
 
