@@ -62,6 +62,13 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(300);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const RETRY_MIN: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(300);
+/// A session's full cycle (checkpoint, addresses, blocks, mempool). Payments
+/// do not wait for it: one that enters the mempool is relayed at once.
+const CYCLE_EVERY: Duration = Duration::from_secs(5);
+/// Between two relay rounds of one session. Each asks the peer for its head
+/// and mempool list, and the peer answers every request with one of the two
+/// permits it also verifies proofs with: a burst's arrivals share a round.
+const RELAY_GAP: Duration = Duration::from_secs(1);
 const AUTHORITY_TICK: Duration = Duration::from_secs(10);
 /// Partial signatures one session remembers having pushed.
 const MAX_PUSHED_PARTIALS: usize = 64;
@@ -616,6 +623,35 @@ struct TxRelay {
     /// The peer's that this node refused: not fetched again while the peer
     /// still offers them.
     refused: BTreeSet<[u8; 32]>,
+    /// Ours the peer turned down (a conflicting spend, a full pool) while our
+    /// tip was `bounced_at`: not uploaded again, 0.75 MB each, until the tip
+    /// moves and the peer's pool has changed.
+    bounced: BTreeSet<[u8; 32]>,
+    bounced_at: Option<String>,
+}
+
+impl TxRelay {
+    /// Ours still to upload to the peer, lowest txids first like a miner's
+    /// template: `current` (our mempool) less what the peer holds or bounced
+    /// at `tip`.
+    fn unsent(
+        &mut self,
+        current: &BTreeSet<[u8; 32]>,
+        held: Option<&[[u8; 32]]>,
+        tip: &str,
+    ) -> Vec<[u8; 32]> {
+        note_held(&mut self.sent, current, held);
+        if self.bounced_at.as_deref() != Some(tip) {
+            self.bounced.clear();
+            self.bounced_at = Some(tip.to_owned());
+        }
+        self.bounced.retain(|id| current.contains(id));
+        current
+            .iter()
+            .filter(|id| !self.sent.contains(*id) && !self.bounced.contains(*id))
+            .copied()
+            .collect()
+    }
 }
 
 /// Payments fetched from a peer's mempool per cycle (each one carries a
@@ -623,13 +659,17 @@ struct TxRelay {
 /// full block: a miner behind NAT gets payments only by this pull, and with
 /// 4 per 5 s cycle it mined a block with 1 of 11 waiting (load test 13/12).
 const MEMPOOL_PULL_BATCH: usize = stark::protocol::ledger::MAX_BLOCK_TRANSACTIONS;
+/// Payments uploaded to a peer per round: one full block, so a backlog does
+/// not hold the session's blocks and checkpoints for minutes.
+const MEMPOOL_PUSH_BATCH: usize = stark::protocol::ledger::MAX_BLOCK_TRANSACTIONS;
 
+/// One full cycle. Returns whether payments were left for another round.
 async fn peer_cycle(
     client: &mut Client,
     state: &NodeState,
     cursor: &mut Option<PushCursor>,
     relay: &mut TxRelay,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     peer_cycle_limited(client, state, cursor, relay, PEER_BATCH).await
 }
 
@@ -639,18 +679,30 @@ async fn peer_cycle_limited(
     cursor: &mut Option<PushCursor>,
     relay: &mut TxRelay,
     batch: usize,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     if batch == 0 || batch > PEER_BATCH {
         return Err("peer cycle batch must be 1..64".into());
     }
     client.pull_limited(state, batch).await?;
     push_blocks(client, state, cursor, batch).await?;
+    relay_mempool(client, state, relay).await
+}
+
+/// The mempool half of a cycle, also run alone when a payment arrives: ours
+/// that the peer lacks go up, the peer's that we lack come down. Returns
+/// whether some of ours were left for another round.
+async fn relay_mempool(
+    client: &mut Client,
+    state: &NodeState,
+    relay: &mut TxRelay,
+) -> Result<bool, String> {
     // A partially sent fork has not necessarily become the peer's canonical
     // chain yet. Its mempool cannot validate our anchors until tips agree.
     // Keep this connection/cursor so forks longer than one batch make progress.
     let remote = client.head().await?;
-    if remote.hash != head(state).await?.hash {
-        return Ok(());
+    let local = head(state).await?;
+    if remote.hash != local.hash {
+        return Ok(false);
     }
     // What the peer already holds is neither uploaded (~0.75 MB each) nor
     // fetched: the same list serves the push and the pull.
@@ -663,11 +715,11 @@ async fn peer_cycle_limited(
     } else {
         None
     };
-    push_mempool(client, state, &mut relay.sent, held.as_deref()).await?;
+    let more = push_mempool(client, state, relay, &local.hash, held.as_deref()).await?;
     if let Some(held) = held {
         pull_mempool(client, state, &mut relay.refused, held).await?;
     }
-    Ok(())
+    Ok(more)
 }
 
 /// Payments in the peer's mempool that this node lacks, a few per cycle.
@@ -702,11 +754,7 @@ async fn pull_mempool(
         };
         let accepted = with_state(state, move |state| {
             let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
-            state
-                .mempool
-                .lock()
-                .map_err(|_| "mempool poisoned")?
-                .insert(&ledger, tx)
+            state.admit(&ledger, tx)
         })
         .await;
         match accepted {
@@ -736,44 +784,56 @@ fn note_held(
     }
 }
 
-/// Our mempool to a peer whose tip agrees with ours, except what `held` (the
-/// peer's own mempool, when it lists it) already has.
+/// Our mempool to a peer whose tip agrees with ours (`tip`), except what
+/// `held` (the peer's own mempool, when it lists it) already has, at most
+/// [`MEMPOOL_PUSH_BATCH`] per round. All of it, not only the next block's:
+/// a payment past the first 16 txids reached a peer only when that peer
+/// dialed back for it. Returns whether some were left for another round.
 async fn push_mempool(
     client: &mut Client,
     state: &NodeState,
-    sent: &mut BTreeSet<[u8; 32]>,
+    relay: &mut TxRelay,
+    tip: &str,
     held: Option<&[[u8; 32]]>,
-) -> Result<(), String> {
-    let transactions = with_state(state, |state| {
-        Ok(state
+) -> Result<bool, String> {
+    let current: BTreeSet<[u8; 32]> = state
+        .mempool
+        .lock()
+        .map_err(|_| "mempool poisoned")?
+        .txids(usize::MAX)
+        .into_iter()
+        .collect();
+    let unsent = relay.unsent(&current, held, tip);
+    for id in unsent.iter().take(MEMPOOL_PUSH_BATCH) {
+        // Copied one at a time: a whole mempool is tens of MB per session.
+        let transaction = state
             .mempool
             .lock()
             .map_err(|_| "mempool poisoned")?
-            .select())
-    })
-    .await?;
-    let current: BTreeSet<_> = transactions.iter().map(Transaction::txid).collect();
-    note_held(sent, &current, held);
-    for transaction in transactions {
-        let id = transaction.txid();
-        if !sent.contains(&id) {
-            match client.submit_tx(&transaction).await {
-                Ok(_) => {
-                    sent.insert(id);
-                }
-                Err(reason) if reason.contains("already in mempool") => {
-                    sent.insert(id);
-                }
-                Err(reason) if reason.starts_with("STARK peer rejected request:") => {
-                    // A valid peer may have mined or filled its pool between
-                    // HEAD and this submission. Preserve fork progress.
-                    eprintln!("STARK transaction relay: {reason}");
-                }
-                Err(reason) => return Err(reason),
+            .get(id)
+            .cloned();
+        // Mined or dropped since the list: nothing to send.
+        let Some(transaction) = transaction else {
+            continue;
+        };
+        match client.submit_tx(&transaction).await {
+            Ok(_) => {
+                relay.sent.insert(*id);
             }
+            Err(reason) if reason.contains("already in mempool") => {
+                relay.sent.insert(*id);
+            }
+            Err(reason) if rejected(&reason) => {
+                // A valid peer may have mined or filled its pool between
+                // HEAD and this submission. Preserve fork progress, and ask
+                // again once the tip moves.
+                eprintln!("STARK transaction relay: {reason}");
+                relay.bounced.insert(*id);
+            }
+            Err(reason) => return Err(reason),
         }
     }
-    Ok(())
+    Ok(unsent.len() > MEMPOOL_PUSH_BATCH)
 }
 
 /// What one outbound session did with the address directory.
@@ -957,10 +1017,11 @@ async fn session(
     let mut checkpoints = CheckpointRelay::default();
     let mut addresses = AddressExchange::default();
     let mut asked = net.state.directory.asked();
+    let mut arrivals = net.state.arrivals();
     let mut exchange = tokio::time::Instant::now();
     loop {
         // Addresses go before blocks: a lookup should not wait for a sync.
-        tokio::select! {
+        let mut more = tokio::select! {
             _ = stopped(stop) => return Ok(()),
             result = async {
                 let remote = exchange_checkpoint(client, &net.state, true, &mut checkpoints).await?;
@@ -968,7 +1029,7 @@ async fn session(
                 exchange_addresses(client, &net.state, &mut addresses).await?;
                 peer_cycle(client, &net.state, &mut cursor, &mut relay).await
             } => result?,
-        }
+        };
         if exchange <= tokio::time::Instant::now() {
             exchange = tokio::time::Instant::now() + EXCHANGE_INTERVAL;
             let peers = tokio::select! {
@@ -986,10 +1047,33 @@ async fn session(
                 Err(reason) => return Err(reason),
             }
         }
-        tokio::select! {
-            _ = stopped(stop) => return Ok(()),
-            _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-            Ok(()) = asked.changed() => {}
+        // Until the next cycle, a payment that enters our mempool, and what
+        // the last round left, goes to the peer at once. Pulled payments
+        // enter it too, so a long list keeps coming down round after round.
+        let next = tokio::time::Instant::now() + CYCLE_EVERY;
+        let mut last = tokio::time::Instant::now();
+        loop {
+            if !more {
+                tokio::select! {
+                    biased;
+                    _ = stopped(stop) => return Ok(()),
+                    _ = tokio::time::sleep_until(next) => break,
+                    Ok(()) = asked.changed() => break,
+                    Ok(()) = arrivals.changed() => {}
+                }
+            } else if tokio::time::Instant::now() >= next {
+                // The full cycle relays too: blocks and checkpoints first.
+                break;
+            }
+            tokio::select! {
+                _ = stopped(stop) => return Ok(()),
+                _ = tokio::time::sleep_until(last + RELAY_GAP) => {}
+            }
+            last = tokio::time::Instant::now();
+            more = tokio::select! {
+                _ = stopped(stop) => return Ok(()),
+                result = relay_mempool(client, &net.state, &mut relay) => result?,
+            };
         }
     }
 }
@@ -2596,6 +2680,106 @@ mod tests {
         let mut sent: BTreeSet<[u8; 32]> = [c, gone].into();
         note_held(&mut sent, &current, None);
         assert_eq!(sent, [c].into());
+    }
+
+    /// Everything the peer lacks is offered, past the next block's 16, and
+    /// a payment it turned down waits for the tip to move.
+    #[test]
+    fn the_whole_mempool_is_offered_and_a_bounce_waits_for_the_next_block() {
+        let ids: Vec<[u8; 32]> = (0..20u8).map(|n| [n; 32]).collect();
+        let current: BTreeSet<[u8; 32]> = ids.iter().copied().collect();
+        let mut relay = TxRelay::default();
+        let unsent = relay.unsent(&current, Some(&ids[..2]), "tip-1");
+        assert_eq!(unsent, ids[2..].to_vec());
+        assert!(unsent.len() > MEMPOOL_PUSH_BATCH);
+
+        relay.sent.insert(ids[2]);
+        relay.bounced.insert(ids[3]);
+        assert_eq!(relay.unsent(&current, None, "tip-1"), ids[4..].to_vec());
+        // A new block: the peer's pool changed, so the bounce is asked again.
+        assert_eq!(relay.unsent(&current, None, "tip-2"), ids[3..].to_vec());
+        assert!(relay.bounced.is_empty());
+    }
+
+    /// A payment that enters the mempool of a node that dials goes to its
+    /// peer at once, not at the session's next cycle (load test 13/12: up
+    /// to 5 s on every hop).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_new_payment_reaches_the_peer_before_the_next_cycle() {
+        use stark::protocol::{
+            ledger::{ATOMS, PREMINE},
+            model::Input,
+            transaction::{transfer, Payment},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (shutdown, stop) = watch::channel(false);
+        let alice = Account::from_seed(&[97; 32], 3, 0).unwrap();
+        let bob = Account::from_seed(&[98; 32], 3, 0).unwrap().address();
+        let state = node_state(dir.path(), "seed", None).await;
+        let (seed, seed_server, seed_own, mut tasks) =
+            start_node(state, 121, vec![], &stop, None).await;
+        let (genesis, _) = mine_once(&seed.state, alice.address()).await.unwrap();
+        // Unannounced, so the seed cannot dial it: only its own push counts.
+        let state = node_state(dir.path(), "wallet", None).await;
+        let (wallet, wallet_server, _, more) =
+            start_node_with(state, 122, vec![seed_own], &stop, None, false).await;
+        tasks.extend(more);
+        eventually("the wallet node in session and in step", || {
+            wallet.state.peers.book().outbound_len() == 1
+                && wallet.state.storage.get_chain_height().unwrap() == 1
+        })
+        .await;
+
+        let payment = with_state(&wallet.state, move |state| {
+            let ledger = stark::full_ledger(&state.storage, state.profile, &tip(state)?)?;
+            let reward = stark::decode(&genesis)?.remove(0);
+            let (note, _) = alice
+                .receive(reward.statement.commitments[0], &reward.envelopes[0])
+                .map_err(err)?;
+            transfer(
+                &alice,
+                ledger.tree.root(),
+                vec![Input {
+                    key: alice.spend.clone(),
+                    note,
+                    path: ledger.tree.path(0).map_err(err)?,
+                }],
+                vec![
+                    Payment::new(bob, ATOMS),
+                    Payment::new(alice.address(), PREMINE - ATOMS - 200),
+                ],
+                200,
+                zoka_pq_pool::ledger::proof_version_for(3, ledger.height + 1),
+            )
+            .map_err(err)
+        })
+        .await
+        .unwrap();
+        let id = payment.txid();
+        // Let a full cycle pass, so the next one is seconds away.
+        tokio::time::sleep(CYCLE_EVERY).await;
+
+        let started = tokio::time::Instant::now();
+        with_state(&wallet.state, move |state| {
+            let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
+            state.admit(&ledger, payment)
+        })
+        .await
+        .unwrap();
+        while !seed.state.mempool.lock().unwrap().contains(&id) {
+            assert!(
+                started.elapsed() < CYCLE_EVERY / 2,
+                "the payment waited for the next cycle"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let _ = shutdown.send(true);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        wallet_server.close().await;
+        seed_server.close().await;
     }
 
     /// An older node's head has no `mempool`: the new requests stay unsent.
