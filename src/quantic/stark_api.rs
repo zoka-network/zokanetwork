@@ -28,7 +28,7 @@ use super::stark::{
     protocol::{
         ledger::{maturity, subsidy, LedgerState, ATOMS, MAX_SUPPLY, PREMINE},
         scan::{
-            ScanBlock, ScanBlock2, ScanPage, ScanPage2, ScanTransaction, ScanTransaction2,
+            ScanBlock, ScanBlock2, ScanPage, ScanPage2, ScanTransaction2,
             MAX_SCAN_BLOCKS,
         },
         transaction::{Transaction, MAX_TRANSACTION_BYTES},
@@ -1458,24 +1458,78 @@ struct ScanQuery {
     count: Option<u32>,
 }
 
-/// Up to [`MAX_SCAN_BLOCKS`] canonical blocks from `from`, the tip, and
-/// whether they can never change: a full page under the latest checkpoint.
-fn scan_blocks(state: &NodeState, query: &ScanQuery) -> ApiResult<(u32, u32, Vec<Block>, bool)> {
+/// Where the node keeps what a scan page carries of each block: its
+/// [`ScanBlock2`], postcard, under the block's hash. A page read from the
+/// blocks themselves reads them whole, payments' proofs included (16 of them
+/// are about 24 MB of JSON), for the few kB it carries: a wallet's first
+/// read of the testnet's 23,000 blocks cost the node 28 s, every time
+/// (docs/PRUEBA-CARGA-2026-12-13.md, 3.4). A block with a given hash always
+/// gives the same entry, so a reorganisation leaves nothing to undo.
+const SCAN_CACHE_PREFIX: &str = "scan2-cache-v1:";
+
+/// What a scan page carries of `block`.
+fn scan_block_of(block: &Block) -> Result<ScanBlock2, String> {
+    Ok(ScanBlock2 {
+        height: u32::try_from(block.header.block_height).map_err(|e| e.to_string())?,
+        hash: block.header.hash.clone(),
+        prev_hash: block.header.prev_hash.clone(),
+        merkle_root: block.header.merkle_root.clone(),
+        state_root: block.header.state_root.clone(),
+        nonce: block.header.nonce,
+        timestamp: block.header.timestamp,
+        transactions: stark::decode(block)?
+            .iter()
+            .map(ScanTransaction2::of)
+            .collect(),
+    })
+}
+
+/// The [`ScanBlock2`] of the canonical block at `height`: kept from an
+/// earlier page, or read from the block and kept. An entry that does not
+/// decode or names another block is read again and replaced.
+fn scan_entry(state: &NodeState, height: u64) -> ApiResult<ScanBlock2> {
+    let missing = || ApiError::internal("a canonical block is missing");
+    let hash = state
+        .storage
+        .get_canonical_block_hash_at_height(height)
+        .map_err(ApiError::internal)?
+        .ok_or_else(missing)?;
+    let key = format!("{SCAN_CACHE_PREFIX}{hash}");
+    if let Some(bytes) = state.storage.get_raw(&key).map_err(ApiError::internal)? {
+        if let Ok(entry) = postcard::from_bytes::<ScanBlock2>(&bytes) {
+            if entry.hash == hash && u64::from(entry.height) == height {
+                return Ok(entry);
+            }
+        }
+    }
+    let block = state
+        .storage
+        .get_block(&hash)
+        .map_err(ApiError::internal)?
+        .ok_or_else(missing)?;
+    let entry = scan_block_of(&block).map_err(ApiError::internal)?;
+    // Only a cache: if it cannot be written, the next page reads the block.
+    if let Ok(bytes) = postcard::to_allocvec(&entry) {
+        let _ = state.storage.put_raw(&key, bytes);
+    }
+    Ok(entry)
+}
+
+/// What a scan page carries of up to [`MAX_SCAN_BLOCKS`] canonical blocks
+/// from `from`, the tip, and whether they can never change: a full page
+/// under the latest checkpoint.
+fn scan_entries(
+    state: &NodeState,
+    query: &ScanQuery,
+) -> ApiResult<(u32, u32, Vec<ScanBlock2>, bool)> {
     let from = query.from.unwrap_or(1).max(1);
     let count = query.count.unwrap_or(MAX_SCAN_BLOCKS).clamp(1, MAX_SCAN_BLOCKS);
     let _gate = state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"))?;
     let tip = state.storage.get_chain_height().map_err(ApiError::internal)?;
     let last = (u64::from(from) + u64::from(count) - 1).min(tip);
-    let mut blocks = Vec::new();
-    for height in u64::from(from)..=last {
-        blocks.push(
-            state
-                .storage
-                .get_canonical_block_by_height(height)
-                .map_err(ApiError::internal)?
-                .ok_or_else(|| ApiError::internal("a canonical block is missing"))?,
-        );
-    }
+    let blocks = (u64::from(from)..=last)
+        .map(|height| scan_entry(state, height))
+        .collect::<ApiResult<Vec<_>>>()?;
     let checkpoint = state.latest_checkpoint().map_err(ApiError::internal)?.map(|cp| cp.height);
     let settled = blocks.len() == count as usize
         && checkpoint.is_some_and(|cp| u64::from(from) + u64::from(count) - 1 <= cp);
@@ -1520,22 +1574,20 @@ pub(crate) fn scan_page_of(
     count: Option<u32>,
 ) -> Result<(ScanPage, bool), String> {
     let (tip, from, blocks, settled) =
-        scan_blocks(state, &ScanQuery { from, count }).map_err(|e| e.message)?;
+        scan_entries(state, &ScanQuery { from, count }).map_err(|e| e.message)?;
     let page = ScanPage {
         network: state.profile.network,
         tip,
         from,
         blocks: blocks
-            .iter()
-            .map(|block| {
-                Ok(ScanBlock {
-                    height: u32::try_from(block.header.block_height).map_err(|e| e.to_string())?,
-                    hash: block.header.hash.clone(),
-                    timestamp: block.header.timestamp,
-                    transactions: stark::decode(block)?.iter().map(ScanTransaction::of).collect(),
-                })
+            .into_iter()
+            .map(|block| ScanBlock {
+                height: block.height,
+                hash: block.hash,
+                timestamp: block.timestamp,
+                transactions: block.transactions.iter().map(ScanTransaction2::view).collect(),
             })
-            .collect::<Result<_, String>>()?,
+            .collect(),
     };
     Ok((page, settled))
 }
@@ -1567,29 +1619,12 @@ pub(crate) fn page2(
     count: Option<u32>,
 ) -> Result<(ScanPage2, bool), String> {
     let (tip, from, blocks, settled) =
-        scan_blocks(state, &ScanQuery { from, count }).map_err(|e| e.message)?;
+        scan_entries(state, &ScanQuery { from, count }).map_err(|e| e.message)?;
     let page = ScanPage2 {
         network: state.profile.network,
         tip,
         from,
-        blocks: blocks
-            .iter()
-            .map(|block| {
-                Ok(ScanBlock2 {
-                    height: u32::try_from(block.header.block_height).map_err(|e| e.to_string())?,
-                    hash: block.header.hash.clone(),
-                    prev_hash: block.header.prev_hash.clone(),
-                    merkle_root: block.header.merkle_root.clone(),
-                    state_root: block.header.state_root.clone(),
-                    nonce: block.header.nonce,
-                    timestamp: block.header.timestamp,
-                    transactions: stark::decode(block)?
-                        .iter()
-                        .map(ScanTransaction2::of)
-                        .collect(),
-                })
-            })
-            .collect::<Result<_, String>>()?,
+        blocks,
     };
     Ok((page, settled))
 }
@@ -3026,6 +3061,81 @@ mod tests {
         assert!(json(get_from(&public, "/", "GET").await).await["endpoints"]
             ["/scan2?from=H&count=N"]
             .is_string());
+    }
+
+    /// A scan page is read from the blocks once and from the node's cache
+    /// after that, the same bytes; an entry that does not decode, or that
+    /// names another block, is read from the block again and replaced.
+    #[tokio::test]
+    async fn scan_pages_come_from_the_cache_the_same() {
+        let (_dir, state) = test_state();
+        let alice = Account::from_seed(&[67; 32], 3, 0).unwrap();
+        for _ in 0..3 {
+            super::super::stark_node::mine_once(&state, alice.address()).await.unwrap();
+        }
+        let app = router(state.clone());
+        let read = |uri: &'static str| {
+            let app = app.clone();
+            async move {
+                let response = get(&app, uri).await;
+                assert_eq!(response.status(), StatusCode::OK, "{uri}");
+                to_bytes(response.into_body(), usize::MAX).await.unwrap()
+            }
+        };
+        let key = |height: u64| {
+            let hash = state.storage.get_canonical_block_hash_at_height(height).unwrap().unwrap();
+            format!("{SCAN_CACHE_PREFIX}{hash}")
+        };
+        for height in 1..=3 {
+            assert!(state.storage.get_raw(&key(height)).unwrap().is_none());
+        }
+        let first = read("/scan2?from=1").await;
+        let view = read("/scan?from=1").await;
+        for height in 1..=3 {
+            assert!(state.storage.get_raw(&key(height)).unwrap().is_some());
+        }
+        assert_eq!(read("/scan2?from=1").await, first);
+        assert_eq!(read("/scan?from=1").await, view);
+
+        // What the blocks themselves give.
+        let blocks: Vec<Block> = (1..=3)
+            .map(|height| state.storage.get_canonical_block_by_height(height).unwrap().unwrap())
+            .collect();
+        let page = ScanPage2::decode(&first).unwrap();
+        assert_eq!(page.blocks.len(), 3);
+        for (entry, block) in page.blocks.iter().zip(&blocks) {
+            assert_eq!(
+                postcard::to_allocvec(entry).unwrap(),
+                postcard::to_allocvec(&scan_block_of(block).unwrap()).unwrap()
+            );
+        }
+        let viewed = ScanPage::decode(&view).unwrap();
+        for (entry, block) in viewed.blocks.iter().zip(&blocks) {
+            let transactions: Vec<_> = stark::decode(block)
+                .unwrap()
+                .iter()
+                .map(stark::protocol::scan::ScanTransaction::of)
+                .collect();
+            assert_eq!(
+                postcard::to_allocvec(&entry.transactions).unwrap(),
+                postcard::to_allocvec(&transactions).unwrap()
+            );
+            assert_eq!(
+                (u64::from(entry.height), &entry.hash, entry.timestamp),
+                (block.header.block_height, &block.header.hash, block.header.timestamp)
+            );
+        }
+
+        // A damaged entry, and another block's under this one's hash.
+        state.storage.put_raw(&key(2), vec![1, 2, 3]).unwrap();
+        let other = state.storage.get_raw(&key(1)).unwrap().unwrap();
+        state.storage.put_raw(&key(3), other).unwrap();
+        assert_eq!(read("/scan2?from=1").await, first);
+        assert_eq!(read("/scan?from=1").await, view);
+        for height in 2..=3 {
+            let kept = state.storage.get_raw(&key(height)).unwrap().unwrap();
+            assert_eq!(postcard::from_bytes::<ScanBlock2>(&kept).unwrap().height, height as u32);
+        }
     }
 
     /// Where the web wallet's WebAssembly test meets the node: see
