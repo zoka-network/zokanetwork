@@ -191,7 +191,8 @@ nuevas: `a_new_payment_reaches_the_peer_before_the_next_cycle` y
 ráfaga 4 (sección 2): el nodo de ZSilent tuvo los 32 a los 20,6 s (antes
 30,9 s); al VPS lo frena la subida de la casa, no el ciclo. 3.3 quedó
 resuelto para la mainnet (vida media y hora adelantada de 30 min, D14).
-Falta 3.4. Nada está publicado: los
+3.4 también: la primera lectura de una billetera nueva bajó de 43,7 s a
+14,9 s. Nada está publicado: los
 VPS, ZSilent y las webs siguen con la 5.3.0.
 
 ### 3.1 La API local del nodo atiende solo 2 pedidos a la vez y rechaza el resto al instante — **ARREGLAR**
@@ -272,7 +273,7 @@ VPS, ZSilent y las webs siguen con la 5.3.0.
     - `a_mainnet_block_leads_the_clock_by_30_minutes_at_most`;
     - las de ASERT, apertura y testnet, al día.
 
-### 3.4 Leer el saldo de muchas billeteras contra un nodo ocupado es lento — **MEDIR**
+### 3.4 Leer el saldo de muchas billeteras contra un nodo ocupado es lento — **HECHO (14/12)**
 
 - La primera lectura de la cadena de una billetera nueva tarda ~30 s
   (las 31 de a 8 en paralelo: 65 s). Después, cada `balance` es rápido, pero
@@ -280,6 +281,49 @@ VPS, ZSilent y las webs siguen con la 5.3.0.
   billeteras de la ronda 5 tardó varios minutos.
 - Probablemente sea 3.1 otra vez (cada `balance` pide `/scan2` y `/status`).
   Volver a medir después de arreglar 3.1.
+- **Medido el 14/12** (nodo de prueba con la API de 3.1, altura 23.451,
+  XMRig minando en la PC):
+  - Un `balance` al día tarda 0,3 s y uno atrasado 260 bloques, 1,1 s. Los
+    13 s de la ronda 5 eran los 503 de 3.1.
+  - Lo lento es la **primera lectura** de una billetera nueva: 43,7 s, de
+    los cuales 28,4 s son del nodo y ~15 s de la billetera.
+  - **El nodo:** guarda los bloques en JSON. Para armar una página leía
+    cada bloque entero, pagos con sus pruebas incluidos (16 pagos son
+    ~24 MB de JSON), solo para sacar unos kB de salidas, y lo repetía con
+    cada billetera que pedía la misma página.
+  - **La billetera** (con 24.086 salidas):
+    - probar si una salida es suya cuesta 294 µs (descifrado X-Wing): ~7 s
+      en total;
+    - sumarla al árbol de notas cuesta 32 hashes Poseidon2 de 12 µs: ~9 s;
+    - el resto, ~2 s.
+- **Arreglos:**
+  - **Nodo:** cada bloque deja lo que lleva su página (`ScanBlock2`) en la
+    base, bajo su hash (`scan2-cache-v1:`). Lo usan `/scan`, `/scan2` y el
+    pedido P2P del teléfono. Un bloque con ese hash siempre da lo mismo, así
+    que una reorganización no deja nada que deshacer. Una entrada dañada o
+    de otro bloque se vuelve a leer del bloque.
+  - **Billetera:** prueba las salidas de una página en todos los núcleos
+    (`open_outputs` en `light.rs`, con hilos de la biblioteca estándar, sin
+    dependencias nuevas). En el navegador siguen de a una.
+
+  | Medida | Antes | Después |
+  | --- | --- | --- |
+  | Las 235 páginas, la primera vez en un nodo | 28,4 s | 28,9 s (se arma el caché) |
+  | Las 235 páginas, las veces siguientes | 28,4 s | **1,7 s** |
+  | Primera lectura de una billetera nueva | 43,7 s | **14,9 s** |
+  | La misma, con el binario anterior y el nodo nuevo | — | 18,6 s |
+
+- **Pruebas:**
+  - `scan_pages_come_from_the_cache_the_same`, nueva;
+  - 58 OK del nodo (`stark_api`, `stark_wallet`, `stark_node`, `stark_net`);
+  - las 10 de `light::` en `zoka-pq-pool`.
+- **Lo que sigue lento (propuesta, sin hacer):** el árbol de notas, ~9 s
+  hoy, y crece con la cadena. La billetera calcula la raíz en cada bloque
+  para comparar con `state_root`. Hay dos salidas, que tocan cómo verifica
+  la billetera y conviene decidirlas antes de la mainnet:
+  - verificar la raíz al final de cada página y en los últimos 30 bloques;
+  - que una billetera nueva arranque desde la altura en que se creó, con el
+    borde del árbol firmado por un checkpoint.
 
 ### 3.5 El VPS ve los pagos y los bloques unos segundos después — **CONFIRMAR, parece normal**
 

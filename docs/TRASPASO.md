@@ -51,7 +51,17 @@ cambia. Simulación en `scripts/prueba-carga/simular-dificultad.py`; datos en
 HOJA-MAINNET.md (D14). Propuesta sin hacer: llevar la testnet a lo mismo por
 altura, reanclando la ASERT en ese bloque, para que corra antes del génesis.
 
-Pendiente, en este orden: (1) 3.4 (saldo lento); (2) cuando el usuario dé el OK, una release con esto (cambia la
+**Saldo lento (3.4, 14/12):** la primera lectura de una billetera nueva bajó
+de 43,7 s a 14,9 s:
+- el nodo guarda lo que cada bloque lleva en su página, bajo su hash
+  (`scan_entry`, prefijo `scan2-cache-v1:`): las 235 páginas pasan de 28,4 s
+  a 1,7 s después de la primera vez;
+- la billetera prueba las salidas en todos los núcleos (`open_outputs`).
+
+Pruebas: 58 OK del nodo y 10 de `light::`. Propuesta sin hacer: el árbol de
+notas (~9 s; ver 3.4 en PRUEBA-CARGA-2026-12-13.md).
+
+Pendiente: cuando el usuario dé el OK, una release con esto (cambia la
 respuesta de `POST /transactions` repetido: 200 en vez de 422). Propuesta
 sin hacer: un pedido P2P que espere cambios del mempool del par, para que
 el nodo detrás de NAT no espere su ciclo de 5 s.
