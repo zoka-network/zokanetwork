@@ -171,6 +171,58 @@ pub struct LightWallet {
     addresses: u32,
 }
 
+/// What an output opened to: the wallet's address that receives it (its
+/// place in `accounts`), the note and its memo.
+type Opened = Option<(usize, (Note, [u8; MEMO_BYTES]))>;
+
+/// Each output of `blocks` (from the block `birth` on) opened with each
+/// address in turn, in block and output order. One decryption per output
+/// and address is half of what reading the chain costs (about 0.3 ms each:
+/// 7 of the 19 s of a first read of the testnet's 24,000 notes), and no
+/// output depends on another, so off the web they are split among the
+/// machine's cores. The browser has no threads: there they go one by one.
+fn open_outputs(accounts: &[Account], blocks: &[ScanBlock2], birth: u32) -> Vec<Vec<Opened>> {
+    let open = |block: &ScanBlock2| -> Vec<Opened> {
+        if block.height < birth {
+            return Vec::new();
+        }
+        block
+            .transactions
+            .iter()
+            .flat_map(|tx| &tx.outputs)
+            .map(|output| {
+                accounts.iter().enumerate().find_map(|(at, account)| {
+                    account
+                        .receive(output.commitment, &output.envelope)
+                        .ok()
+                        .map(|received| (at, received))
+                })
+            })
+            .collect()
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let chunk = blocks.len().div_ceil(threads.max(1)).max(1);
+        if threads > 1 && blocks.len() > 1 {
+            return std::thread::scope(|scope| {
+                let parts: Vec<_> = blocks
+                    .chunks(chunk)
+                    .map(|part| scope.spawn(move || part.iter().map(open).collect::<Vec<_>>()))
+                    .collect();
+                parts
+                    .into_iter()
+                    .flat_map(|part| {
+                        part.join()
+                            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                    })
+                    .collect()
+            });
+        }
+    }
+    blocks.iter().map(open).collect()
+}
+
 impl LightWallet {
     pub fn new(network: u8, birth: u32) -> Result<Self, Error> {
         Ok(Self {
@@ -301,13 +353,14 @@ impl LightWallet {
             return Err(Error::Shape);
         }
         self.tip = page.tip;
-        for block in &page.blocks {
+        let opened = open_outputs(accounts, &page.blocks, self.birth);
+        for (block, opened) in page.blocks.iter().zip(opened) {
             if self.height() > 0 && block.prev_hash != self.current.hash {
                 self.rewind()?;
                 return Ok(());
             }
             check_shape(block, self.next())?;
-            if let Err(e) = self.add_block(accounts, block) {
+            if let Err(e) = self.add_block(accounts, block, opened) {
                 // A block that fails halfway leaves no trusted state.
                 self.rewind()?;
                 return Err(e);
@@ -376,13 +429,20 @@ impl LightWallet {
         self.verified
     }
 
-    /// `block` passed [`check_shape`].
-    fn add_block(&mut self, accounts: &[Account], block: &ScanBlock2) -> Result<(), Error> {
+    /// `block` passed [`check_shape`]; `opened` is what [`open_outputs`]
+    /// found in its outputs.
+    fn add_block(
+        &mut self,
+        accounts: &[Account],
+        block: &ScanBlock2,
+        opened: Vec<Opened>,
+    ) -> Result<(), Error> {
         let height = self.next();
         let (coinbase, transfers) = block.transactions.split_first().ok_or(Error::Shape)?;
         let network = self.network;
         let state = &mut self.current;
         if height >= self.birth {
+            let mut opened = opened.into_iter();
             let mut known: BTreeMap<Digest, u64> = state
                 .notes
                 .iter()
@@ -394,15 +454,9 @@ impl LightWallet {
                 let mut theirs = Vec::new();
                 let first_new = state.notes.len();
                 for output in &tx.outputs {
-                    // Each address in turn: one decryption per address.
-                    let opened = accounts.iter().find_map(|account| {
-                        account
-                            .receive(output.commitment, &output.envelope)
-                            .ok()
-                            .map(|received| (account, received))
-                    });
-                    match opened {
-                        Some((account, (note, text))) => {
+                    match opened.next().ok_or(Error::Shape)? {
+                        Some((at, (note, text))) => {
+                            let account = &accounts[at];
                             let nullifier = note.nullifier(&account.spend, network)?;
                             if known.contains_key(&nullifier) {
                                 continue;
