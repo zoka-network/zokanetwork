@@ -222,10 +222,11 @@ ráfaga 4 (sección 2): el nodo de ZSilent tuvo los 32 a los 20,6 s (antes
 30,9 s); al VPS lo frena la subida de la casa, no el ciclo. 3.3 quedó
 resuelto para la mainnet (vida media y hora adelantada de 30 min, D14).
 3.4 también: la primera lectura de una billetera nueva bajó de 43,7 s a
-6,0 s. Nada está publicado: los
-VPS, ZSilent y las webs siguen con la 5.3.0.
+6,0 s. **Publicado el 14/12 como nodo y ZSilent 5.3.1** (sin lo de la
+mainnet: 3.3 sigue solo en esta rama); los VPS, la web y la PC están en la
+5.3.1.
 
-### 3.1 La API local del nodo atiende solo 2 pedidos a la vez y rechaza el resto al instante — **ARREGLAR**
+### 3.1 La API local del nodo atiende solo 2 pedidos a la vez y rechaza el resto al instante — **HECHO (`6b7f56bc`, en la 5.3.1)**
 
 - **Dónde:** [src/quantic/stark_api.rs](../src/quantic/stark_api.rs):
   `MAX_CRYPTO_WORKERS = 2` (línea ~53), el middleware `admit` toma el permiso
@@ -254,7 +255,7 @@ VPS, ZSilent y las webs siguen con la 5.3.0.
 - **Prueba que falta:** una de `stark_api` que mande N pedidos a la vez y
   compruebe que los livianos contestan y los caros esperan.
 
-### 3.2 La wallet informa mal el 503 y no reintenta — **ARREGLAR**
+### 3.2 La wallet informa mal el 503 y no reintenta — **HECHO (`6b7f56bc`, en la 5.3.1)**
 
 - **Dónde:** [src/quantic/stark_wallet.rs](../src/quantic/stark_wallet.rs),
   `send` (línea ~1030): si `light.sync(&api)` devuelve algo, sale con
@@ -401,14 +402,14 @@ VPS, ZSilent y las webs siguen con la 5.3.0.
   desde la altura en que se creó, con el borde del árbol firmado por un
   checkpoint. Con lo de arriba ya no hace falta para la velocidad.
 
-### 3.5 El VPS ve los pagos y los bloques unos segundos después — **CONFIRMAR, parece normal**
+### 3.5 El VPS ve los pagos y los bloques unos segundos después — **MEDIDO: es la subida de la casa (ráfagas 4 y 5)**
 
 - En la ráfaga 1, un pago que estaba en el mempool local a los 51 s todavía
   no estaba en el del VPS en la muestra siguiente, y el VPS iba un bloque
   atrás a los 147 s. El muestreo del VPS es cada 5 s, así que hace falta medir
   con más precisión antes de concluir.
 
-### 3.6 Un envío cortado deja las notas reservadas y el error no lo dice — **ARREGLAR el mensaje**
+### 3.6 Un envío cortado deja las notas reservadas y el error no lo dice — **HECHO el mensaje (`6b7f56bc`, en la 5.3.1)**
 
 - **Qué pasó:** w09 cortó con `os error 10053` en la ráfaga 1. En la ráfaga 2
   falló al instante con «ledger rule: not enough mature funds within the
@@ -421,7 +422,7 @@ VPS, ZSilent y las webs siguen con la 5.3.0.
 - **Propuesta:** decir qué pago reserva las notas y hasta qué altura; si el
   nodo confirma que el txid está pendiente o minado, darlo por enviado.
 
-### 3.7 Los pagos tardan en llegar a los otros nodos: 0,74 MB cada uno — **MEDIR**
+### 3.7 Los pagos tardan en llegar a los otros nodos: 0,74 MB cada uno — **HECHOS los puntos 1 a 3 (en la 5.3.1); medido en las ráfagas 4 y 5**
 
 - **Qué pasó:** en la ráfaga 2 el VPS tuvo 4 pagos cuando el nodo local ya
   tenía 9, y 10 recién a los 17,5 s. El bloque 22.952 lo minó un nodo que solo
