@@ -680,11 +680,7 @@ fn handle_request(state: &NodeState, tag: u8, body: &[u8]) -> Result<Vec<u8>, St
             let tx = Transaction::decode(body).map_err(err)?;
             let txid = tx.txid();
             let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
-            state
-                .mempool
-                .lock()
-                .map_err(|_| "STARK mempool lock poisoned")?
-                .insert(&ledger, tx)?;
+            state.admit(&ledger, tx)?;
             Ok(txid.to_vec())
         }
         MEMPOOL => Ok(state
