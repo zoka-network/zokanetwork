@@ -133,6 +133,36 @@ Lo que anduvo bien:
   `api.zokascan.cc` a los pocos segundos (muestreado cada 5 s).
 - Ningún pago se perdió, ninguno se pagó dos veces, ningún error de la red.
 
+### Ráfaga 5: 32 a la vez con la 5.3.1 publicada (14/12, 13:53)
+
+Con la 5.3.1 en el nodo de prueba y en los dos VPS (publicada ese día; el
+nodo de ZSilent sigue en la 5.3.0). Archivo `rafaga-135302.json`. Leer el
+saldo de las 32 billeteras llevó 15 s.
+
+| Medida | Ráfaga 4 | Ráfaga 5 |
+| --- | --- | --- |
+| Pagos aceptados | 32 de 32 | **32 de 32** |
+| Prueba + envío (mín / mediana / máx) | 5,5 / 10,4 / 12,1 s | 5,6 / 9,4 / 12,0 s |
+| Todos en el mempool local | 17,6 s | 15,9 s |
+| Todos en el nodo de ZSilent | 20,6 s | 19,9 s |
+| Todos en `api.zokascan.cc` (VPS 1, ahora 5.3.1) | 42,5 s | 41,8 s |
+| Bloques | 23.187 y 23.188 (16 + 16) | 23.585 y 23.586 (16 + 16) |
+
+- La red se portó igual que en la ráfaga 4, ahora con todos los nodos que
+  reenvían en la 5.3.1. Ningún pago se perdió ni se repitió.
+- El VPS sigue tardando ~42 s en tener los 32: la curva (2, 8, 14, 21, 26 y
+  32 cada ~5 s) es la de la subida de la casa, ~0,74 MB por pago y por par.
+  Con las semillas en la 5.3.1, la propuesta de arriba (pedir la lista del
+  par antes de cada subida) ya tendría efecto: lo que una semilla le pasa a
+  la otra en el centro de datos no se subiría dos veces. Sigue sin hacer.
+- `/status` local: 2 sin respuesta en 260 muestras (al importar los bloques
+  llenos, como antes); el de ZSilent contestó siempre. Registros de error:
+  vacío en el nodo de prueba, nada en el VPS 1, y en el VPS 2 solo dos
+  `relay_recv_channel closed` de iroh en el momento en que se reinició para
+  actualizarse.
+- El primer bloque tardó ~200 s en salir (suerte del minado); cada pago entró
+  en el primer bloque posible.
+
 ## 3. Lo que falló o hay que revisar (para arreglar)
 
 Orden: de lo que más pega a lo que menos. Cada punto dice dónde está y qué
