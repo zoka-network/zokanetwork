@@ -192,7 +192,7 @@ ráfaga 4 (sección 2): el nodo de ZSilent tuvo los 32 a los 20,6 s (antes
 30,9 s); al VPS lo frena la subida de la casa, no el ciclo. 3.3 quedó
 resuelto para la mainnet (vida media y hora adelantada de 30 min, D14).
 3.4 también: la primera lectura de una billetera nueva bajó de 43,7 s a
-14,9 s. Nada está publicado: los
+6,0 s. Nada está publicado: los
 VPS, ZSilent y las webs siguen con la 5.3.0.
 
 ### 3.1 La API local del nodo atiende solo 2 pedidos a la vez y rechaza el resto al instante — **ARREGLAR**
