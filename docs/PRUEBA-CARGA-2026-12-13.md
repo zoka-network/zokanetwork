@@ -85,6 +85,43 @@ también. Archivo `rafaga-214132.json`.
 - Ningún error en el registro del nodo. Poner al día las 32 wallets de a una
   antes de la ráfaga llevó 7 minutos (~13 s cada una, punto 3.4).
 
+### Ráfaga 4: 32 a la vez con el reenvío inmediato (23:56, binario de `9c6bbea6`)
+
+Igual que la 3, con el `zoka.exe` de `9c6bbea6` en el nodo de prueba (sha256
+`af625ef9…`). Los VPS y el nodo de ZSilent siguen con la 5.3.0. Archivo
+`rafaga-235627.json`. Poner al día las 32 wallets llevó 27 s (77 bloques).
+
+| Medida | Ráfaga 3 | Ráfaga 4 |
+| --- | --- | --- |
+| Pagos aceptados | 32 de 32 | **32 de 32** |
+| Prueba + envío (mín / mediana / máx) | 5,3 / 9,0 / 11,7 s | 5,5 / 10,4 / 12,1 s |
+| Todos en el mempool local | 16,6 s | 17,6 s |
+| **Todos en el nodo de ZSilent** (seed1, en la PC) | 30,9 s | **20,6 s** |
+| Todos en `api.zokascan.cc` (nodo del VPS) | 47,9 s | 42,5 s |
+| Bloques | 23.108 y 23.109 (16 + 16) | 23.187 y 23.188 (16 + 16) |
+
+- **El nodo de ZSilent** tuvo los 32 tres segundos después del último pago
+  local; en la ráfaga 3 fueron catorce. El nodo de prueba se los empuja
+  apenas entran, sin esperar su ciclo.
+- **El VPS casi no cambió:** la curva sube igual en las dos ráfagas (5, 12,
+  18 a 24, 25 a 28, 30, 32 a razón de un pago por segundo). Eso ya no es la
+  espera del ciclo: es la subida de la casa. Cada pago pesa 0,74 MB y el
+  nodo los sube completos a cada semilla remota a la vez (seed2 y seed3, más
+  un cuarto par): ~0,8 MB/s por par. Lo que falta lo pone el ciclo de 5 s del
+  nodo del explorador, que sigue con la 5.3.0.
+- `/status` local: 2 timeouts en 214 muestras, los dos justo al importar los
+  bloques llenos (187,9 s y 249,8 s). El nodo de ZSilent (5.3.0) contestó
+  503 9 veces. Registro de errores del nodo de prueba: vacío.
+- Los bloques volvieron a tardar (~185 s el primero) por la suerte del
+  minado con 16 bits de dificultad.
+
+**Para después, con los VPS actualizados (propuesta, sin hacer):** que la
+sesión vuelva a pedir la lista del par antes de cada subida cuando la vuelta
+trae varios pagos (8 KB contra 0,74 MB). Así, lo que una semilla ya le pasó
+a la otra por la red del centro de datos no se sube dos veces desde la casa.
+Con las semillas en la 5.3.0 no cambiaría nada, porque ellas todavía
+reenvían cada 5 s.
+
 Lo que anduvo bien:
 
 - **Cada pago que llegó al mempool se minó en el primer bloque que salió
@@ -150,8 +187,10 @@ quantic::stark_wallet quantic::stark_node` → 48 OK, 2 ignoradas a propósito
 **Verificado con la ráfaga 3 (sección 2): 32 de 32 aceptados, en dos bloques
 llenos.** El reenvío inmediato pasó sus pruebas (57 OK con `stark_net`, dos
 nuevas: `a_new_payment_reaches_the_peer_before_the_next_cycle` y
-`the_whole_mempool_is_offered_and_a_bounce_waits_for_the_next_block`); falta
-medirlo con una ráfaga. Falta también 3.3 y 3.4. Nada está publicado: los
+`the_whole_mempool_is_offered_and_a_bounce_waits_for_the_next_block`) y la
+ráfaga 4 (sección 2): el nodo de ZSilent tuvo los 32 a los 20,6 s (antes
+30,9 s); al VPS lo frena la subida de la casa, no el ciclo. Falta 3.3 y
+3.4. Nada está publicado: los
 VPS, ZSilent y las webs siguen con la 5.3.0.
 
 ### 3.1 La API local del nodo atiende solo 2 pedidos a la vez y rechaza el resto al instante — **ARREGLAR**

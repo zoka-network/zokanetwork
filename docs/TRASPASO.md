@@ -40,11 +40,12 @@ prueba quedó apagado; nada publicado.
 sesiones con cada pago que entra al mempool (vuelta solo de mempool, como
 mucho una por segundo) y el empuje ofrece todo lo que el par no tiene, de a
 16, sin resubir lo que el par rechazó hasta el próximo bloque. 57 pruebas OK
-(con `stark_net`). Falta medirlo con una ráfaga 4.
+(con `stark_net`). **Ráfaga 4 (23:56): 32 de 32, el nodo de ZSilent los tuvo
+todos a los 20,6 s (antes 30,9 s); el VPS a los 42,5 s, frenado por la subida
+de la casa (0,74 MB por pago y semilla).** Nodo de prueba apagado.
 
-Pendiente, en este orden: (1) ráfaga 4 con el binario de `9c6bbea6`;
-(2) 3.3 (dificultad inicial y vida media de la mainnet) y 3.4 (saldo
-lento); (3) cuando el usuario dé el OK, una release con esto (cambia la
+Pendiente, en este orden: (1) 3.3 (dificultad inicial y vida media de la
+mainnet) y 3.4 (saldo lento); (2) cuando el usuario dé el OK, una release con esto (cambia la
 respuesta de `POST /transactions` repetido: 200 en vez de 422). Propuesta
 sin hacer: un pedido P2P que espere cambios del mempool del par, para que
 el nodo detrás de NAT no espere su ciclo de 5 s.
