@@ -52,11 +52,11 @@ completa. Cambiarlas después cambiaría todas las direcciones.
 | --- | --- | --- |
 | Tiempo de bloque | 120 s | `economics::TARGET_BLOCK_TIME_SECS` |
 | Prueba de trabajo | RandomX (XMRig), con la semilla derivada del id de la cadena | `mining::pow::epoch_seed` |
-| Dificultad | ASERT (`aserti3-2d`), vida media de 3.600 s | `quantic::difficulty` |
+| Dificultad | ASERT (`aserti3-2d`), vida media de 1.800 s (la testnet: 3.600 s) | `difficulty::MAINNET_HALFLIFE_SECS` |
 | Dificultad inicial | 16 bits | `difficulty::MAINNET_INITIAL_DIFFICULTY_BITS` |
 | Dificultad mínima | 12 bits | `difficulty::MIN_DIFFICULTY_BITS` |
 | Ancla de la ASERT | El **bloque 2**. Los bloques 1, 2 y 3 piden la dificultad inicial, y desde el 3 cuenta el adelanto o atraso respecto de la hora del bloque 2 (decisión D2) | `quantic::asert_anchor_height` |
-| Hora de un bloque | Mayor que la mediana de los últimos 11 bloques y no más de 2 h adelantada | `quantic::MEDIAN_TIME_SPAN`, `MAX_FUTURE_SECS` |
+| Hora de un bloque | Mayor que la mediana de los últimos 11 bloques y no más de 30 min adelantada respecto del reloj del nodo (la testnet: 2 h) | `quantic::MEDIAN_TIME_SPAN`, `MAINNET_MAX_FUTURE_SECS` |
 | Apertura | Ningún bloque después del génesis tiene una hora anterior a la apertura, fijada en el binario junto con el hash del génesis | `economics::QUANTIC_PQ_MAINNET_OPENING`, `stark::Profile::opening_time` |
 | Pagos por bloque | Hasta 16, además de la coinbase | `ledger::MAX_BLOCK_TRANSACTIONS` |
 | Tamaño de bloque | Hasta 32 MiB de transacciones | `ledger::MAX_BLOCK_BYTES` |
@@ -68,10 +68,19 @@ atrás. Sin ella, el que lo minara podría ponerle la hora del génesis más un
 segundo: la red figuraría atrasada desde el génesis y la dificultad caería al
 piso.
 
-- Hasta 2 h antes de la apertura, los nodos no arman el bloque 2.
+- Hasta 30 min antes de la apertura, los nodos no arman el bloque 2.
 - Desde ahí, lo fechan en la apertura.
 - Minar antes de hora deja la cadena adelantada respecto del horario, y eso
   sube la dificultad.
+
+La vida media es de 30 minutos, la mitad que en la testnet (decisión D14).
+En la prueba de carga del 13/12, con 1 hora, un minero grande que entraba
+hacía salir bloques cada pocos segundos durante horas, y al irse dejaba horas
+de bloques lentos. Con 30 minutos los dos efectos duran la mitad, y con la
+potencia estable el intervalo es el mismo. Por eso la hora de un bloque puede
+adelantarse 30 minutos y no 2 horas: un bloque fechado adelante abarata el
+siguiente 2^(adelanto / vida media) veces, y con este límite es el doble como
+mucho (en la testnet, cuatro veces).
 
 ## Pagos
 

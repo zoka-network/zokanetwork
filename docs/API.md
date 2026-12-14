@@ -120,7 +120,8 @@ one answer:
 | `coinbase_maturity_blocks` | Blocks before a mined reward can be spent |
 
 Miners use stock XMRig (`rx/0`) against a node's Stratum server. Difficulty
-follows ASERT with a one-hour half-life.
+follows ASERT with a one-hour half-life on the testnet and a 30-minute one on
+the mainnet.
 
 ## Chain
 

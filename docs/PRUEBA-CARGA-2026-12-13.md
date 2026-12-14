@@ -189,8 +189,9 @@ llenos.** El reenvío inmediato pasó sus pruebas (57 OK con `stark_net`, dos
 nuevas: `a_new_payment_reaches_the_peer_before_the_next_cycle` y
 `the_whole_mempool_is_offered_and_a_bounce_waits_for_the_next_block`) y la
 ráfaga 4 (sección 2): el nodo de ZSilent tuvo los 32 a los 20,6 s (antes
-30,9 s); al VPS lo frena la subida de la casa, no el ciclo. Falta 3.3 y
-3.4. Nada está publicado: los
+30,9 s); al VPS lo frena la subida de la casa, no el ciclo. 3.3 quedó
+resuelto para la mainnet (vida media y hora adelantada de 30 min, D14).
+Falta 3.4. Nada está publicado: los
 VPS, ZSilent y las webs siguen con la 5.3.0.
 
 ### 3.1 La API local del nodo atiende solo 2 pedidos a la vez y rechaza el resto al instante — **ARREGLAR**
@@ -239,7 +240,7 @@ VPS, ZSilent y las webs siguen con la 5.3.0.
   Revisar lo mismo en el `quantic-pq-wallet-rpc` (exchanges), en ZSilent (que
   muestra esos textos) y en el motor del teléfono si usa la misma ruta.
 
-### 3.3 Con un minero fuerte, los bloques salen cada pocos segundos durante horas — **REVISAR para la mainnet**
+### 3.3 Con un minero fuerte, los bloques salen cada pocos segundos durante horas — **HECHO para la mainnet (14/12)**
 
 - **Qué pasó:** con la PC minando (XMRig de ZSilent), 10 bloques
   (22.921–22.930) salieron en menos de 2 minutos. La testnet minaba a 100 a
@@ -253,6 +254,23 @@ VPS, ZSilent y las webs siguen con la 5.3.0.
   bloques rápidos (no suman monedas de más, pero sí adelantan la emisión en el
   tiempo y llenan la cadena de bloques vacíos). Revisar en la fase 3 si
   conviene una vida media más corta al principio o más bits iniciales.
+- **Hecho (14/12, decisión D14 de HOJA-MAINNET.md):** la mainnet usa una vida
+  media de 30 min (`difficulty::MAINNET_HALFLIFE_SECS`) y admite bloques
+  con la hora adelantada 30 min como mucho (`quantic::MAINNET_MAX_FUTURE_SECS`).
+  La dificultad inicial sigue en 16 bits y la testnet no cambia.
+  - **Simulación:** `scripts/prueba-carga/simular-dificultad.py`; la
+    salida está en `target/carga-2026-12-13/simular-dificultad.txt`.
+  - **Minero de 1.200 H/s que entra 8 h en una red de 100 H/s:**
+    - bloques de más: de 110 a 55;
+    - al irse, de 3,4 h a 1,8 h para volver a los 120 s.
+  - **Con la potencia estable:** el intervalo es el mismo.
+  - **Hora adelantada:** con 30 min y una vida media de 30 min, un bloque
+    fechado adelante abarata el siguiente 2 veces como mucho. En la testnet
+    son 4.
+  - **Pruebas:**
+    - `each_network_has_its_half_life`;
+    - `a_mainnet_block_leads_the_clock_by_30_minutes_at_most`;
+    - las de ASERT, apertura y testnet, al día.
 
 ### 3.4 Leer el saldo de muchas billeteras contra un nodo ocupado es lento — **MEDIR**
 

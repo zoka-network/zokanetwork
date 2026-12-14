@@ -117,7 +117,7 @@ zoka quantic-pq-node serve --db ensayo\db --identity ensayo\nodo.json --network 
 - Hay que medir el arranque de la dificultad: los bloques 1, 2 y 3 piden 16
   bits y después la ASERT cuenta desde la hora del bloque 2.
 - La apertura se ensaya con `ZOKA_MAINNET_OPENING` en todos los nodos: un
-  bloque 2 fechado antes se rechaza, y hasta 2 h antes de la apertura el
+  bloque 2 fechado antes se rechaza, y hasta 30 min antes de la apertura el
   Stratum responde «mining paused».
 - El ensayo se tira al terminar. Su bloque 1 no es el de la mainnet.
 
@@ -192,7 +192,7 @@ escribe el anuncio y se aprueba.
 **La red abre a la hora fijada.** Es regla de consenso: ningún bloque después
 del génesis puede tener una hora anterior a la apertura.
 
-- Hasta 2 h antes, los nodos no arman el bloque 2.
+- Hasta 30 min antes, los nodos no arman el bloque 2.
 - Desde ahí, lo fechan en la apertura.
 - La dificultad cuenta desde la hora del bloque 2, que nunca es anterior a la
   apertura. Así nadie puede fecharlo hacia atrás para arrancar con bloques
