@@ -154,7 +154,8 @@ saldo de las 32 billeteras llevó 15 s.
   32 cada ~5 s) es la de la subida de la casa, ~0,74 MB por pago y por par.
   Con las semillas en la 5.3.1, la propuesta de arriba (pedir la lista del
   par antes de cada subida) ya tendría efecto: lo que una semilla le pasa a
-  la otra en el centro de datos no se subiría dos veces. Sigue sin hacer.
+  la otra en el centro de datos no se subiría dos veces. Hecha en
+  `460e2be3`: ver la ráfaga 6.
 - `/status` local: 2 sin respuesta en 260 muestras (al importar los bloques
   llenos, como antes); el de ZSilent contestó siempre. Registros de error:
   vacío en el nodo de prueba, nada en el VPS 1, y en el VPS 2 solo dos
@@ -162,6 +163,43 @@ saldo de las 32 billeteras llevó 15 s.
   actualizarse.
 - El primer bloque tardó ~200 s en salir (suerte del minado); cada pago entró
   en el primer bloque posible.
+
+### Ráfaga 6: la lista del par antes de cada subida (14/12, 18:54)
+
+Con el binario de `mainnet-integracion` en el nodo de prueba (`460e2be3`:
+antes de cada subida relee la lista del mempool del par y cada sesión
+arranca la vuelta en un punto distinto; sha256 `01d36310…`). Los VPS y el
+nodo de ZSilent siguen en la 5.3.1, que todavía atiende esa lista con uno de
+sus 2 permisos de verificación. Archivo `rafaga-185446.json`. (Una corrida
+anterior, `rafaga-184433.json`, salió con 4 a la vez por olvidar los
+argumentos: no se compara.)
+
+| Medida | Ráfaga 5 | Ráfaga 6 |
+| --- | --- | --- |
+| Pagos aceptados | 32 de 32 | **32 de 32** |
+| Prueba + envío (mín / mediana / máx) | 5,6 / 9,4 / 12,0 s | 8,0 / 12,9 / 16,1 s |
+| Todos en el mempool local | 15,9 s | 24,3 s |
+| Todos en el nodo de ZSilent | 19,9 s (+4,0) | 31,9 s (+7,6) |
+| **Todos en el VPS 1** | 41,8 s (**+25,9**) | 36,0 s (**+11,7**) |
+| Bloques | 23.585 y 23.586 | 23.712 y 23.713 (16 + 16) |
+
+Entre paréntesis, lo que tardó cada nodo después de que el local tuviera los
+32.
+
+- **El VPS tuvo los 32 doce segundos después que el nodo local, antes
+  veintiséis**, y eso aunque la CPU estaba más cargada: las pruebas tardaron
+  un 37 % más porque en la PC también compilaba ZKAPriv y minaba XMRig.
+  La curva del VPS (6, 15, 26 y 32 cada ~6 s) sube a ~1,8 pagos por segundo;
+  antes, ~1,2. Lo que una semilla recibe primero se lo pasa a la otra y la
+  casa ya no lo sube dos veces.
+- **El nodo de ZSilent tardó más** (7,6 s contra 4,0 s después del local).
+  Es lo esperable mientras siga en la 5.3.1: cada relectura de su lista
+  espera un permiso detrás de las pruebas que está verificando, con la CPU
+  ocupada. Con los dos lados en el nodo nuevo la lista no usa ese permiso.
+  El muestreo de ese nodo es cada 3 s: hay que volver a medirlo.
+- Registro de errores del nodo de prueba: una conexión perdida con un par,
+  nada más. Cada pago entró en el primer bloque posible (el primero tardó
+  ~5 min en salir, suerte del minado).
 
 ## 3. Lo que falló o hay que revisar (para arreglar)
 
