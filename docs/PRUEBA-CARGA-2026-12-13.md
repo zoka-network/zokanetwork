@@ -127,11 +127,32 @@ quantic::stark_wallet quantic::stark_node` → 48 OK, 2 ignoradas a propósito
 - **Reenvío entre pares** (`stark_node.rs`, `9f4f5ff8`): el nodo lee una
   vez por ciclo los ids del mempool del par; el empuje no sube los que el par
   ya tiene y el pedido trae hasta 16 por ciclo (antes 4).
+- **Reenvío inmediato** (`9c6bbea6`, punto 2 de 3.7): todo pago que entra
+  al mempool (de una billetera, del empuje de un par o del pedido propio)
+  pasa por `NodeState::admit`, que despierta las sesiones salientes. Cada
+  una hace enseguida una vuelta solo de mempool (head, lista del par, empuje
+  y pedido), como mucho una por segundo (`RELAY_GAP`): cada pedido le ocupa
+  al par uno de los 2 permisos con los que verifica pruebas. El ciclo
+  completo de 5 s sigue para bloques y checkpoints.
+- **El empuje ofrece todo el mempool** (mismo commit): antes solo los 16 de
+  txid más bajo (`select()`, el próximo bloque), y los demás llegaban a un
+  par únicamente si ese par venía a pedirlos. Ahora sube todo lo que el par
+  no tiene, de a 16 por vuelta, y copia los pagos de a uno (antes clonaba
+  hasta 12 MB por ciclo y sesión). Un pago que el par rechaza (gasto en
+  conflicto, mempool lleno) no se vuelve a subir hasta que cambia la punta;
+  antes se resubían 0,74 MB en cada ciclo.
+- **Lo que queda del punto 2:** un nodo detrás de NAT (el de ZSilent) no
+  recibe empujes; trae los pagos de la semilla en su ciclo, hasta 5 s
+  después. Bajar eso pide un pedido nuevo del protocolo P2P (esperar a que
+  cambie el mempool del par) y nodos nuevos de los dos lados: propuesta, no
+  hecho.
 
 **Verificado con la ráfaga 3 (sección 2): 32 de 32 aceptados, en dos bloques
-llenos.** Falta: el punto 2 de 3.7 (despertar el ciclo cuando entra un
-pago), 3.3 y 3.4. Nada está publicado: los VPS, ZSilent y las webs siguen
-con la 5.3.0.
+llenos.** El reenvío inmediato pasó sus pruebas (57 OK con `stark_net`, dos
+nuevas: `a_new_payment_reaches_the_peer_before_the_next_cycle` y
+`the_whole_mempool_is_offered_and_a_bounce_waits_for_the_next_block`); falta
+medirlo con una ráfaga. Falta también 3.3 y 3.4. Nada está publicado: los
+VPS, ZSilent y las webs siguen con la 5.3.0.
 
 ### 3.1 La API local del nodo atiende solo 2 pedidos a la vez y rechaza el resto al instante — **ARREGLAR**
 
@@ -248,7 +269,8 @@ con la 5.3.0.
      pedir primero sus ids y no empujar los que ya tiene (y reusar esa lista
      en `pull_mempool`, que hoy la pide aparte);
   2. despertar el ciclo cuando entra un pago nuevo al mempool local, como ya
-     se hace con `asked.changed()`, en vez de esperar los 5 s;
+     se hace con `asked.changed()`, en vez de esperar los 5 s (**hecho en
+     `9c6bbea6`**, con el empuje de todo el mempool; ver el estado arriba);
   3. en `pull_mempool`, seguir trayendo mientras haya pagos que falten y
      quede tiempo en el ciclo, en vez de cortar en 4.
   La agregación de pruebas sigue para después de la mainnet (memoria

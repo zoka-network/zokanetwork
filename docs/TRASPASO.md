@@ -36,10 +36,18 @@ El `zoka.exe` 5.3.0 que había en `target/release` quedó copiado en
 bloques llenos de 16, `/status` contestó 230 de 231 veces.** El nodo de
 prueba quedó apagado; nada publicado.
 
-Pendiente, en este orden: (1) punto 2 de 3.7 (despertar el ciclo con cada
-pago nuevo); (2) 3.3 (dificultad inicial y vida media de la mainnet) y 3.4
-(saldo lento); (3) cuando el usuario dé el OK, una release con esto (cambia
-la respuesta de `POST /transactions` repetido: 200 en vez de 422).
+**Reenvío inmediato (`9c6bbea6`):** `NodeState::admit` despierta las
+sesiones con cada pago que entra al mempool (vuelta solo de mempool, como
+mucho una por segundo) y el empuje ofrece todo lo que el par no tiene, de a
+16, sin resubir lo que el par rechazó hasta el próximo bloque. 57 pruebas OK
+(con `stark_net`). Falta medirlo con una ráfaga 4.
+
+Pendiente, en este orden: (1) ráfaga 4 con el binario de `9c6bbea6`;
+(2) 3.3 (dificultad inicial y vida media de la mainnet) y 3.4 (saldo
+lento); (3) cuando el usuario dé el OK, una release con esto (cambia la
+respuesta de `POST /transactions` repetido: 200 en vez de 422). Propuesta
+sin hacer: un pedido P2P que espere cambios del mempool del par, para que
+el nodo detrás de NAT no espere su ciclo de 5 s.
 Nada se publica sin OK. El pedido actual autoriza repetir la batería; no
 usar billeteras personales.
 Evidencia original copiada a `target/carga-2026-12-13/antes/` sin claves.
