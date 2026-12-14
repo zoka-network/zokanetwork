@@ -445,19 +445,45 @@ fn api_call(
 /// busy node answers 503 while both of its workers verify: a few retries
 /// cover that.
 fn api_bytes(base: &str, path: &str, limit: usize) -> Result<Vec<u8>, String> {
-    for attempt in 0..5 {
-        let (status, bytes) =
-            api_call_limited(base, "GET", path, None, Duration::from_secs(120), limit)?;
-        match status {
-            200 => return Ok(bytes),
-            503 if attempt < 4 => std::thread::sleep(Duration::from_secs(1)),
-            _ => {
-                let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-                return api_ok(status, value).map(|_| Vec::new());
-            }
-        }
+    let (status, bytes) = api_retry(||
+        api_call_limited(base, "GET", path, None, Duration::from_secs(120), limit), true)?;
+    if status == 200 {
+        Ok(bytes)
+    } else {
+        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        api_ok(status, value).map(|_| Vec::new())
     }
-    Err("the node API stayed busy".into())
+}
+
+const API_ATTEMPTS: usize = 4;
+
+fn retry_pause(attempt: usize) {
+    std::thread::sleep(Duration::from_secs(1 << attempt));
+}
+
+fn transport_error(reason: &str) -> bool {
+    // Only errors from connecting, writing or reading the TCP stream. Invalid
+    // URLs, malformed replies and protocol errors are not transient overload.
+    reason.starts_with("node API ") && reason.contains(": ")
+}
+
+fn api_retry(
+    mut call: impl FnMut() -> Result<(u16, Vec<u8>), String>,
+    retry_transport: bool,
+) -> Result<(u16, Vec<u8>), String> {
+    for attempt in 0..API_ATTEMPTS {
+        let result = call();
+        let retry = match &result {
+            Ok((503 | 429, _)) => true,
+            Err(reason) => retry_transport && transport_error(reason),
+            _ => false,
+        };
+        if !retry || attempt + 1 == API_ATTEMPTS {
+            return result;
+        }
+        retry_pause(attempt);
+    }
+    unreachable!()
 }
 
 fn api_call_limited(
@@ -501,6 +527,9 @@ fn api_call_limited(
         .map_err(|e| format!("node API {authority}: {e}"))?;
     if reply.len() > cap {
         return Err("node API reply too large".into());
+    }
+    if reply.is_empty() {
+        return Err(format!("node API {authority}: connection closed before its response"));
     }
     let split = reply
         .windows(4)
@@ -558,16 +587,67 @@ fn api_json(
     body: Option<(&str, &[u8])>,
     timeout: Duration,
 ) -> Result<(u16, Value), String> {
-    for attempt in 0..5 {
-        let (status, bytes) = api_call(base, method, path, body, timeout)?;
-        if status == 503 && attempt < 4 {
-            std::thread::sleep(Duration::from_secs(1));
-            continue;
+    let (status, bytes) = api_retry(|| api_call(base, method, path, body, timeout),
+        method == "GET" || method == "HEAD")?;
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    Ok((status, value))
+}
+
+/// Retry exactly these proven bytes. Once any attempt has an uncertain
+/// outcome, a later rejection alone cannot safely release its inputs: the
+/// earlier attempt may already be mined or waiting in a different mempool.
+fn submit_payment(api: &str, tx: &Transaction) -> Result<(u16, Value), String> {
+    let bytes = tx.encode().map_err(error)?;
+    let txid = hex::encode(tx.txid());
+    let mut uncertain = false;
+    let mut last_reason = String::new();
+    for attempt in 0..API_ATTEMPTS {
+        let result = api_call(api, "POST", "/transactions",
+            Some(("application/octet-stream", &bytes)), Duration::from_secs(120));
+        match result {
+            Ok((status, body)) => {
+                let reply: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                if (200..300).contains(&status) {
+                    // The node must acknowledge this transaction, not merely
+                    // answer with some successful HTTP document.
+                    if reply["txid"].as_str() == Some(txid.as_str()) {
+                        return Ok((status, reply));
+                    }
+                    uncertain = true;
+                    last_reason = "the node did not acknowledge this transaction id".into();
+                } else {
+                    let retry = matches!(status, 408 | 429 | 500..=599);
+                    uncertain |= status == 408 || (status >= 500 && status != 503);
+                    last_reason = api_ok(status, reply.clone()).unwrap_err();
+                    if !retry || attempt + 1 == API_ATTEMPTS {
+                        if !uncertain {
+                            return Ok((status, reply));
+                        }
+                        break;
+                    }
+                }
+            }
+            Err(reason) => {
+                uncertain = true;
+                let retry = transport_error(&reason);
+                last_reason = reason;
+                if !retry { break; }
+            }
         }
-        let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-        return Ok((status, value));
+        if attempt + 1 < API_ATTEMPTS { retry_pause(attempt); }
     }
-    Err("the node API stayed busy".into())
+    // A missing transaction is not proof of rejection. Keep the reservation
+    // if this lookup fails, is stale, or cannot find it in its bounded history.
+    if let Ok((200, found)) = api_json(api, "GET", &format!("/transactions/{txid}"),
+        None, Duration::from_secs(20))
+    {
+        if found["txid"].as_str() == Some(txid.as_str())
+            && matches!(found["status"].as_str(), Some("pending" | "confirmed"))
+        {
+            return Ok((200, json!({"txid":txid,"accepted":true,"recovered":true,"status":found["status"]})));
+        }
+    }
+    Err(format!("payment {txid}: submission outcome is unknown ({last_reason}); its inputs remain reserved"))
 }
 
 fn api_ok(status: u16, value: Value) -> Result<Value, String> {
@@ -579,7 +659,11 @@ fn api_ok(status: u16, value: Value) -> Result<Value, String> {
         .and_then(Value::as_str)
         .unwrap_or("no reason given")
         .to_string();
-    Err(format!("node API {status}: {message}"))
+    if matches!(status, 429 | 503) {
+        Err(format!("the node is busy (HTTP {status}: {message}); retry shortly"))
+    } else {
+        Err(format!("node API {status}: {message}"))
+    }
 }
 
 /// Publish `full` on the node of `api` (`POST /address`), so that its short
@@ -940,6 +1024,9 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
                         "ticker":profile.ticker(),
                         "max_sendable_atoms":figures.max_sendable_atoms,"notes":figures.notes,
                         "pending_payment":figures.pending,
+                        "pending_payments":light.wallet.pendings().iter().map(|p|
+                            json!({"txid":hex::encode(p.txid),"expiry_height":p.expiry})
+                        ).collect::<Vec<_>>(),
                     }),
                     "history" => {
                         let history = light.wallet.history();
@@ -1027,14 +1114,19 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
                 light.save()?;
                 if let Some(lag) = lag {
                     return Err(format!(
-                        "the wallet's node is not in sync ({lag}); send when it is"
+                        "cannot synchronize the wallet before sending: {lag}"
                     ));
                 }
                 let memo = memo.unwrap_or_default();
                 let plan = light
                     .wallet
                     .plan_for(&light.accounts, to, amount, memo.as_bytes())
-                    .map_err(error)?;
+                    .map_err(|reason| match light.wallet.pending() {
+                        Some(pending) => format!(
+                            "{reason}; payment {} still reserves inputs until it is mined or height {} is reached",
+                            hex::encode(pending.txid), pending.expiry),
+                        None => error(reason),
+                    })?;
                 let fee = plan.fee;
                 let tx = plan.prove_for(&light.accounts).map_err(error)?;
                 // Held before it leaves: a cut leaves its notes reserved, and
@@ -1042,14 +1134,7 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
                 light.wallet.reserve(&tx).map_err(error)?;
                 light.save()?;
                 let height = u64::from(light.wallet.height());
-                let bytes = tx.encode().map_err(error)?;
-                let sent = api_json(
-                    &api,
-                    "POST",
-                    "/transactions",
-                    Some(("application/octet-stream", &bytes)),
-                    Duration::from_secs(120),
-                );
+                let sent = submit_payment(&api, &tx);
                 match sent {
                     Ok((status, reply)) if (200..300).contains(&status) => Ok(json!({
                         "name":name,"txid":hex::encode(tx.txid()),"fee_atoms":fee,"height":height,"node":reply,
@@ -1057,7 +1142,7 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
                     })),
                     // The node refused it: free the inputs for another try.
                     Ok((status, reply)) => {
-                        light.wallet.release();
+                        light.wallet.release_txid(&tx.txid());
                         light.save()?;
                         api_ok(status, reply)
                     }
@@ -1544,6 +1629,50 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(sent["fee_atoms"], fee, "{sent}");
+        let payment = node.mempool.lock().unwrap().get(
+            &hex::decode(sent["txid"].as_str().unwrap()).unwrap().try_into().unwrap()
+        ).unwrap().clone();
+        blocking(move || {
+            let id = hex::encode(payment.txid());
+            let post = "POST /transactions HTTP/1.1".to_string();
+            let lookup = format!("GET /transactions/{id} HTTP/1.1");
+            for (script, succeeds) in [
+                // The node consumes the upload then closes without a reply.
+                (vec![
+                    (post.clone(), 0, Value::Null),
+                    (post.clone(), 200, json!({"txid":id,"already_known":true})),
+                ], true),
+                (vec![
+                    (post.clone(), 503, json!({"error":"busy"})),
+                    (post.clone(), 202, json!({"txid":id,"accepted":true})),
+                ], true),
+                // The first request may have been accepted. Its retry now
+                // conflicts because it was mined: the lookup recovers it.
+                (vec![
+                    (post.clone(), 500, json!({"error":"response lost"})),
+                    (post.clone(), 422, json!({"error":"spent nullifier"})),
+                    (lookup.clone(), 200, json!({"txid":id,"status":"confirmed","height":4})),
+                ], true),
+                // Absence is not rejection after an uncertain submission.
+                (vec![
+                    (post.clone(), 500, json!({"error":"response lost"})),
+                    (post.clone(), 503, json!({"error":"busy"})),
+                    (post.clone(), 503, json!({"error":"busy"})),
+                    (post.clone(), 503, json!({"error":"busy"})),
+                    (lookup.clone(), 404, json!({"error":"not found here"})),
+                ], false),
+            ] {
+                let (api, server) = scripted_node(script, payment.encode().unwrap());
+                let result = submit_payment(&api, &payment);
+                server.join().unwrap();
+                if succeeds {
+                    assert_eq!(result.unwrap().1["txid"], id);
+                } else {
+                    assert!(result.unwrap_err().contains("outcome is unknown"));
+                }
+            }
+            Ok(())
+        }).await.unwrap();
         let held = act("balance", &synced).await.unwrap();
         assert_eq!(held["pending_payment"], true, "{held}");
         assert_eq!(held["reserved_atoms"], PREMINE, "{held}");
@@ -1581,6 +1710,67 @@ mod tests {
         let again = act("balance", &synced).await.unwrap();
         assert_eq!(again["spendable_atoms"], mine["spendable_atoms"], "{again}");
         server.abort();
+    }
+
+    /// A real TCP endpoint: every retry must carry byte-for-byte the same
+    /// proven transaction. Deadlines keep a missing request from hanging QA.
+    fn scripted_node(
+        replies: Vec<(String, u16, Value)>,
+        expected_body: Vec<u8>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        listener.set_nonblocking(true).unwrap();
+        let task = std::thread::spawn(move || {
+            for (request, status, reply) in replies {
+                let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < deadline, "missing {request}");
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                // On Windows an accepted socket inherits the listener's
+                // non-blocking mode: reads would fail with WouldBlock (10035).
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(line.trim(), request);
+                let mut size = 0;
+                loop {
+                    line.clear();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line == "\r\n" { break; }
+                    if let Some(length) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        size = length.trim().parse::<usize>().unwrap();
+                    }
+                }
+                let mut body = vec![0; size];
+                reader.read_exact(&mut body).unwrap();
+                if request.starts_with("POST") { assert_eq!(body, expected_body); }
+                if status == 0 { continue; }
+                let body = serde_json::to_vec(&reply).unwrap();
+                write!(stream, "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                stream.write_all(&body).unwrap();
+            }
+        });
+        (api, task)
+    }
+
+    #[test]
+    fn busy_errors_do_not_claim_the_node_is_behind() {
+        let message = api_ok(503, json!({"error":"worker queue full"})).unwrap_err();
+        assert!(message.contains("node is busy"));
+        assert!(!message.contains("not in sync"));
+        assert!(transport_error("node API 127.0.0.1:9195: connection reset"));
+        assert!(!transport_error("node API reply too large"));
     }
 
     /// The network upgrade of the narrow proof, rehearsed on a node: once the

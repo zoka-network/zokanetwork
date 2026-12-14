@@ -51,6 +51,12 @@ pub const DB_MARKER: &str = "quantic:stark:chain-id";
 pub const MAX_BLOCK_REQUEST_BYTES: usize =
     2 * stark::protocol::ledger::MAX_BLOCK_BYTES + 1024 * 1024;
 pub const MAX_CRYPTO_WORKERS: usize = 2;
+// Reads must remain available while uploads/scan pages use the crypto budget.
+// Keep both queues bounded, before extracting any large request body. More
+// crypto workers would mostly wait on `gate` and retain more bodies in memory.
+const LOCAL_READ_WORKERS: usize = 4;
+const LOCAL_QUEUE_LIMIT: usize = 64;
+const LOCAL_QUEUE_WAIT: Duration = Duration::from_secs(20);
 /// A hybrid signature is about 7 KB of JSON (the ML-DSA half is 6,618 hex),
 /// and a cosigned checkpoint carries up to `MAX_COSIGNERS` (8) of them.
 pub const MAX_CHECKPOINT_BYTES: usize = 64 * 1024;
@@ -281,7 +287,64 @@ fn local_origin(headers: &HeaderMap) -> bool {
     true
 }
 
-async fn admit(State(state): State<NodeState>, mut request: Request, next: Next) -> Response {
+#[derive(Clone)]
+struct LocalGate {
+    work: Arc<Semaphore>,
+    readers: Arc<Semaphore>,
+    queued_work: Arc<Semaphore>,
+    queued_reads: Arc<Semaphore>,
+    wait: Duration,
+}
+
+impl LocalGate {
+    fn new(state: &NodeState) -> Self {
+        Self {
+            work: state.work.clone(),
+            readers: Arc::new(Semaphore::new(LOCAL_READ_WORKERS)),
+            queued_work: Arc::new(Semaphore::new(LOCAL_QUEUE_LIMIT)),
+            queued_reads: Arc::new(Semaphore::new(LOCAL_QUEUE_LIMIT)),
+            wait: LOCAL_QUEUE_WAIT,
+        }
+    }
+
+    async fn acquire(&self, light: bool) -> Result<OwnedSemaphorePermit, ()> {
+        let (workers, queue) = if light {
+            (&self.readers, &self.queued_reads)
+        } else {
+            (&self.work, &self.queued_work)
+        };
+        let _queued = queue.clone().try_acquire_owned().map_err(|_| ())?;
+        tokio::time::timeout(self.wait, workers.clone().acquire_owned())
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())
+    }
+}
+
+fn light_local_request(request: &Request) -> bool {
+    use axum::http::Method;
+    if request.method() != Method::GET && request.method() != Method::HEAD {
+        return false;
+    }
+    let path = request.uri().path();
+    matches!(path, "/status" | "/peers" | "/checkpoint" | "/supply"
+        | "/supply/total" | "/supply/circulating" | "/supply/max"
+        | "/mining" | "/network/history")
+    // Transaction lookups may decode 720 blocks; address resolution may wait
+    // on peers. They queue with the heavy requests, never with health reads.
+}
+
+fn local_busy() -> Response {
+    let mut response = ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the node is busy; retry the same request later",
+    ).into_response();
+    response.headers_mut().insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn admit(State(gate): State<LocalGate>, mut request: Request, next: Next) -> Response {
     if !local_origin(request.headers()) {
         return ApiError::new(
             StatusCode::FORBIDDEN,
@@ -309,12 +372,8 @@ async fn admit(State(state): State<NodeState>, mut request: Request, next: Next)
         )
         .into_response();
     }
-    let Ok(permit) = state.work.clone().try_acquire_owned() else {
-        return ApiError::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "STARK worker limit reached; retry later",
-        )
-        .into_response();
+    let Ok(permit) = gate.acquire(light_local_request(&request)).await else {
+        return local_busy();
     };
     // Admission happens before Bytes/JSON extraction, so concurrent large
     // uploads cannot allocate an unlimited number of full request bodies.
@@ -385,6 +444,11 @@ fn content_type(headers: &HeaderMap, expected: &str) -> ApiResult<()> {
 }
 
 pub fn router(state: NodeState) -> Router {
+    let gate = LocalGate::new(&state);
+    router_with_local_gate(state, gate)
+}
+
+fn router_with_local_gate(state: NodeState, gate: LocalGate) -> Router {
     Router::new()
         .route("/status", get(status))
         .route("/blocks/:height", get(block_at))
@@ -421,7 +485,7 @@ pub fn router(state: NodeState) -> Router {
         )
         .route("/address/:short", get(address_of))
         .route("/peers", get(peer_list))
-        .layer(middleware::from_fn_with_state(state.clone(), admit))
+        .layer(middleware::from_fn_with_state(gate, admit))
         .with_state(state)
 }
 
@@ -1528,6 +1592,14 @@ async fn submit_transaction(
             .gate
             .lock()
             .map_err(|_| ApiError::internal("node gate poisoned"))?;
+        // Retrying an upload after a lost response must acknowledge the same
+        // payment, not turn it into a rejection that frees the wallet's notes.
+        if state.mempool.lock().map_err(|_| ApiError::internal("mempool poisoned"))?
+            .contains(&tx.txid())
+        {
+            return json_response(StatusCode::OK,
+                &serde_json::json!({"txid":id,"accepted":true,"already_known":true}));
+        }
         let tip = current_tip(state.profile, &state.storage)?;
         let ledger = stark::branch(&state.storage, state.profile, &tip).map_err(ApiError::internal)?;
         state
@@ -2008,7 +2080,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             get(&app, "/status").await.status(),
-            StatusCode::SERVICE_UNAVAILABLE
+            StatusCode::OK
         );
         drop(occupied);
         assert_eq!(get(&app, "/status").await.status(), StatusCode::OK);
@@ -2026,6 +2098,75 @@ mod tests {
             .put_raw(DB_MARKER, b"another-chain".to_vec())
             .unwrap();
         assert!(NodeState::new(storage).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_burst_queues_before_reading_bodies_and_status_remains_available() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, state) = test_state();
+        let gate = LocalGate::new(&state);
+        let app = router_with_local_gate(state.clone(), gate.clone());
+        let occupied = state.work.clone().acquire_many_owned(MAX_CRYPTO_WORKERS as u32).await.unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut requests = tokio::task::JoinSet::new();
+        for _ in 0..32 {
+            let app = app.clone();
+            let reads = reads.clone();
+            requests.spawn(async move {
+                let body = Body::from_stream(futures::stream::once(async move {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, std::io::Error>(Bytes::from_static(b"invalid proof"))
+                }));
+                app.oneshot(Request::builder().method("POST").uri("/transactions")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(body).unwrap()).await.unwrap().status()
+            });
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while gate.queued_work.available_permits() != LOCAL_QUEUE_LIMIT - 32 {
+                tokio::task::yield_now().await;
+            }
+        }).await.unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "queued bodies must not be buffered");
+        for path in ["/status", "/peers", "/supply/max"] {
+            let response = tokio::time::timeout(Duration::from_secs(2), get(&app, path)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+        }
+        drop(occupied);
+        while let Some(result) = requests.join_next().await {
+            // Every request reaches validation; none is lost to admission.
+            assert_eq!(result.unwrap(), StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        assert_eq!(reads.load(Ordering::SeqCst), 32);
+        assert_eq!(gate.queued_work.available_permits(), LOCAL_QUEUE_LIMIT);
+        assert_eq!(state.work.available_permits(), MAX_CRYPTO_WORKERS);
+    }
+
+    #[tokio::test]
+    async fn local_queue_is_bounded_times_out_and_releases_cancelled_waiters() {
+        let (_dir, state) = test_state();
+        let mut gate = LocalGate::new(&state);
+        gate.queued_work = Arc::new(Semaphore::new(1));
+        let app = router_with_local_gate(state.clone(), gate.clone());
+        let occupied = state.work.clone().acquire_many_owned(MAX_CRYPTO_WORKERS as u32).await.unwrap();
+        let waiting_app = app.clone();
+        let waiting = tokio::spawn(async move { get(&waiting_app, "/scan2").await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while gate.queued_work.available_permits() != 0 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let response = get(&app, "/scan2").await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+        assert_eq!(get(&app, "/status").await.status(), StatusCode::OK);
+        waiting.abort();
+        let _ = waiting.await;
+        assert_eq!(gate.queued_work.available_permits(), 1);
+        gate.wait = Duration::from_millis(10);
+        let response = get(&router_with_local_gate(state.clone(), gate.clone()), "/scan2").await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(gate.queued_work.available_permits(), 1);
+        drop(occupied);
+        assert_eq!(get(&app, "/scan2").await.status(), StatusCode::OK);
     }
 
     #[tokio::test]
@@ -2159,17 +2300,17 @@ mod tests {
         assert_eq!(state.mempool.lock().unwrap().len(), 1);
         // The wallet that just sent finds its payment, waiting for a block.
         assert_eq!(json(get(&app, &lookup).await).await["status"], "pending");
-        assert_eq!(
-            post(
-                &app,
-                "/transactions",
-                "application/octet-stream",
-                encoded_payment.clone()
-            )
-            .await
-            .status(),
-            StatusCode::UNPROCESSABLE_ENTITY
-        );
+        // Sent again after a lost reply, it is acknowledged, not doubled.
+        let again = post(
+            &app,
+            "/transactions",
+            "application/octet-stream",
+            encoded_payment.clone(),
+        )
+        .await;
+        assert_eq!(again.status(), StatusCode::OK);
+        assert_eq!(json(again).await["already_known"], true);
+        assert_eq!(state.mempool.lock().unwrap().len(), 1);
         let paid = solved_template(&app, &state, &bob.address()).await;
         assert_eq!(paid.quantic_transactions.len(), 2);
         let response = post(
@@ -2673,14 +2814,15 @@ mod tests {
         assert_eq!(state.mempool.lock().unwrap().len(), 1);
         let lookup = format!("/transactions/{}", hex::encode(payment.txid()));
         assert_eq!(json(get_from(&public, &lookup, "GET").await).await["status"], "pending");
-        // Sent again, it is refused: it already waits for a block.
+        // A lost acknowledgement can be retried without a duplicate payment.
         let again = post_from(&public, "/transactions", "application/octet-stream", encoded, "203.0.113.5").await;
-        assert_eq!(again.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(json(again).await["error"].as_str().unwrap().contains("already in mempool"));
+        assert_eq!(again.status(), StatusCode::OK);
+        assert_eq!(json(again).await["already_known"], true);
         assert_eq!(
             post(&app, "/transactions", "application/octet-stream", payment.encode().unwrap()).await.status(),
-            StatusCode::UNPROCESSABLE_ENTITY
+            StatusCode::OK
         );
+        assert_eq!(state.mempool.lock().unwrap().len(), 1);
         let (block, canonical) = super::super::stark_node::mine_once(&state, alice.address())
             .await
             .unwrap();
