@@ -44,8 +44,14 @@ mucho una por segundo) y el empuje ofrece todo lo que el par no tiene, de a
 todos a los 20,6 s (antes 30,9 s); el VPS a los 42,5 s, frenado por la subida
 de la casa (0,74 MB por pago y semilla).** Nodo de prueba apagado.
 
-Pendiente, en este orden: (1) 3.3 (dificultad inicial y vida media de la
-mainnet) y 3.4 (saldo lento); (2) cuando el usuario dé el OK, una release con esto (cambia la
+**Dificultad de la mainnet (3.3, D14, 14/12):** vida media de 30 min y hora
+adelantada de 30 min como mucho, solo en la mainnet (`halflife_secs`,
+`max_future_secs`). Dificultad inicial: sigue en 16 bits. La testnet no
+cambia. Simulación en `scripts/prueba-carga/simular-dificultad.py`; datos en
+HOJA-MAINNET.md (D14). Propuesta sin hacer: llevar la testnet a lo mismo por
+altura, reanclando la ASERT en ese bloque, para que corra antes del génesis.
+
+Pendiente, en este orden: (1) 3.4 (saldo lento); (2) cuando el usuario dé el OK, una release con esto (cambia la
 respuesta de `POST /transactions` repetido: 200 en vez de 422). Propuesta
 sin hacer: un pedido P2P que espere cambios del mempool del par, para que
 el nodo detrás de NAT no espere su ciclo de 5 s.

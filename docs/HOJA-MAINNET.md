@@ -102,6 +102,35 @@ está en las etapas, más abajo.
     adelanta bloques (no suma monedas: la emisión es por bloque). 17 bits
     convendría solo si al abrir mina la PC con XMRig y algunos más; con
     pocos mineros serían 6,6 h lentas.
+- [x] **Vida media de 30 min y hora adelantada de 30 min** (D14, 14/12), por
+      el punto 3.3 de la prueba de carga: con la PC minando, la testnet sacó
+      bloques cada pocos segundos durante horas.
+  - Simulación con azar (`scripts/prueba-carga/simular-dificultad.py`, 200 a
+    300 corridas por caso) y los 23.431 bloques de la testnet (del 12/11 al
+    14/12: de 40 a 1.400 H/s según quién mine).
+  - Un minero de 1.200 H/s entra 8 h en una red de 100 H/s y se va:
+
+    | | Vida media 1 h | Vida media 30 min |
+    |---|---|---|
+    | Bloques de más mientras mina | 110 | 55 |
+    | Bloques en las 2 h después de irse (lo previsto: 60) | 8 | 15 |
+    | Horas hasta volver a los 120 s | 3,4 | 1,8 |
+
+  - Al abrir con 16 bits, los bloques de más del primer día se reducen a la
+    mitad: con 10.000 H/s, 63 en vez de 126; con 100.000 H/s, 113 en vez
+    de 225.
+  - Con la potencia estable no cambia nada que se note: 120 s de promedio,
+    0,8 % de bloques de más de 10 min, y la dificultad varía ±17 % en vez
+    de ±11 %.
+  - La hora adelantada se achica con la vida media: un bloque fechado
+    adelante abarata el siguiente 2^(adelanto / vida media) veces. Con 2 h y
+    30 min serían 16 veces; con 30 min y 30 min, 2 (en la testnet, 4).
+  - Los 16 bits se quedan: subirlos a 18 ahorra 30 bloques si abren
+    muchos mineros, pero con 300 H/s los bloques 2 y 3 tardarían 24 min de
+    mediana (68 min en el 5 % peor).
+  - La testnet sigue con 1 h y 2 h. Para que corra lo mismo antes del
+    génesis habría que cambiarla por altura, reanclando la ASERT en ese
+    bloque; queda como propuesta.
 - [x] **Lo que cuesta un bloque lleno** (D13), medido el 13/12 en la PC con
       `what_a_full_block_costs` (`zoka-pq-pool`):
   - 16 pagos de 8 entradas pesan 12,7 MB y se verifican en 3,3 s;
@@ -443,6 +472,7 @@ preguntar.
 | D11 | **Qué se demuestra del premine** | **Decidido el 13/12:** claves de vista públicas; Desarrollo libera el 20 % al génesis y el resto en 24 meses | 4 |
 | D12 | **Autoridades independientes** | **Decidido el 13/12:** 4 de 6 dentro de los 6 meses del lanzamiento | — |
 | D13 | **Tope de pagos por bloque** | **Decidido el 13/12:** 16 al génesis, medido en la fase 3, se sube por altura con más de la mitad de uso | 3 |
+| D14 | **Vida media y hora de los bloques** (punto 3.3 de la prueba de carga del 13/12) | **Hecho el 14/12 en la rama `prueba-carga-1312`:** vida media de 30 min y hora adelantada de 30 min como mucho; la dificultad inicial sigue en 16 bits; la testnet no cambia | — |
 | D9 | **Los mineros cuando termina la emisión** (unos 7,4 años después del génesis): cobran solo las comisiones, que son fijas, así que como mucho unos 0,013 ZOKA por bloque con 16 pagos. La página de tokenomics promete suministro fijo, sin emisión de cola | Decidirlo junto con la economía de la mainnet. Hay tiempo: se puede cambiar por altura (comisiones o capacidad), pero cuanto antes se diga, mejor | — |
 
 ## Etapas
@@ -465,7 +495,8 @@ queda escrito con su valor y el lugar del código:
 - [ ] Emisión (D1), ASERT (vida media, dificultad inicial revisada con los
       datos de la testnet) y su anclaje (D2). El anclaje (D2) ya está. La
       emisión queda igual a la de la testnet hasta que el usuario decida D1.
-      La dificultad inicial (16 bits) se revisa con el ensayo.
+      La ASERT quedó revisada el 14/12 (D14): vida media de 30 min, 16 bits
+      iniciales y 30 min de hora adelantada como mucho.
 - [x] Prueba v4 desde el bloque 1 y regla de autoridad (híbrida, k de n).
 - [x] Coinbase de hasta 64 salidas desde el bloque 2 (decidido el 10/12, rama
       `coinbase-varias-salidas`). En la testnet, desde el bloque 25.000
