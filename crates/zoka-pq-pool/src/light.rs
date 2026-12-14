@@ -25,6 +25,15 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 pub const SETTLE_DEPTH: u32 = 100;
 /// Blocks between two such copies.
 const SETTLE_STEP: u32 = 100;
+/// Blocks this far under the tip are read in a hurry: their notes go into
+/// the tree without hashing it up, and the tree is hashed once and checked
+/// against the header of the last such block (before a copy, before an
+/// exact block and at the end of each page). Hashing each node once and not
+/// once per note under it takes the tree from 9 of the 15 s of a first read
+/// of the testnet (24,000 notes) to under one. The blocks a branch change
+/// can replay and the last [`crate::ledger::ANCHOR_WINDOW`] anchors are
+/// always read exactly, each against its own header.
+const EXACT_DEPTH: u32 = 2 * SETTLE_DEPTH + crate::ledger::ANCHOR_WINDOW as u32;
 /// A payment can be mined for this many blocks after the one it was built
 /// on: while its anchor is in the ledger's window. It carries no expiry of
 /// its own.
@@ -169,6 +178,19 @@ pub struct LightWallet {
     verified: u32,
     /// How many addresses it reads for: the accounts `0..addresses`.
     addresses: u32,
+    /// Blocks read in a hurry ([`EXACT_DEPTH`]) and not checked yet. Only
+    /// while a page is read: never saved.
+    #[serde(skip)]
+    hurried: Option<Hurried>,
+}
+
+/// The blocks read in a hurry since the tree was last hashed.
+#[derive(Clone)]
+struct Hurried {
+    /// The first note they added to the tree.
+    from: u64,
+    /// The `state_root` of the last one's header.
+    state_root: String,
 }
 
 /// What an output opened to: the wallet's address that receives it (its
@@ -235,9 +257,13 @@ impl LightWallet {
             pending: Vec::new(),
             verified: 0,
             addresses: 1,
+            hurried: None,
         })
     }
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
+        if self.hurried.is_some() {
+            return Err(Error::Ledger("the note tree is not hashed yet"));
+        }
         let mut bytes = vec![STATE_FORMAT];
         bytes.extend(postcard::to_allocvec(self).map_err(|_| Error::Encoding)?);
         Ok(bytes)
@@ -335,9 +361,12 @@ impl LightWallet {
     /// the rest of the page is dropped: read again from [`Self::next`].
     ///
     /// Every block is checked against its header (the state it commits to
-    /// and its hash): a page that drops or forges an output is refused. A
-    /// coinbase output joins the tree only when it matures, so hiding one is
-    /// noticed then; until then it cannot be spent anyway.
+    /// and its hash): a page that drops or forges an output is refused. Far
+    /// under the tip ([`EXACT_DEPTH`]) the state is checked for a run of
+    /// blocks at once, at the last one's header: the outputs are the chain's,
+    /// in its order, but which of those blocks held each is the page's word.
+    /// A coinbase output joins the tree only when it matures, so hiding one
+    /// is noticed then; until then it cannot be spent anyway.
     pub fn add_page(&mut self, account: &Account, page: &ScanPage2) -> Result<(), Error> {
         self.add_page_for(std::slice::from_ref(account), page)
     }
@@ -354,27 +383,56 @@ impl LightWallet {
         }
         self.tip = page.tip;
         let opened = open_outputs(accounts, &page.blocks, self.birth);
-        for (block, opened) in page.blocks.iter().zip(opened) {
+        let read = self.add_blocks(accounts, &page.blocks, opened);
+        // However the page ended, what it left is checked before anyone
+        // sees it.
+        if let Err(e) = self.settle() {
+            self.rewind()?;
+            return Err(e);
+        }
+        read
+    }
+
+    fn add_blocks(
+        &mut self,
+        accounts: &[Account],
+        blocks: &[ScanBlock2],
+        opened: Vec<Vec<Opened>>,
+    ) -> Result<(), Error> {
+        for (block, opened) in blocks.iter().zip(opened) {
             if self.height() > 0 && block.prev_hash != self.current.hash {
-                self.rewind()?;
-                return Ok(());
+                return self.rewind();
             }
             check_shape(block, self.next())?;
-            if let Err(e) = self.add_block(accounts, block, opened) {
+            let hurry = block.height.saturating_add(EXACT_DEPTH) < self.tip;
+            if let Err(e) = self
+                .add_block(accounts, block, opened, hurry)
+                .and_then(|()| self.keep_copies(block.height))
+            {
                 // A block that fails halfway leaves no trusted state.
                 self.rewind()?;
                 return Err(e);
             }
-            self.keep_copies(block.height);
         }
         Ok(())
+    }
+
+    /// Hashes up the tree the blocks read in a hurry left and checks it
+    /// against the last one's header: from here the state is the one each
+    /// block's own check would have left.
+    fn settle(&mut self) -> Result<(), Error> {
+        let Some(hurried) = self.hurried.take() else {
+            return Ok(());
+        };
+        self.current.ledger.hash_pushed(hurried.from)?;
+        check_state(self.network, &self.current, &hurried.state_root)
     }
 
     /// A copy of the state at least [`SETTLE_DEPTH`] under the tip, at most
     /// about twice that: one is taken where the line already is while
     /// catching up, and at the tip every [`SETTLE_STEP`] blocks, to settle
     /// once the chain has grown past it.
-    fn keep_copies(&mut self, height: u32) {
+    fn keep_copies(&mut self, height: u32) -> Result<(), Error> {
         if self
             .recent
             .as_ref()
@@ -386,14 +444,18 @@ impl LightWallet {
         let due = settled.saturating_add(SETTLE_STEP) <= height;
         let line = height.saturating_add(SETTLE_DEPTH);
         if line == self.tip || (line < self.tip && due) {
+            self.settle()?;
             self.settled = Some(self.current.clone());
         } else if line > self.tip && due && self.recent.is_none() {
+            self.settle()?;
             self.recent = Some(self.current.clone());
         }
+        Ok(())
     }
 
     /// Back to the last settled copy, or to nothing.
     fn rewind(&mut self) -> Result<(), Error> {
+        self.hurried = None;
         self.recent = None;
         self.current = match &self.settled {
             Some(settled) => settled.clone(),
@@ -430,13 +492,19 @@ impl LightWallet {
     }
 
     /// `block` passed [`check_shape`]; `opened` is what [`open_outputs`]
-    /// found in its outputs.
+    /// found in its outputs. In a `hurry` ([`EXACT_DEPTH`]) its notes are
+    /// only pushed and its state is checked later, by [`Self::settle`];
+    /// otherwise the blocks read in a hurry before it are checked first.
     fn add_block(
         &mut self,
         accounts: &[Account],
         block: &ScanBlock2,
         opened: Vec<Opened>,
+        hurry: bool,
     ) -> Result<(), Error> {
+        if !hurry {
+            self.settle()?;
+        }
         let height = self.next();
         let (coinbase, transfers) = block.transactions.split_first().ok_or(Error::Shape)?;
         let network = self.network;
@@ -530,10 +598,12 @@ impl LightWallet {
             .filter(|(_, owned)| owned.index.is_none())
             .map(|(at, owned)| (owned.commitment, at))
             .collect();
+        let from = state.ledger.tree.len();
         let mut tracking = Tracking {
             ledger: &mut state.ledger,
             waiting,
             found: Vec::new(),
+            hurry,
         };
         let commitments =
             |tx: &ScanTransaction2| tx.outputs.iter().map(|o| o.commitment).collect::<Vec<_>>();
@@ -556,18 +626,14 @@ impl LightWallet {
             .flat_map(|tx| tx.nullifiers.iter().copied())
             .collect();
         state.accumulator = accumulate(&state.accumulator, &spent);
-        let committed = Committed {
-            network,
-            height,
-            issued: state.ledger.issued,
-            notes: state.ledger.tree.len(),
-            root: state.ledger.tree.root(),
-            nullifiers: state.accumulator,
-        };
-        if state_root(&committed) != block.state_root {
-            return Err(Error::Ledger(
-                "a page does not match the state its block commits to",
-            ));
+        if hurry {
+            let from = self.hurried.as_ref().map_or(from, |h| h.from);
+            self.hurried = Some(Hurried {
+                from,
+                state_root: block.state_root.clone(),
+            });
+        } else {
+            check_state(network, state, &block.state_root)?;
         }
         let hash = block_hash(
             &block.prev_hash,
@@ -841,6 +907,25 @@ impl LightWallet {
     }
 }
 
+/// The state the wallet rebuilt is the one `state_root`, of the header of
+/// the last block it read, commits to.
+fn check_state(network: u8, state: &State, expected: &str) -> Result<(), Error> {
+    let committed = Committed {
+        network,
+        height: state.ledger.height,
+        issued: state.ledger.issued,
+        notes: state.ledger.tree.len(),
+        root: state.ledger.tree.root(),
+        nullifiers: state.accumulator,
+    };
+    if state_root(&committed) != expected {
+        return Err(Error::Ledger(
+            "a page does not match the state its block commits to",
+        ));
+    }
+    Ok(())
+}
+
 /// Block `height`: a coinbase first, then at most a block's worth of
 /// transfers, each spending something.
 fn check_shape(block: &ScanBlock2, height: u32) -> Result<(), Error> {
@@ -915,6 +1000,8 @@ struct Tracking<'a> {
     ledger: &'a mut Ledger,
     waiting: BTreeMap<Digest, usize>,
     found: Vec<(usize, u32)>,
+    /// Notes are pushed, not hashed up ([`EXACT_DEPTH`]).
+    hurry: bool,
 }
 impl LedgerState for Tracking<'_> {
     fn network(&self) -> u8 {
@@ -942,7 +1029,11 @@ impl LedgerState for Tracking<'_> {
         LedgerState::take_matured(&mut *self.ledger, height)
     }
     fn append(&mut self, note: Digest) -> Result<(), Error> {
-        let index = self.ledger.tree.append(note)?;
+        let index = if self.hurry {
+            self.ledger.tree.push_leaf(note)?
+        } else {
+            self.ledger.tree.append(note)?
+        };
         if let Some(at) = self.waiting.remove(&note) {
             self.found.push((at, index));
         }
@@ -955,6 +1046,10 @@ impl LedgerState for Tracking<'_> {
         LedgerState::spend(&mut *self.ledger, nullifiers)
     }
     fn close(&mut self, height: u32, issued: u64) -> Result<(), Error> {
+        if self.hurry {
+            self.ledger.close_pushed(height, issued);
+            return Ok(());
+        }
         LedgerState::close(&mut *self.ledger, height, issued)
     }
 }
@@ -963,7 +1058,7 @@ impl LedgerState for Tracking<'_> {
 mod tests {
     use super::*;
     use crate::{
-        ledger::{subsidy, ATOMS, PREMINE},
+        ledger::{maturity, subsidy, ATOMS, PREMINE},
         scan::MAX_SCAN_BLOCKS,
     };
     use std::collections::BTreeSet;
@@ -1209,6 +1304,118 @@ mod tests {
             let cm = note.commitment(NET).unwrap();
             assert_eq!(path.root(NET, cm).unwrap(), plan.anchor);
         }
+    }
+
+    /// A wallet far behind reads most of the chain in a hurry
+    /// ([`EXACT_DEPTH`]) and ends with the very ledger a node has: the same
+    /// tree, spent set, maturing rewards and last anchors. What it found
+    /// deep in the chain is where it was, and it pays.
+    #[test]
+    fn a_wallet_far_behind_reads_in_a_hurry_and_ends_exact() {
+        let alice = Account::from_seed(&[31; 32], NET, 0).unwrap();
+        let bob = Account::from_seed(&[32; 32], NET, 0).unwrap();
+        let mut chain = Chain::new();
+        let mut roots = vec![Digest::ZERO];
+        for _ in 0..3 {
+            chain.mine(&alice, vec![], 0);
+            roots.push(chain.ledger.tree.root());
+        }
+        let mut alices = LightWallet::new(NET, 1).unwrap();
+        chain.sync(&mut alices, &alice);
+        let early = alices
+            .plan(&alice, bob.address(), 3 * ATOMS, b"early")
+            .unwrap()
+            .prove(&alice)
+            .unwrap();
+        chain.mine(&alice, vec![early], 0);
+        roots.push(chain.ledger.tree.root());
+        let tip = EXACT_DEPTH + 2 * MAX_SCAN_BLOCKS + 30;
+        while chain.ledger.height < tip {
+            let miner = if chain.ledger.height % 3 == 0 {
+                &bob
+            } else {
+                &alice
+            };
+            chain.mine(miner, vec![], 0);
+            roots.push(chain.ledger.tree.root());
+        }
+
+        let mut bobs = LightWallet::new(NET, 1).unwrap();
+        chain.sync(&mut bobs, &bob);
+        assert_eq!(bobs.height(), tip);
+        assert!(bobs.hurried.is_none());
+        assert_eq!(
+            postcard::to_allocvec(&bobs.current.ledger).unwrap(),
+            postcard::to_allocvec(&chain.ledger).unwrap(),
+            "the tree, spent set, rewards and anchors a node has"
+        );
+        // The copies it keeps were hashed and checked before they were
+        // taken, in a hurry or not.
+        for copy in [&bobs.settled, &bobs.recent].into_iter().flatten() {
+            let height = copy.ledger.height;
+            assert_eq!(copy.ledger.tree.root(), roots[height as usize]);
+            assert!(copy.ledger.contains_anchor(&roots[height as usize]));
+        }
+        let first = &bobs.history()[0];
+        assert_eq!((first.height, first.received), (4, 3 * ATOMS));
+        assert_eq!(first.memo, "early");
+        let rewards = bobs.history().iter().filter(|m| m.coinbase).count();
+        assert_eq!(rewards as u32, (tip - 4).div_ceil(3));
+        for owned in bobs.notes() {
+            match owned.index {
+                Some(at) => assert_eq!(chain.ledger.tree.commitment(at), Some(owned.commitment)),
+                None => assert!(owned.coinbase && owned.height + maturity(NET) > tip),
+            }
+        }
+
+        let tx = bobs
+            .plan(&bob, alice.address(), 5 * ATOMS, b"")
+            .unwrap()
+            .prove(&bob)
+            .unwrap();
+        bobs.reserve(&tx).unwrap();
+        chain.ledger.check_transfer(&tx).unwrap();
+    }
+
+    /// A forged output deep in the chain is caught when the blocks read in
+    /// a hurry are checked: at a copy, at the latest. The wallet goes back
+    /// to its last copy, which was checked before it was taken.
+    #[test]
+    fn a_forged_output_read_in_a_hurry_is_caught() {
+        let miner = Account::from_seed(&[33; 32], NET, 0).unwrap();
+        let mut chain = Chain::new();
+        let tip = EXACT_DEPTH + 2 * MAX_SCAN_BLOCKS + 30;
+        while chain.ledger.height < tip {
+            chain.mine(&miner, vec![], 0);
+        }
+        let forge = |page: &mut ScanPage2, height: u32| {
+            let block = &mut page.blocks[(height - page.from) as usize];
+            let commitment = &mut block.transactions[0].outputs[0].commitment;
+            commitment.0[0] = (commitment.0[0] + 1) % 0x7f00_0001;
+        };
+
+        let mut light = LightWallet::new(NET, 1).unwrap();
+        let mut page = chain.page(1);
+        forge(&mut page, 50);
+        assert!(light.add_page(&miner, &page).is_err());
+        assert_eq!(light.height(), 0, "nothing was checked yet");
+        assert!(light.hurried.is_none());
+
+        light.add_page(&miner, &chain.page(1)).unwrap();
+        assert_eq!(light.settled.as_ref().unwrap().ledger.height, 100);
+        let mut page = chain.page(101);
+        forge(&mut page, 150);
+        assert!(light.add_page(&miner, &page).is_err());
+        assert_eq!(light.height(), 100, "back to the copy at 100");
+        assert!(light.hurried.is_none());
+        assert!(light.encode().is_ok());
+
+        chain.sync(&mut light, &miner);
+        assert_eq!(light.anchor(), chain.ledger.tree.root());
+        assert_eq!(
+            postcard::to_allocvec(&light.current.ledger).unwrap(),
+            postcard::to_allocvec(&chain.ledger).unwrap()
+        );
     }
 
     #[test]

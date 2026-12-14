@@ -138,6 +138,51 @@ impl NoteTree {
         }
         Ok(index)
     }
+    /// [`Self::append`] without hashing the path up: above the leaves the
+    /// tree is out of date until [`Self::rehash_from`] reaches this leaf. A
+    /// light wallet that reads thousands of blocks at once hashes each node
+    /// once that way, not once for every leaf under it: about one hash per
+    /// note instead of 32.
+    pub fn push_leaf(&mut self, note: Digest) -> Result<u32, Error> {
+        let _ = note.fields()?;
+        if self.count >= MAX_NOTES {
+            return Err(Error::Ledger("note tree full"));
+        }
+        let index = self.count as u32;
+        self.count += 1;
+        self.levels[0].insert(index, note);
+        Ok(index)
+    }
+    /// Hashes the tree up from leaf `from` on. The leaves before it must be
+    /// hashed already; after it the tree is the one [`Self::append`] would
+    /// have built, node for node.
+    pub fn rehash_from(&mut self, from: u64) -> Result<(), Error> {
+        if from >= self.count {
+            return Ok(());
+        }
+        // The nodes over leaves `from..count`, level by level.
+        let (mut first, mut last) = (from, self.count - 1);
+        for level in 0..DEPTH {
+            first >>= 1;
+            last >>= 1;
+            for position in first..=last {
+                let child = |at: u64| {
+                    self.levels[level]
+                        .get(&(at as u32))
+                        .copied()
+                        .unwrap_or(self.empty[level])
+                };
+                let node = crypto::parent(
+                    self.network,
+                    level,
+                    child(position << 1),
+                    child(position << 1 | 1),
+                )?;
+                self.levels[level + 1].insert(position as u32, node);
+            }
+        }
+        Ok(())
+    }
     pub fn path(&self, index: u32) -> Result<MerklePath, Error> {
         if u64::from(index) >= self.count {
             return Err(Error::Ledger("unknown note"));
@@ -558,6 +603,25 @@ impl Ledger {
         transfers: &[Transaction],
     ) -> Result<(), Error> {
         replay(self, coinbase, transfers)
+    }
+    /// Closes a block whose notes went in with [`NoteTree::push_leaf`]: its
+    /// root is not known yet, so it leaves no anchor. [`Self::hash_pushed`]
+    /// makes the tree whole again.
+    pub fn close_pushed(&mut self, height: u32, issued: u64) {
+        self.issued = issued;
+        self.height = height;
+    }
+    /// Hashes the tree up from leaf `from` ([`NoteTree::rehash_from`]) and
+    /// makes its root the latest anchor. The blocks closed with
+    /// [`Self::close_pushed`] leave none of their own: a wallet reads that
+    /// way only far under the tip, where no payment is built.
+    pub fn hash_pushed(&mut self, from: u64) -> Result<(), Error> {
+        self.tree.rehash_from(from)?;
+        self.anchors.push_back(self.tree.root());
+        while self.anchors.len() > ANCHOR_WINDOW {
+            self.anchors.pop_front();
+        }
+        Ok(())
     }
 }
 impl LedgerState for Ledger {
@@ -1137,5 +1201,46 @@ mod tests {
             path.root(3, reward.statement.commitments[0]).unwrap(),
             ledger.tree.root()
         );
+    }
+    /// Leaves pushed in batches of any size and hashed up once per batch
+    /// give the tree [`NoteTree::append`] gives, node for node: the light
+    /// wallet reads far under the tip that way and must end up with the
+    /// tree every node has.
+    #[test]
+    fn leaves_pushed_then_hashed_make_the_appended_tree() {
+        let mut seed = 0x1312_u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as u32
+        };
+        let mut appended = NoteTree::new(3).unwrap();
+        let mut pushed = NoteTree::new(3).unwrap();
+        // Empty batches, single leaves and long runs, past several powers
+        // of two.
+        for batch in [0usize, 1, 1, 2, 3, 0, 5, 8, 13, 1, 64, 100, 7, 300] {
+            let from = pushed.len();
+            for _ in 0..batch {
+                let note = Digest(std::array::from_fn(|_| next() % 0x7f00_0000));
+                assert_eq!(
+                    appended.append(note).unwrap(),
+                    pushed.push_leaf(note).unwrap()
+                );
+            }
+            pushed.rehash_from(from).unwrap();
+            assert_eq!(pushed.levels, appended.levels);
+            assert_eq!(pushed.root(), appended.root());
+        }
+        assert_eq!(pushed.len(), 505);
+        // What a state file keeps is the same, and opens.
+        let bytes = postcard::to_allocvec(&pushed).unwrap();
+        assert_eq!(bytes, postcard::to_allocvec(&appended).unwrap());
+        assert!(postcard::from_bytes::<NoteTree>(&bytes).is_ok());
+        // Hashing again from any leaf changes nothing.
+        pushed.rehash_from(0).unwrap();
+        pushed.rehash_from(504).unwrap();
+        pushed.rehash_from(505).unwrap();
+        assert_eq!(pushed.levels, appended.levels);
     }
 }
