@@ -20,13 +20,13 @@ use axum::{
     Router,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 
 use super::stark::{
     self,
     Profile,
     protocol::{
-        ledger::{maturity, subsidy, ATOMS, MAX_SUPPLY, PREMINE},
+        ledger::{maturity, subsidy, LedgerState, ATOMS, MAX_SUPPLY, PREMINE},
         scan::{
             ScanBlock, ScanBlock2, ScanPage, ScanPage2, ScanTransaction, ScanTransaction2,
             MAX_SCAN_BLOCKS,
@@ -124,6 +124,8 @@ pub struct NodeState {
     /// circulating supply (`serve --treasury`). None: the premine is left
     /// out whole.
     pub treasury: Option<Arc<super::stark_treasury::TreasuryCell>>,
+    /// Bumped when a payment enters the mempool: wakes the outbound sessions.
+    arrivals: Arc<watch::Sender<u64>>,
 }
 
 impl NodeState {
@@ -151,7 +153,25 @@ impl NodeState {
             authority: checkpoint_authority::authority_keys_for_chain(profile.chain_id),
             directory: Arc::new(Directory::default()),
             treasury: None,
+            arrivals: Arc::new(watch::Sender::new(0)),
         })
+    }
+
+    /// Put a payment in the mempool, judged against `ledger`, and wake the
+    /// outbound sessions: they relay it now, not at their next cycle (load
+    /// test 13/12: a payment waited up to 5 s on each hop).
+    pub fn admit(&self, ledger: &impl LedgerState, tx: Transaction) -> Result<(), String> {
+        self.mempool
+            .lock()
+            .map_err(|_| "mempool poisoned")?
+            .insert(ledger, tx)?;
+        self.arrivals.send_modify(|n| *n = n.wrapping_add(1));
+        Ok(())
+    }
+
+    /// Changes whenever a payment enters the mempool.
+    pub fn arrivals(&self) -> watch::Receiver<u64> {
+        self.arrivals.subscribe()
     }
 
     /// Verify a checkpoint against this chain's authority and keep it if it is
@@ -1763,12 +1783,7 @@ async fn submit_transaction(
         }
         let tip = current_tip(state.profile, &state.storage)?;
         let ledger = stark::branch(&state.storage, state.profile, &tip).map_err(ApiError::internal)?;
-        state
-            .mempool
-            .lock()
-            .map_err(|_| ApiError::internal("mempool poisoned"))?
-            .insert(&ledger, tx)
-            .map_err(ApiError::invalid)?;
+        state.admit(&ledger, tx).map_err(ApiError::invalid)?;
         json_response(
             StatusCode::ACCEPTED,
             &serde_json::json!({"txid":id,"accepted":true}),
