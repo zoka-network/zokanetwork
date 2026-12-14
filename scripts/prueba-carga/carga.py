@@ -215,8 +215,11 @@ def main():
     if mode == "saldos":
         for n in NAMES:
             d = balance(n)
-            print(n, d.get("spendable"), "pendiente" if d.get("pending_payment") else "",
-                  d.get("sync_error") or "")
+            pending = d.get("pending_payments") or []
+            print(n, d.get("spendable"),
+                  f"{len(pending)} pendiente(s) hasta {[p['expiry_height'] for p in pending]}" if pending
+                  else ("pendiente" if d.get("pending_payment") else ""),
+                  d.get("sync_error") or d.get("error") or "", flush=True)
         return
     if mode == "arbol":
         r = int(sys.argv[2])

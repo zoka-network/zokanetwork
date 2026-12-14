@@ -17,6 +17,9 @@ ZOKA="${ZOKA_BIN:-$REPO/target/release/zoka.exe}"
 mkdir -p "$DIR/node"
 [ -f "$DIR/node/clave-nodo.txt" ] || python -I -c "import secrets; print(secrets.token_hex(24))" > "$DIR/node/clave-nodo.txt"
 export ZOKA_PQ_PASSWORD="$(cat "$DIR/node/clave-nodo.txt")"
+# El nodo nunca pisa su descriptor: el de la corrida anterior va a un lado.
+[ -f "$DIR/node/peer.json" ] && mv -f "$DIR/node/peer.json" "$DIR/node/peer.json.prev"
+echo "=== $(date) arranque" >> "$DIR/node/node-errors.log"
 exec "$ZOKA" quantic-pq-node serve --network testnet \
   --db "$DIR/node/db" --identity "$DIR/node/node.identity" --api 127.0.0.1:9195 \
-  --descriptor-out "$DIR/node/peer.json" > "$DIR/node/node.log" 2> "$DIR/node/node-errors.log"
+  --descriptor-out "$DIR/node/peer.json" >> "$DIR/node/node.log" 2>> "$DIR/node/node-errors.log"

@@ -32,9 +32,14 @@ quantic-pq`**: sin la feature el filtro deja 0 pruebas y parece que anduvo.
 El `zoka.exe` 5.3.0 que había en `target/release` quedó copiado en
 `target/carga-2026-12-13/zoka-5.3.0-antes.exe` (sha256 `cf015918…`).
 
-Pendiente, en este orden: (1) compilar `zoka.exe`, reiniciar el nodo de
-prueba con él y repetir la ráfaga de 32 a la vez: tienen que entrar las 32;
-(2) punto 2 de 3.7 (despertar el ciclo con cada pago nuevo); (3) 3.3 y 3.4.
+**Ráfaga 3 con el binario nuevo (21:41): 32 de 32 aceptados en 16 s, dos
+bloques llenos de 16, `/status` contestó 230 de 231 veces.** El nodo de
+prueba quedó apagado; nada publicado.
+
+Pendiente, en este orden: (1) punto 2 de 3.7 (despertar el ciclo con cada
+pago nuevo); (2) 3.3 (dificultad inicial y vida media de la mainnet) y 3.4
+(saldo lento); (3) cuando el usuario dé el OK, una release con esto (cambia
+la respuesta de `POST /transactions` repetido: 200 en vez de 422).
 Nada se publica sin OK. El pedido actual autoriza repetir la batería; no
 usar billeteras personales.
 Evidencia original copiada a `target/carga-2026-12-13/antes/` sin claves.

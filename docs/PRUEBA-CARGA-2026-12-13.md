@@ -44,6 +44,7 @@ de un pago suyo en el mempool.
 | Ronda 5 | 16 | 4 | 1,8 / 2,8 / 3,9 s | **los 16 en el 22.942: bloque lleno, 11,35 MB** |
 | Ráfaga 1 | 32 | 32 | 4,9 a 49,6 s | **5 entraron, 27 rechazados por el nodo** (sección 3.1) |
 | Ráfaga 2 | 32 | 4 | 1,8 / 4,1 / 6,3 s (dos tardaron 62 y 65 s) | **13 entraron, 19 rechazados** (18 por 3.1, 1 por 3.6) |
+| Ráfaga 3 (arreglos) | 32 | 32 | 5,3 / 9,0 / 11,7 s | **32 de 32, bloques 23.108 y 23.109 (16 + 16)** |
 
 Ráfaga 2 en detalle (bloques 22.951 a 22.957, archivo `rafaga-182553.json`):
 
@@ -57,6 +58,32 @@ Ráfaga 2 en detalle (bloques 22.951 a 22.957, archivo `rafaga-182553.json`):
 - Los dos pagos lentos (w26 y w30) reintentaron contra el nodo ocupado más
   de un minuto; entraron a los 95 y 104 s y se minaron en el 22.957.
 - El nodo de prueba no contestó `/status` en 45 de 221 muestras (20 %).
+
+### Ráfaga 3: 32 a la vez con los arreglos (21:41, binario de `9f4f5ff8`)
+
+Mismo nodo de prueba, ahora con el `zoka.exe` de la rama; las wallets
+también. Archivo `rafaga-214132.json`.
+
+| Medida | Ráfaga 1 (antes) | Ráfaga 3 (después) |
+| --- | --- | --- |
+| Pagos aceptados | 5 de 32 | **32 de 32** |
+| Prueba + envío | 4,9 a 49,6 s | 5,3 / 9,0 / 11,7 s (mín / mediana / máx) |
+| Todos en el mempool local | nunca | a los 16,6 s |
+| `/status` sin respuesta | 19 de 141 (13 %) | **1 de 231** (un timeout) |
+| Bloques | 22.946 y 22.948 | **23.108 y 23.109, 16 pagos cada uno** (11,9 MB) |
+
+- **Propagación:** el nodo de ZSilent (detrás de NAT, todavía con la 5.3.0)
+  tuvo 28 a los 24 s y los 32 a los 31 s; el VPS 1 llegó a 32 a los 48 s
+  (5 a los 15 s, 12 a los 21 s, 24 a los 26 s). Ya no hubo bloque minado con
+  el mempool a medias.
+- El nodo de ZSilent, con la API vieja, contestó **503 a `/status` 12 veces**
+  durante la ráfaga: es el comportamiento de antes (3.1) en un nodo sin
+  actualizar, solo por el reenvío de los pagos.
+- El 23.108 llegó 291 s después del 23.107 (la ráfaga esperó ~200 s): suerte
+  del minado, la dificultad ya había subido a 16 bits. El 23.109, 56 s
+  después, se llevó los otros 16.
+- Ningún error en el registro del nodo. Poner al día las 32 wallets de a una
+  antes de la ráfaga llevó 7 minutos (~13 s cada una, punto 3.4).
 
 Lo que anduvo bien:
 
@@ -101,8 +128,10 @@ quantic::stark_wallet quantic::stark_node` → 48 OK, 2 ignoradas a propósito
   vez por ciclo los ids del mempool del par; el empuje no sube los que el par
   ya tiene y el pedido trae hasta 16 por ciclo (antes 4).
 
-Falta: la ráfaga de 32 a la vez con el binario nuevo, el punto 2 de 3.7
-(despertar el ciclo cuando entra un pago), 3.3 y 3.4.
+**Verificado con la ráfaga 3 (sección 2): 32 de 32 aceptados, en dos bloques
+llenos.** Falta: el punto 2 de 3.7 (despertar el ciclo cuando entra un
+pago), 3.3 y 3.4. Nada está publicado: los VPS, ZSilent y las webs siguen
+con la 5.3.0.
 
 ### 3.1 La API local del nodo atiende solo 2 pedidos a la vez y rechaza el resto al instante — **ARREGLAR**
 
