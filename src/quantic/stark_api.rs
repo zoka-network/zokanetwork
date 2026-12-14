@@ -71,11 +71,20 @@ const PUBLIC_BURST: f64 = 40.0;
 /// How long a public request waits for a worker, and runs at most.
 const PUBLIC_QUEUE: Duration = Duration::from_secs(5);
 const PUBLIC_TIMEOUT: Duration = Duration::from_secs(20);
-/// A scan page is some 3 KB per output, all of it sent from the node's own
-/// uplink: a slower bucket of its own keeps one client from filling it, and
-/// its burst still reads 1,000 blocks at once.
-const SCAN_RATE: f64 = 1.0;
-const SCAN_BURST: f64 = 10.0;
+/// A scan page is some 3 KB per output (~300 KB for 100 blocks), all of it
+/// sent from the node's own uplink. Since 5.3.1 a page comes from the node's
+/// cache, not from its blocks, so the uplink is what the buckets share: every
+/// client together 12 pages a second (~4 MB/s at most), one client 6. At 1 a
+/// second for everyone, the web wallet's first read of 237 pages took ~4
+/// minutes (14/12), and two wallets reading at once waited for each other.
+const PAGE_RATE: f64 = 12.0;
+const PAGE_BURST: f64 = 36.0;
+const CLIENT_PAGE_RATE: f64 = 6.0;
+const CLIENT_PAGE_BURST: f64 = 24.0;
+/// A transaction lookup reads up to `TX_LOOKUP_BLOCKS` blocks whole: a
+/// slower bucket of its own, whose burst still answers ten at once.
+const LOOKUP_RATE: f64 = 1.0;
+const LOOKUP_BURST: f64 = 10.0;
 /// The public writes (`POST /transactions`, `POST /address`, what a web
 /// wallet sends) take turns on permits of their own: an upload in progress
 /// never holds a reader's.
@@ -537,9 +546,11 @@ pub struct PublicGate {
     permits: Arc<Semaphore>,
     writes: Arc<Semaphore>,
     bucket: Bucket,
-    scans: Bucket,
+    pages: Bucket,
+    lookups: Bucket,
     sends: Bucket,
     records: Bucket,
+    client_pages: Clients,
     client_sends: Clients,
     client_records: Clients,
 }
@@ -620,7 +631,7 @@ impl Clients {
     }
 }
 
-/// Who sent a public request, for the write buckets: the address that
+/// Who sent a public request, for the per-client buckets: the address that
 /// Cloudflare's edge saw (`CF-Connecting-IP`, which the edge sets itself; the
 /// public API listens on loopback only, behind the tunnel), an IPv6 one by its
 /// /64. Requests without it share one key.
@@ -657,20 +668,27 @@ impl PublicGate {
             permits: Arc::new(Semaphore::new(PUBLIC_WORKERS)),
             writes: Arc::new(Semaphore::new(PUBLIC_WRITERS)),
             bucket: Bucket::new(PUBLIC_RATE, PUBLIC_BURST),
-            scans: Bucket::new(SCAN_RATE, SCAN_BURST),
+            pages: Bucket::new(PAGE_RATE, PAGE_BURST),
+            lookups: Bucket::new(LOOKUP_RATE, LOOKUP_BURST),
             sends: Bucket::new(SEND_RATE, SEND_BURST),
             records: Bucket::new(RECORD_RATE, RECORD_BURST),
+            client_pages: Clients::new(CLIENT_PAGE_RATE, CLIENT_PAGE_BURST),
             client_sends: Clients::new(CLIENT_SEND_RATE, CLIENT_SEND_BURST),
             client_records: Clients::new(CLIENT_RECORD_RATE, CLIENT_RECORD_BURST),
         }
     }
 
-    /// One token for `path`: from the shared bucket and, for a scan page or a
-    /// transaction lookup (up to `TX_LOOKUP_BLOCKS` blocks read), from the
-    /// scans' own.
-    fn take(&self, path: &str) -> bool {
-        let heavy = matches!(path, "/scan" | "/scan2") || path.starts_with("/transactions/");
-        self.bucket.take() && (!heavy || self.scans.take())
+    /// One token for a read of `path` by `client`: from the shared bucket
+    /// and, for a scan page, from the client's and then every client's page
+    /// bucket; for a transaction lookup, from the lookups' own.
+    fn take(&self, path: &str, client: [u8; 16]) -> bool {
+        if !self.bucket.take() {
+            return false;
+        }
+        if matches!(path, "/scan" | "/scan2") {
+            return self.client_pages.take(client) && self.pages.take();
+        }
+        !path.starts_with("/transactions/") || self.lookups.take()
     }
 
     /// One token for a write to `path` by `client`: from the shared bucket,
@@ -773,7 +791,7 @@ async fn admit_public(State(gate): State<PublicGate>, mut request: Request, next
             ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "the public API reads, and relays payments")
                 .into_response(),
         );
-    } else if !gate.take(request.uri().path()) {
+    } else if !gate.take(request.uri().path(), client_of(request.headers())) {
         return too_many(1);
     }
     let (permits, deadline) = if write {
@@ -2889,20 +2907,32 @@ mod tests {
         );
 
         // The rate is shared: the bucket runs dry and then refills.
+        let (alice, bob, carol) = ([1; 16], [2; 16], [3; 16]);
         let gate = PublicGate::new();
         for _ in 0..PUBLIC_BURST as usize {
-            assert!(gate.take("/status"));
+            assert!(gate.take("/status", alice));
         }
-        assert!(!gate.take("/status"));
+        assert!(!gate.take("/status", bob));
         std::thread::sleep(Duration::from_millis(200));
-        assert!(gate.take("/status"));
-        // Scan pages have a slower bucket of their own.
+        assert!(gate.take("/status", bob));
+        // Scan pages: a client's bucket, then everyone's.
         let gate = PublicGate::new();
-        for _ in 0..SCAN_BURST as usize {
-            assert!(gate.take("/scan"));
+        for _ in 0..CLIENT_PAGE_BURST as usize {
+            assert!(gate.take("/scan2", alice));
         }
-        assert!(!gate.take("/scan"));
-        assert!(gate.take("/status"));
+        assert!(!gate.take("/scan2", alice));
+        for _ in 0..(PAGE_BURST - CLIENT_PAGE_BURST) as usize {
+            assert!(gate.take("/scan", bob));
+        }
+        assert!(!gate.take("/scan2", carol));
+        assert!(gate.take("/status", carol));
+        // Transaction lookups read whole blocks: the slow bucket.
+        let gate = PublicGate::new();
+        for _ in 0..LOOKUP_BURST as usize {
+            assert!(gate.take("/transactions/ab", alice));
+        }
+        assert!(!gate.take("/transactions/ab", bob));
+        assert!(gate.take("/scan2", bob));
     }
 
     #[tokio::test]
