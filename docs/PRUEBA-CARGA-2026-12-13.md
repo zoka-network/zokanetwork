@@ -317,13 +317,59 @@ VPS, ZSilent y las webs siguen con la 5.3.0.
   - `scan_pages_come_from_the_cache_the_same`, nueva;
   - 58 OK del nodo (`stark_api`, `stark_wallet`, `stark_node`, `stark_net`);
   - las 10 de `light::` en `zoka-pq-pool`.
-- **Lo que sigue lento (propuesta, sin hacer):** el árbol de notas, ~9 s
-  hoy, y crece con la cadena. La billetera calcula la raíz en cada bloque
-  para comparar con `state_root`. Hay dos salidas, que tocan cómo verifica
-  la billetera y conviene decidirlas antes de la mainnet:
-  - verificar la raíz al final de cada página y en los últimos 30 bloques;
-  - que una billetera nueva arranque desde la altura en que se creó, con el
-    borde del árbol firmado por un checkpoint.
+- **El árbol de notas (14/12, hecho):** eran ~9 s y crecían con la
+  cadena. La billetera calculaba la raíz en cada bloque para compararla con
+  `state_root`: 32 hashes por nota.
+  - **Arreglo:** a más de 230 bloques de la punta (`EXACT_DEPTH` en
+    `light.rs`: dos veces `SETTLE_DEPTH` más los 30 anclas) la billetera
+    lee «apurada»:
+    - mete las notas en el árbol sin subir los hashes
+      (`NoteTree::push_leaf`);
+    - sigue verificando el hash de cada bloque y que cada uno apunte al
+      anterior;
+    - hashea el árbol una sola vez (`NoteTree::rehash_from`, cada nodo una
+      vez: ~1 hash por nota) y compara contra el `state_root` del último
+      bloque leído así. Lo hace al final de cada página, antes de guardar
+      una copia y antes de un bloque exacto.
+  - Los últimos 230 bloques se leen como antes, cada uno contra su
+    cabecera. Así las 30 anclas y todo lo que un cambio de rama puede
+    rehacer siguen exactos.
+  - `append` del consenso no cambió. El nodo no usa nada de esto.
+  - **Lo que se cede, y por qué alcanza:**
+    - Lejos de la punta, el servidor de páginas podría correr una salida
+      de un bloque al siguiente sin que se note. Las salidas siguen
+      siendo las de la cadena y en su orden: la raíz final las fija.
+    - Lo único que cambia es en qué bloque figura cada una (altura y hora
+      en el historial). Eso pasa solo a más de 230 confirmaciones.
+    - Los nullifiers no se pueden mover: el acumulador encadena bloque a
+      bloque.
+  - Si la verificación falla, la billetera vuelve a su última copia, que
+    se verificó antes de guardarse.
+  - **Medido:**
+    - en el banco, con las 235 páginas guardadas (24.086 salidas),
+      procesar pasó de 13,4 s a **4,3 s**;
+    - de punta a punta, contra el nodo de prueba con el caché armado
+      (altura 23.563), dos veces cada uno:
+
+    | Primera lectura de una billetera nueva | Tiempo |
+    | --- | --- |
+    | Binario de 3.4 (`10fde676`) | 15,1 s y 14,8 s |
+    | Con el árbol apurado (`f8ad2005`) | **6,0 s** y **6,0 s** |
+
+    Desde el comienzo de la prueba: de 43,7 s a 6,0 s.
+  - **Pruebas nuevas:**
+    - `leaves_pushed_then_hashed_make_the_appended_tree`: en tandas de 0 a
+      300 hojas, el árbol queda nodo por nodo igual al de `append`;
+    - `a_wallet_far_behind_reads_in_a_hurry_and_ends_exact`: 460 bloques,
+      el ledger de la billetera queda byte a byte igual al de un nodo
+      (árbol, gastados, recompensas por madurar y anclas), y su pago se
+      acepta;
+    - `a_forged_output_read_in_a_hurry_is_caught`: una salida falsa en el
+      bloque 50 o en el 150 se detecta y la billetera vuelve a 0 o a su
+      copia del 100.
+- **Queda como propuesta, sin hacer:** que una billetera nueva arranque
+  desde la altura en que se creó, con el borde del árbol firmado por un
+  checkpoint. Con lo de arriba ya no hace falta para la velocidad.
 
 ### 3.5 El VPS ve los pagos y los bloques unos segundos después — **CONFIRMAR, parece normal**
 

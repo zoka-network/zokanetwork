@@ -52,14 +52,24 @@ HOJA-MAINNET.md (D14). Propuesta sin hacer: llevar la testnet a lo mismo por
 altura, reanclando la ASERT en ese bloque, para que corra antes del génesis.
 
 **Saldo lento (3.4, 14/12):** la primera lectura de una billetera nueva bajó
-de 43,7 s a 14,9 s:
+de 43,7 s a 6,0 s:
 - el nodo guarda lo que cada bloque lleva en su página, bajo su hash
   (`scan_entry`, prefijo `scan2-cache-v1:`): las 235 páginas pasan de 28,4 s
   a 1,7 s después de la primera vez;
 - la billetera prueba las salidas en todos los núcleos (`open_outputs`).
 
-Pruebas: 58 OK del nodo y 10 de `light::`. Propuesta sin hacer: el árbol de
-notas (~9 s; ver 3.4 en PRUEBA-CARGA-2026-12-13.md).
+- el árbol de notas: a más de 230 bloques de la punta (`EXACT_DEPTH`) la
+  billetera mete las notas sin subir los hashes (`NoteTree::push_leaf`) y
+  hashea una vez (`rehash_from`) contra el `state_root` del último bloque,
+  al final de cada página y antes de cada copia; los últimos 230 bloques,
+  exactos como antes. Procesar las 235 páginas: de 13,4 s a 4,3 s; la
+  primera lectura de punta a punta, de 15 s a 6,0 s (43,7 s al empezar).
+  Lo que se cede (en qué bloque figura una salida a más de 230
+  confirmaciones) está en 3.4.
+
+Pruebas: 58 OK del nodo y 12 de `light::` más la del árbol en `ledger::`.
+Propuesta sin hacer: billetera nueva desde su altura con el borde del árbol
+firmado (ya no hace falta para la velocidad).
 
 Pendiente: cuando el usuario dé el OK, una release con esto (cambia la
 respuesta de `POST /transactions` repetido: 200 en vez de 422). Propuesta
