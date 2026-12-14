@@ -49,7 +49,7 @@ use zeroize::Zeroizing;
 
 use super::{
     api_bytes, api_json, api_ok, blocking, error, flag, option, parse_address, password, required,
-    required_password, resolve, secret_file, stark_cli, Address, IntegratedAddress, Light, Profile,
+    required_password, resolve, secret_file, stark_cli, submit_payment, Address, IntegratedAddress, Light, Profile,
     ShortAddress, Store,
 };
 use crate::quantic::{
@@ -275,7 +275,7 @@ impl Wallet {
 
     fn ready(&self) -> Result<(), (i64, String)> {
         if let Some(lag) = &self.lag {
-            return Err((NOT_SYNCED, format!("the wallet is not in sync with its node: {lag}")));
+            return Err((NOT_SYNCED, format!("cannot synchronize the wallet: {lag}")));
         }
         if !self.light.wallet.in_sync() {
             return Err((NOT_SYNCED, "the wallet is still reading the chain".into()));
@@ -493,14 +493,7 @@ impl Wallet {
         };
         self.withdrawals.insert(id.to_string(), record.clone());
         self.save_withdrawals()?;
-        let bytes = tx.encode().map_err(internal)?;
-        let sent = api_json(
-            &self.api,
-            "POST",
-            "/transactions",
-            Some(("application/octet-stream", &bytes)),
-            Duration::from_secs(120),
-        );
+        let sent = submit_payment(&self.api, &tx);
         match sent {
             Ok((status, _)) if (200..300).contains(&status) => record.state = "submitted".into(),
             Ok((status, reply)) => {
@@ -555,14 +548,7 @@ impl Wallet {
         self.light.wallet.reserve(&tx).map_err(internal)?;
         self.light.save().map_err(internal)?;
         let txid = hex::encode(tx.txid());
-        let bytes = tx.encode().map_err(internal)?;
-        let sent = api_json(
-            &self.api,
-            "POST",
-            "/transactions",
-            Some(("application/octet-stream", &bytes)),
-            Duration::from_secs(120),
-        );
+        let sent = submit_payment(&self.api, &tx);
         let (status, reason) = match sent {
             Ok((status, _)) if (200..300).contains(&status) => ("pending", None),
             Ok((status, reply)) => {
@@ -710,7 +696,7 @@ impl Watcher {
 
     fn ready(&self) -> Result<(), (i64, String)> {
         if let Some(lag) = &self.lag {
-            return Err((NOT_SYNCED, format!("the server is not in sync with its node: {lag}")));
+            return Err((NOT_SYNCED, format!("cannot synchronize the server: {lag}")));
         }
         if self.node.height.is_some_and(|tip| u64::from(self.height()) < tip) {
             return Err((NOT_SYNCED, "the server is still reading the chain".into()));
