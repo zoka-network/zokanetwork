@@ -1,0 +1,258 @@
+# Prueba de carga de la testnet, 13/12/2026
+
+Pedido del usuario: ver cómo responden los pagos y cómo sale el mempool con
+muchos pagos juntos. Este documento junta lo que se midió, **lo que falló y hay
+que arreglar** (sección 3) y cómo repetir la prueba. Si Claude se corta, sigue
+desde la sección 3.
+
+## 1. Cómo se hizo
+
+- **Red:** Zoka Quantic Testnet v3, alturas 22.914 a 22.950, nodo 5.3.0
+  (`target/release/zoka.exe` de la release).
+- **Nodo de prueba en la PC:** base copiada de la de ZSilent
+  (`%APPDATA%/Zoka/.zoka/quantic-testnet-v3/node/db`) con ZSilent cerrado,
+  **identidad nueva** (no la de seed1) y API en `127.0.0.1:9195`. Script:
+  [scripts/prueba-carga/nodo-prueba.sh](../scripts/prueba-carga/nodo-prueba.sh).
+- **32 billeteras de prueba** (`fuente`, `w01`…`w31`), sin valor, con la
+  wallet de línea de comandos (`zoka quantic-pq-wallet`). Programa:
+  [scripts/prueba-carga/carga.py](../scripts/prueba-carga/carga.py)
+  (`crear`, `saldos`, `arbol N`, `rafaga MONTO PARALELO`). Por cada pago
+  registra el tiempo de prueba STARK + envío, cuándo entra al mempool y en qué
+  bloque queda; mira el mempool del nodo local cada 1 s y el del VPS
+  (`api.zokascan.cc`) cada 5 s.
+- **Fondos:** 10 ZKA que el usuario mandó desde ZSilent a la fuente (el faucet
+  ya le había dado los de hoy). Se repartieron en árbol: una billetera Zoka
+  tiene **un solo pago pendiente a la vez**, así que la fuente no puede pagarle
+  a 31 de una; cada ronda duplica las billeteras con saldo (1, 2, 4, 8, 16).
+- **Minería:** el usuario tenía XMRig minando desde ZSilent en la misma PC
+  (4 núcleos, i5-6400), para sumar potencia. Eso hizo los bloques rápidos y
+  compitió por la CPU con las pruebas STARK.
+
+El faucet no sirvió para esta prueba, y no hay que «arreglarlo» para esto:
+pide Turnstile en cada pedido y paga **de a un pago por bloque** (su worker
+espera que el anterior se mine), con tope de 400 ZKA por día. Nunca pone más
+de un pago suyo en el mempool.
+
+## 2. Resultados
+
+| Prueba | Pagos | En paralelo | Prueba + envío (mín / mediana / máx) | Resultado |
+| --- | --- | --- | --- | --- |
+| Ronda 1 | 1 | 1 | 1,8 s | bloque 22.915, 66 s en el mempool |
+| Ronda 2 | 2 | 2 | 1,5 / 2,5 / 2,5 s | los dos en el 22.917 |
+| Ronda 3 | 4 | 4 | 1,9 a 3,9 s | los cuatro en el 22.920 |
+| Ronda 4 | 8 | 4 | 1,7 / 2,7 / 4,0 s | los ocho en el 22.931 |
+| Ronda 5 | 16 | 4 | 1,8 / 2,8 / 3,9 s | **los 16 en el 22.942: bloque lleno, 11,35 MB** |
+| Ráfaga 1 | 32 | 32 | 4,9 a 49,6 s | **5 entraron, 27 rechazados por el nodo** (sección 3.1) |
+| Ráfaga 2 | 32 | 4 | 1,8 / 4,1 / 6,3 s (dos tardaron 62 y 65 s) | **13 entraron, 19 rechazados** (18 por 3.1, 1 por 3.6) |
+
+Ráfaga 2 en detalle (bloques 22.951 a 22.957, archivo `rafaga-182553.json`):
+
+- Los 11 primeros pagos entraron al mempool local entre 1,9 y 15,4 s.
+- El **22.951** salió a los ~9 s **sin ninguno** (plantilla anterior a la
+  ráfaga). El **22.952** salió 5 s después **con 1 solo** de los 11: lo minó
+  un nodo que todavía no tenía los otros (ver 3.7). El **22.953** se llevó
+  los 10 restantes.
+- El mempool del VPS iba atrás: 3 cuando el local tenía 6 (5,8 s), 4 cuando
+  tenía 9 (12 s), 10 recién a los 17,5 s.
+- Los dos pagos lentos (w26 y w30) reintentaron contra el nodo ocupado más
+  de un minuto; entraron a los 95 y 104 s y se minaron en el 22.957.
+- El nodo de prueba no contestó `/status` en 45 de 221 muestras (20 %).
+
+Lo que anduvo bien:
+
+- **Cada pago que llegó al mempool se minó en el primer bloque que salió
+  después**, salvo uno que llegó 1,4 s antes de un bloque y entró en el
+  siguiente (normal: la plantilla del minero ya estaba hecha).
+- **El tope de 16 pagos por bloque funciona:** el 22.942 tiene la coinbase y
+  16 pagos (17 transacciones, recompensa 12,0032 = 12 + 16 × 0,0002).
+- **El mempool del VPS sigue al local:** los pagos aparecen en
+  `api.zokascan.cc` a los pocos segundos (muestreado cada 5 s).
+- Ningún pago se perdió, ninguno se pagó dos veces, ningún error de la red.
+
+## 3. Lo que falló o hay que revisar (para arreglar)
+
+Orden: de lo que más pega a lo que menos. Cada punto dice dónde está y qué
+proponer.
+
+**Estado (13/12, 21 h):** 3.1, 3.2 y el mensaje de 3.6 están hechos en la
+rama `prueba-carga-1312`, commit `6b7f56bc` (trabajo de Codex; Claude
+corrigió dos pruebas). Los puntos 1 y 3 de 3.7 están en `9f4f5ff8`. Pruebas:
+`cargo test --release --features quantic-pq --lib -- quantic::stark_api
+quantic::stark_wallet quantic::stark_node` → 48 OK, 2 ignoradas a propósito
+(**sin `--features quantic-pq` filtra todo y da «0 passed»**). Lo que entró:
+
+- **API local** (`stark_api.rs`, `LocalGate`): las lecturas livianas
+  (`/status`, `/peers`, `/checkpoint`, `/supply…`, `/mining`,
+  `/network/history`) tienen 4 permisos propios; lo pesado sigue con los 2
+  de siempre pero **espera hasta 20 s en una cola de 64** antes de leer el
+  cuerpo, y recién ahí contesta 503 con `Retry-After: 1` y «the node is busy;
+  retry the same request later».
+- **Reenvío del mismo pago:** `POST /transactions` de un pago que ya está en
+  el mempool contesta 200 con `already_known` en vez de 422 (vale también
+  para la API pública).
+- **Wallet y RPC** (`stark_wallet.rs`, `submit_payment`): reintenta 503/429
+  y cortes de conexión hasta 4 veces (esperas de 1, 2 y 4 s) con los mismos
+  bytes; si el resultado queda en duda, consulta `/transactions/{txid}`
+  antes de dar el pago por perdido y nunca libera las notas a ciegas; 503
+  dice «the node is busy», no «not in sync»; `balance` muestra
+  `pending_payments` y el error de fondos dice qué pago los reserva.
+
+- **Reenvío entre pares** (`stark_node.rs`, `9f4f5ff8`): el nodo lee una
+  vez por ciclo los ids del mempool del par; el empuje no sube los que el par
+  ya tiene y el pedido trae hasta 16 por ciclo (antes 4).
+
+Falta: la ráfaga de 32 a la vez con el binario nuevo, el punto 2 de 3.7
+(despertar el ciclo cuando entra un pago), 3.3 y 3.4.
+
+### 3.1 La API local del nodo atiende solo 2 pedidos a la vez y rechaza el resto al instante — **ARREGLAR**
+
+- **Dónde:** [src/quantic/stark_api.rs](../src/quantic/stark_api.rs):
+  `MAX_CRYPTO_WORKERS = 2` (línea ~53), el middleware `admit` toma el permiso
+  con `try_acquire_owned()` y si no hay devuelve **503 «STARK worker limit
+  reached; retry later»** (líneas ~316-322), y ese middleware se aplica a
+  **todas** las rutas del router local (`.layer(... admit)`, línea ~431):
+  también `/status`, `/transactions/{txid}`, `/address/{short}`, no solo las
+  pesadas.
+- **Qué pasó:** 32 billeteras contra el mismo nodo → 27 rechazadas. Además,
+  el monitor de la prueba recibió 503 en `/status` en 8 de 64 muestras de la
+  ronda 5 y 19 de 141 de la ráfaga 1 (parecía que «la API se trababa»).
+- **A quién le pega:** a cualquiera que tenga varias cosas hablando con un
+  nodo: ZSilent (billetera + minería + su sondeo), un exchange con el
+  `quantic-pq-wallet-rpc` y monitoreo, el nodo de ZokaScan, Bitnex.
+- **Propuesta:**
+  1. que el límite cubra solo lo caro: `POST /transactions` (verifica la
+     prueba), `POST /blocks`, `/scan`, `/scan2`, `/blocks/{h}`; las rutas
+     livianas (`/status`, `/transactions/{txid}`, `/address/{short}`,
+     `/supply…`, `/mining`, `/peers`) sin permiso;
+  2. esperar el permiso un rato (por ejemplo `acquire` con timeout de 10 a
+     30 s) en vez de rechazar al instante, para que una ráfaga haga cola;
+  3. revisar si 2 es el número correcto o conviene atarlo a los núcleos.
+  Ojo: el límite existe por algo (que muchas subidas de 0,75 MB no agoten la
+  memoria; ver el comentario «Admission happens before Bytes/JSON
+  extraction»). Mantener esa defensa para lo caro.
+- **Prueba que falta:** una de `stark_api` que mande N pedidos a la vez y
+  compruebe que los livianos contestan y los caros esperan.
+
+### 3.2 La wallet informa mal el 503 y no reintenta — **ARREGLAR**
+
+- **Dónde:** [src/quantic/stark_wallet.rs](../src/quantic/stark_wallet.rs),
+  `send` (línea ~1030): si `light.sync(&api)` devuelve algo, sale con
+  **«the wallet's node is not in sync (…); send when it is»**. Un 503 por
+  nodo ocupado cae ahí, así que el usuario lee «no está sincronizado» cuando
+  en realidad estaba ocupado.
+- **Además:** con el nodo ocupado, dos envíos terminaron en `os error 10053`
+  («Se ha anulado una conexión establecida…»): el nodo contesta 503 antes de
+  leer el cuerpo de 0,75 MB y corta mientras la wallet todavía sube. También
+  debería leerse como «ocupado».
+- **Propuesta:** distinguir «nodo ocupado» (503 o conexión cortada al subir)
+  de «nodo atrasado»; reintentar con espera corta (por ejemplo 3 intentos con
+  2, 4 y 8 s) antes de fallar; mensaje claro («the node is busy; retrying»).
+  Revisar lo mismo en el `quantic-pq-wallet-rpc` (exchanges), en ZSilent (que
+  muestra esos textos) y en el motor del teléfono si usa la misma ruta.
+
+### 3.3 Con un minero fuerte, los bloques salen cada pocos segundos durante horas — **REVISAR para la mainnet**
+
+- **Qué pasó:** con la PC minando (XMRig de ZSilent), 10 bloques
+  (22.921–22.930) salieron en menos de 2 minutos. La testnet minaba a 100 a
+  150 H/s con dificultad de 13 bits.
+- **Por qué:** la ASERT (vida media 1 h, `src/quantic/difficulty.rs`) sube
+  la dificultad de a poco; un salto de potencia de 10× tarda unas 3 horas en
+  corregirse. No es un error de código, es el diseño.
+- **Para la mainnet:** la dificultad inicial (16 bits) y la vida media se
+  decidieron midiendo la testnet tranquila (HOJA-MAINNET.md, fase 3). Con
+  mineros grandes desde el arranque, las primeras horas tendrían muchos
+  bloques rápidos (no suman monedas de más, pero sí adelantan la emisión en el
+  tiempo y llenan la cadena de bloques vacíos). Revisar en la fase 3 si
+  conviene una vida media más corta al principio o más bits iniciales.
+
+### 3.4 Leer el saldo de muchas billeteras contra un nodo ocupado es lento — **MEDIR**
+
+- La primera lectura de la cadena de una billetera nueva tarda ~30 s
+  (las 31 de a 8 en paralelo: 65 s). Después, cada `balance` es rápido, pero
+  con el nodo ocupado (3.1) y la CPU minando, revisar los saldos de las 16
+  billeteras de la ronda 5 tardó varios minutos.
+- Probablemente sea 3.1 otra vez (cada `balance` pide `/scan2` y `/status`).
+  Volver a medir después de arreglar 3.1.
+
+### 3.5 El VPS ve los pagos y los bloques unos segundos después — **CONFIRMAR, parece normal**
+
+- En la ráfaga 1, un pago que estaba en el mempool local a los 51 s todavía
+  no estaba en el del VPS en la muestra siguiente, y el VPS iba un bloque
+  atrás a los 147 s. El muestreo del VPS es cada 5 s, así que hace falta medir
+  con más precisión antes de concluir.
+
+### 3.6 Un envío cortado deja las notas reservadas y el error no lo dice — **ARREGLAR el mensaje**
+
+- **Qué pasó:** w09 cortó con `os error 10053` en la ráfaga 1. En la ráfaga 2
+  falló al instante con «ledger rule: not enough mature funds within the
+  eight-input limit», aunque tenía saldo.
+- **Por qué:** la wallet reserva las notas antes de subir el pago y, si la
+  respuesta se pierde, las deja reservadas hasta la altura de vencimiento
+  (`stark_wallet.rs`, «Held before it leaves»). Está bien que no las libere a
+  ciegas (el pago pudo haber llegado), pero el mensaje habla de «fondos
+  maduros» y no del pago pendiente.
+- **Propuesta:** decir qué pago reserva las notas y hasta qué altura; si el
+  nodo confirma que el txid está pendiente o minado, darlo por enviado.
+
+### 3.7 Los pagos tardan en llegar a los otros nodos: 0,74 MB cada uno — **MEDIR**
+
+- **Qué pasó:** en la ráfaga 2 el VPS tuvo 4 pagos cuando el nodo local ya
+  tenía 9, y 10 recién a los 17,5 s. El bloque 22.952 lo minó un nodo que solo
+  tenía 1 de los 11, y los otros 10 esperaron un bloque más.
+- **Por qué (probable):** cada pago lleva una prueba STARK de ~0,74 MB. En
+  cada ciclo con un par, el nodo le empuja **de a uno y completos** los pagos
+  que todavía no le mandó
+  ([stark_node.rs](../src/quantic/stark_node.rs), `push_mempool`, línea
+  ~719), desde la conexión de la PC: 11 pagos a 2 o 3 pares son 15 a 25 MB de
+  subida. El empuje **no pregunta antes qué pagos ya tiene el par**, aunque
+  esa lista existe (`client.mempool_ids()`, la usa `pull_mempool` para el
+  camino inverso): si el par ya lo recibió de otro, se suben igual 0,74 MB
+  para que conteste «already in mempool».
+- **Y del otro lado:** cada sesión con un par corre su ciclo cada 5 s
+  (`stark_node.rs` ~968) y en cada ciclo **trae como máximo 4 pagos** del par
+  (`MEMPOOL_PULL_BATCH = 4`, línea ~624). Un nodo detrás de NAT (como el de
+  ZSilent, donde mina XMRig) solo recibe por ese camino: 11 pagos le llevan
+  ~15 s, y un pago recién llegado espera hasta 5 s al próximo ciclo. Encaja
+  con el bloque 22.952 (minado con 1 de 11).
+- **Propuesta (sin consenso):**
+  1. en `push_mempool`, cuando el par ofrece mempool (`remote.mempool`),
+     pedir primero sus ids y no empujar los que ya tiene (y reusar esa lista
+     en `pull_mempool`, que hoy la pide aparte);
+  2. despertar el ciclo cuando entra un pago nuevo al mempool local, como ya
+     se hace con `asked.changed()`, en vez de esperar los 5 s;
+  3. en `pull_mempool`, seguir trayendo mientras haya pagos que falten y
+     quede tiempo en el ciclo, en vez de cortar en 4.
+  La agregación de pruebas sigue para después de la mainnet (memoria
+  `project_peso_prueba_stark`).
+- **Para medir:** con el registro de la próxima ráfaga, cuándo ve cada pago
+  el VPS 1, el VPS 2 y el nodo de ZSilent.
+- **Efecto para la mainnet:** un minero en una conexión casera puede minar
+  bloques casi vacíos en una ráfaga. Las comisiones se pierden para él, la
+  red no corre riesgo.
+
+## 4. Cómo repetir la prueba
+
+```sh
+# 1. Nodo de prueba (con ZSilent cerrado, copiar antes su base; ver el script)
+ZOKA_CARGA_DIR=/c/zoka-carga scripts/prueba-carga/nodo-prueba.sh   # en segundo plano
+
+# 2. Billeteras y dirección de la fuente
+ZOKA_CARGA_DIR=C:/zoka-carga python -I scripts/prueba-carga/carga.py crear 32
+#    → mandar 10 ZKA de prueba a la dirección que imprime (faucet o ZSilent)
+
+# 3. Fondeo en árbol (cada ronda espera su bloque)
+for r in 1 2 3 4 5; do python -I scripts/prueba-carga/carga.py arbol $r; done
+
+# 4. Ráfagas
+python -I scripts/prueba-carga/carga.py rafaga 0.01 4    # 32 pagos, 4 a la vez
+python -I scripts/prueba-carga/carga.py rafaga 0.01 32   # 32 a la vez (hoy: 27 rechazados, 3.1)
+```
+
+Al terminar: apagar el nodo de prueba (su proceso `zoka.exe`, no el de
+ZSilent). Las billeteras de prueba y sus frases quedan en `ZOKA_CARGA_DIR`;
+son de prueba, no van al repo.
+
+Después de arreglar 3.1 y 3.2, la prueba que dice si quedó bien es la
+**ráfaga de 32 a la vez**: tienen que entrar las 32 al mempool y salir en dos
+bloques de 16 (con bloques de 2 minutos, o sea con el minero de la PC
+apagado).

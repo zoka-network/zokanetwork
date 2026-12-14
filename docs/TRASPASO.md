@@ -4,6 +4,43 @@ Registro vivo para que otro agente (Codex, Claude) siga donde quedó este. Cada
 paso se marca al terminarlo, con su commit; lo que queda a medias dice en qué
 punto exacto está. Lo histórico está en [HOJA-DE-RUTA-CLAUDE.md](../HOJA-DE-RUTA-CLAUDE.md).
 
+## En curso al 13/12/2026: corregir saturación de la API y repetir carga
+
+Codex retoma por pedido del usuario. **La prioridad vigente es la red y el
+mempool**, no volver a publicar la 5.1.6. Rama `prueba-carga-1312`, sobre
+`85c33168`. Informe de Claude:
+[PRUEBA-CARGA-2026-12-13.md](PRUEBA-CARGA-2026-12-13.md).
+
+Hallazgos comprobados en los registros: ráfaga de 32 a la vez, 5 aceptados;
+ráfaga de 32 con paralelismo 4, 13 aceptados. Todos los aceptados se minaron.
+Hubo 503 también en `/status`, conexiones cortadas durante la subida y
+reservas de entradas tras respuestas inciertas. No liberar reservas a
+ciegas: una transacción puede haber llegado aunque se pierda su respuesta.
+
+Hecho por Codex (sin commit; Claude retomó a las 21 h cuando a Codex se le
+acabó el cupo): admisión separada (`LocalGate`: 4 permisos para lecturas
+livianas, cola de 64 con espera de 20 s para lo pesado), reenvío idempotente
+de `POST /transactions` (`already_known`), `submit_payment` con reintentos y
+consulta del txid en la wallet y el RPC, mensajes «node is busy», pruebas de
+regresión nuevas en `stark_api` y `stark_wallet`. El detalle y el estado de
+cada punto están en la sección 3 del informe.
+
+Commits: `6b7f56bc` (lo de Codex más dos pruebas corregidas por Claude) y
+`9f4f5ff8` (reenvío entre pares, punto 3.7). Las pruebas de `stark_api`,
+`stark_wallet` y `stark_node` pasan (48 OK) **solo con `--features
+quantic-pq`**: sin la feature el filtro deja 0 pruebas y parece que anduvo.
+El `zoka.exe` 5.3.0 que había en `target/release` quedó copiado en
+`target/carga-2026-12-13/zoka-5.3.0-antes.exe` (sha256 `cf015918…`).
+
+Pendiente, en este orden: (1) compilar `zoka.exe`, reiniciar el nodo de
+prueba con él y repetir la ráfaga de 32 a la vez: tienen que entrar las 32;
+(2) punto 2 de 3.7 (despertar el ciclo con cada pago nuevo); (3) 3.3 y 3.4.
+Nada se publica sin OK. El pedido actual autoriza repetir la batería; no
+usar billeteras personales.
+Evidencia original copiada a `target/carga-2026-12-13/antes/` sin claves.
+El nodo de prueba usa 9195 y una identidad propia; ZSilent usa 9140.
+La publicación de versiones y los despliegues siguen requiriendo OK aparte.
+
 ## 7/12/2026: checkpoints por bloque, publicado y activo
 
 El usuario pidió retomar a Claude, revisar omisiones y completar el trabajo.
