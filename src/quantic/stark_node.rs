@@ -707,7 +707,7 @@ async fn relay_mempool(
     }
     // What the peer already holds is neither uploaded (~0.75 MB each) nor
     // fetched: the same list serves the push and the pull.
-    let held = if remote.mempool {
+    let mut held = if remote.mempool {
         match client.mempool_ids().await {
             Ok(held) => Some(held),
             Err(reason) if rejected(&reason) => None,
@@ -716,11 +716,11 @@ async fn relay_mempool(
     } else {
         None
     };
-    let more = push_mempool(client, state, relay, &local.hash, held.as_deref()).await?;
+    let pushed = push_mempool(client, state, relay, &local.hash, &mut held).await?;
     if let Some(held) = held {
         pull_mempool(client, state, &mut relay.refused, held).await?;
     }
-    Ok(more)
+    Ok(pushed.more)
 }
 
 /// Payments in the peer's mempool that this node lacks, a few per cycle.
@@ -785,18 +785,27 @@ fn note_held(
     }
 }
 
+/// What one round of [`push_mempool`] did.
+struct Pushed {
+    /// Some payments were left for another round.
+    more: bool,
+    /// Payments uploaded, ~0.75 MB each (what the tests check).
+    #[cfg_attr(not(test), allow(dead_code))]
+    uploaded: usize,
+}
+
 /// Our mempool to a peer whose tip agrees with ours (`tip`), except what
 /// `held` (the peer's own mempool, when it lists it) already has, at most
 /// [`MEMPOOL_PUSH_BATCH`] per round. All of it, not only the next block's:
 /// a payment past the first 16 txids reached a peer only when that peer
-/// dialed back for it. Returns whether some were left for another round.
+/// dialed back for it. `held` ends as the peer's latest list.
 async fn push_mempool(
     client: &mut Client,
     state: &NodeState,
     relay: &mut TxRelay,
     tip: &str,
-    held: Option<&[[u8; 32]]>,
-) -> Result<bool, String> {
+    held: &mut Option<Vec<[u8; 32]>>,
+) -> Result<Pushed, String> {
     let current: BTreeSet<[u8; 32]> = state
         .mempool
         .lock()
@@ -804,8 +813,34 @@ async fn push_mempool(
         .txids(usize::MAX)
         .into_iter()
         .collect();
-    let unsent = relay.unsent(&current, held, tip);
+    let mut unsent = relay.unsent(&current, held.as_deref(), tip);
+    let more = unsent.len() > MEMPOOL_PUSH_BATCH;
+    // The sessions to every peer upload from the same link at once (load
+    // test 13/12: a home link, ~0.8 MB/s per seed). Each starts at its own
+    // place in the list, so what one seed gets first it can pass to the
+    // others over its own link, and the list read below skips it here.
+    if unsent.len() > 1 {
+        let start = rand::random::<usize>() % unsent.len();
+        unsent.rotate_left(start);
+    }
+    let mut uploaded = 0;
     for id in unsent.iter().take(MEMPOOL_PUSH_BATCH) {
+        // The peer's list again before each upload: 32 bytes a payment
+        // against ~0.75 MB, and the peer answers it without a crypto worker.
+        if held.is_some() {
+            match client.mempool_ids().await {
+                Ok(now) => {
+                    let has = now.contains(id);
+                    *held = Some(now);
+                    if has {
+                        relay.sent.insert(*id);
+                        continue;
+                    }
+                }
+                Err(reason) if rejected(&reason) => {}
+                Err(reason) => return Err(reason),
+            }
+        }
         // Copied one at a time: a whole mempool is tens of MB per session.
         let transaction = state
             .mempool
@@ -817,6 +852,7 @@ async fn push_mempool(
         let Some(transaction) = transaction else {
             continue;
         };
+        uploaded += 1;
         match client.submit_tx(&transaction).await {
             Ok(_) => {
                 relay.sent.insert(*id);
@@ -834,7 +870,7 @@ async fn push_mempool(
             Err(reason) => return Err(reason),
         }
     }
-    Ok(unsent.len() > MEMPOOL_PUSH_BATCH)
+    Ok(Pushed { more, uploaded })
 }
 
 /// What one outbound session did with the address directory.
@@ -2770,6 +2806,111 @@ mod tests {
         let mut sent: BTreeSet<[u8; 32]> = [c, gone].into();
         note_held(&mut sent, &current, None);
         assert_eq!(sent, [c].into());
+    }
+
+    /// A payment the peer got from another node since the round began is not
+    /// uploaded to it: its list is read again before each upload (load test
+    /// 14/12: the home link sent every payment to every seed, though the
+    /// seeds pass them on to each other).
+    #[tokio::test]
+    async fn a_payment_the_peer_got_meanwhile_is_not_uploaded() {
+        use stark::protocol::{
+            ledger::{ATOMS, PREMINE},
+            model::Input,
+            transaction::{transfer, Payment},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ours = new_state(dir.path().join("ours"), None).await.unwrap();
+        let seed = new_state(dir.path().join("seed"), None).await.unwrap();
+        let alice = Account::from_seed(&[91; 32], 3, 0).unwrap();
+        let bob = Account::from_seed(&[92; 32], 3, 0).unwrap().address();
+        let (genesis, _) = mine_once(&seed, alice.address()).await.unwrap();
+        let shared = genesis.clone();
+        with_state(&ours, move |state| import_mined_locked(state, &shared))
+            .await
+            .unwrap();
+        let payment = with_state(&seed, move |state| {
+            let ledger = stark::full_ledger(&state.storage, state.profile, &tip(state)?)?;
+            let reward = stark::decode(&genesis)?.remove(0);
+            let (note, _) = alice
+                .receive(reward.statement.commitments[0], &reward.envelopes[0])
+                .map_err(err)?;
+            let payment = transfer(
+                &alice,
+                ledger.tree.root(),
+                vec![Input {
+                    key: alice.spend.clone(),
+                    note,
+                    path: ledger.tree.path(0).map_err(err)?,
+                }],
+                vec![
+                    Payment::new(bob, ATOMS),
+                    Payment::new(alice.address(), PREMINE - ATOMS - 200),
+                ],
+                200,
+                zoka_pq_pool::ledger::proof_version_for(3, ledger.height + 1),
+            )
+            .map_err(err)?;
+            state
+                .mempool
+                .lock()
+                .map_err(|_| "mempool poisoned")?
+                .insert(&ledger, payment.clone())?;
+            Ok(payment)
+        })
+        .await
+        .unwrap();
+        let id = payment.txid();
+        with_state(&ours, move |state| {
+            let ledger = stark::full_ledger(&state.storage, state.profile, &tip(state)?)?;
+            state
+                .mempool
+                .lock()
+                .map_err(|_| "mempool poisoned")?
+                .insert(&ledger, payment)
+        })
+        .await
+        .unwrap();
+
+        let server = stark_net::serve(
+            seed.clone(),
+            ServerIdentity::from_seed(&[93; 32]).unwrap(),
+            presets::Minimal,
+        )
+        .await
+        .unwrap();
+        let mut peer = server.descriptor.clone();
+        for mut socket in server.endpoint.bound_sockets() {
+            socket.set_ip(if socket.is_ipv4() {
+                std::net::Ipv4Addr::LOCALHOST.into()
+            } else {
+                std::net::Ipv6Addr::LOCALHOST.into()
+            });
+            peer.endpoint_addr = peer.endpoint_addr.with_ip_addr(socket);
+        }
+        let mut client = Client::connect(&peer, presets::Minimal).await.unwrap();
+        let local = head(&ours).await.unwrap();
+
+        // The list read when the round began said the peer lacked it.
+        let mut relay = TxRelay::default();
+        let mut held = Some(vec![]);
+        let pushed = push_mempool(&mut client, &ours, &mut relay, &local.hash, &mut held)
+            .await
+            .unwrap();
+        assert_eq!(pushed.uploaded, 0);
+        assert!(!pushed.more);
+        assert!(relay.sent.contains(&id));
+        assert_eq!(held, Some(vec![id]));
+
+        // A peer that lists nothing gets the upload, and says it has it.
+        let mut relay = TxRelay::default();
+        let pushed = push_mempool(&mut client, &ours, &mut relay, &local.hash, &mut None)
+            .await
+            .unwrap();
+        assert_eq!(pushed.uploaded, 1);
+        assert!(relay.sent.contains(&id));
+        client.close().await;
+        server.close().await;
     }
 
     /// Everything the peer lacks is offered, past the next block's 16, and

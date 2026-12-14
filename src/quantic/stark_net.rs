@@ -532,6 +532,14 @@ async fn serve_requests(
                     peer_request(&state, connection.remote_id(), tag, &body, &mut exchange);
                 return write_response(&mut send, response).await;
             }
+            if tag == MEMPOOL {
+                // 32 bytes a payment, read under the mempool's lock, and
+                // asked before every payment a peer uploads: it never waits
+                // for a crypto worker behind the proofs being checked.
+                let mut body = vec![0; len];
+                recv.read_exact(&mut body).await.map_err(err)?;
+                return write_response(&mut send, mempool_answer(&state)).await;
+            }
             if tag == GET_ADDRESS {
                 let mut digest = [0u8; 32];
                 recv.read_exact(&mut digest).await.map_err(err)?;
@@ -647,6 +655,16 @@ pub(crate) fn head(state: &NodeState) -> Result<Head, String> {
     })
 }
 
+/// The txids in this node's mempool, as `MEMPOOL` answers them.
+fn mempool_answer(state: &NodeState) -> Result<Vec<u8>, String> {
+    Ok(state
+        .mempool
+        .lock()
+        .map_err(|_| "STARK mempool lock poisoned")?
+        .txids(MAX_MEMPOOL_IDS)
+        .concat())
+}
+
 fn handle_request(state: &NodeState, tag: u8, body: &[u8]) -> Result<Vec<u8>, String> {
     let _gate = state.gate.lock().map_err(|_| "STARK state lock poisoned")?;
     match tag {
@@ -683,12 +701,7 @@ fn handle_request(state: &NodeState, tag: u8, body: &[u8]) -> Result<Vec<u8>, St
             state.admit(&ledger, tx)?;
             Ok(txid.to_vec())
         }
-        MEMPOOL => Ok(state
-            .mempool
-            .lock()
-            .map_err(|_| "STARK mempool lock poisoned")?
-            .txids(MAX_MEMPOOL_IDS)
-            .concat()),
+        MEMPOOL => mempool_answer(state),
         GET_TX => {
             let txid: [u8; 32] = body.try_into().map_err(|_| "STARK txid length")?;
             match state
