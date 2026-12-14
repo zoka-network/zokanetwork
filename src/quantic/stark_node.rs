@@ -620,8 +620,10 @@ struct TxRelay {
 }
 
 /// Payments fetched from a peer's mempool per cycle (each one carries a
-/// STARK proof of about 2 MB and is verified before it is kept).
-const MEMPOOL_PULL_BATCH: usize = 4;
+/// STARK proof, ~0.75 MB since proof v4, verified before it is kept). One
+/// full block: a miner behind NAT gets payments only by this pull, and with
+/// 4 per 5 s cycle it mined a block with 1 of 11 waiting (load test 13/12).
+const MEMPOOL_PULL_BATCH: usize = stark::protocol::ledger::MAX_BLOCK_TRANSACTIONS;
 
 async fn peer_cycle(
     client: &mut Client,
@@ -651,9 +653,20 @@ async fn peer_cycle_limited(
     if remote.hash != head(state).await?.hash {
         return Ok(());
     }
-    push_mempool(client, state, &mut relay.sent).await?;
-    if remote.mempool {
-        pull_mempool(client, state, &mut relay.refused).await?;
+    // What the peer already holds is neither uploaded (~0.75 MB each) nor
+    // fetched: the same list serves the push and the pull.
+    let held = if remote.mempool {
+        match client.mempool_ids().await {
+            Ok(held) => Some(held),
+            Err(reason) if rejected(&reason) => None,
+            Err(reason) => return Err(reason),
+        }
+    } else {
+        None
+    };
+    push_mempool(client, state, &mut relay.sent, held.as_deref()).await?;
+    if let Some(held) = held {
+        pull_mempool(client, state, &mut relay.refused, held).await?;
     }
     Ok(())
 }
@@ -669,12 +682,8 @@ async fn pull_mempool(
     client: &mut Client,
     state: &NodeState,
     refused: &mut BTreeSet<[u8; 32]>,
+    offered: Vec<[u8; 32]>,
 ) -> Result<(), String> {
-    let offered = match client.mempool_ids().await {
-        Ok(offered) => offered,
-        Err(reason) if rejected(&reason) => return Ok(()),
-        Err(reason) => return Err(reason),
-    };
     refused.retain(|id| offered.contains(id));
     let wanted: Vec<_> = {
         let pool = state.mempool.lock().map_err(|_| "mempool poisoned")?;
@@ -715,11 +724,26 @@ async fn pull_mempool(
     Ok(())
 }
 
-/// Our mempool to a peer whose tip agrees with ours.
+/// Keep in `sent` only what is still in our mempool, and count what the peer
+/// lists as held as sent: it never needs our upload.
+fn note_held(
+    sent: &mut BTreeSet<[u8; 32]>,
+    current: &BTreeSet<[u8; 32]>,
+    held: Option<&[[u8; 32]]>,
+) {
+    sent.retain(|id| current.contains(id));
+    if let Some(held) = held {
+        sent.extend(held.iter().filter(|id| current.contains(*id)));
+    }
+}
+
+/// Our mempool to a peer whose tip agrees with ours, except what `held` (the
+/// peer's own mempool, when it lists it) already has.
 async fn push_mempool(
     client: &mut Client,
     state: &NodeState,
     sent: &mut BTreeSet<[u8; 32]>,
+    held: Option<&[[u8; 32]]>,
 ) -> Result<(), String> {
     let transactions = with_state(state, |state| {
         Ok(state
@@ -730,7 +754,7 @@ async fn push_mempool(
     })
     .await?;
     let current: BTreeSet<_> = transactions.iter().map(Transaction::txid).collect();
-    sent.retain(|id| current.contains(id));
+    note_held(sent, &current, held);
     for transaction in transactions {
         let id = transaction.txid();
         if !sent.contains(&id) {
@@ -2647,6 +2671,21 @@ mod tests {
         assert_eq!(client.get_tx(&payment_id).await.unwrap().map(|t| t.txid()), None);
         client.close().await;
         server.close().await;
+    }
+
+    /// A payment the peer lists is never uploaded to it, and what left our
+    /// mempool leaves `sent` (load test 13/12: 0.75 MB per payment and peer).
+    #[test]
+    fn payments_the_peer_holds_count_as_sent() {
+        let (a, b, c, gone) = ([1; 32], [2; 32], [3; 32], [9; 32]);
+        let current: BTreeSet<[u8; 32]> = [a, b, c].into();
+        let mut sent: BTreeSet<[u8; 32]> = [a, gone].into();
+        note_held(&mut sent, &current, Some(&[b, [7; 32]]));
+        assert_eq!(sent, [a, b].into());
+        // An older peer lists nothing: only what was really sent stays.
+        let mut sent: BTreeSet<[u8; 32]> = [c, gone].into();
+        note_held(&mut sent, &current, None);
+        assert_eq!(sent, [c].into());
     }
 
     /// An older node's head has no `mempool`: the new requests stay unsent.
