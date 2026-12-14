@@ -99,7 +99,7 @@ pub enum QuanticBlockError {
     NotTheGenesis,
     #[error("block time {time} is not after the median {median} of the previous blocks")]
     TimeTooOld { time: u64, median: u64 },
-    #[error("block time {time} is more than two hours ahead of this node's clock")]
+    #[error("block time {time} is too far ahead of this node's clock")]
     TimeTooNew { time: u64 },
     #[error("missing Quantic state of ancestor {0}")]
     MissingAncestor(String),
@@ -485,8 +485,30 @@ pub fn import_embedded_genesis(storage: &RocksDbStorage, chain_id: &str) -> Resu
 
 /// Bloques cuya mediana de hora tiene que superar la de uno nuevo.
 pub const MEDIAN_TIME_SPAN: usize = 11;
-/// Cuánto adelante del reloj propio admite un nodo la hora de un bloque.
+/// Cuánto adelante del reloj propio admite un nodo la hora de un bloque en la
+/// testnet, como desde su lanzamiento.
 pub const MAX_FUTURE_SECS: u64 = 2 * 60 * 60;
+/// En la mainnet: 30 minutos, su vida media de la ASERT
+/// (`difficulty::MAINNET_HALFLIFE_SECS`). Un bloque fechado adelante abarata
+/// el siguiente 2^(adelanto/vida media) veces: con este límite, el doble como
+/// mucho (en la testnet, con 2 h y 1 h, cuatro veces). Un nodo con el reloj
+/// atrasado más que esto rechaza los bloques nuevos hasta que lo alcanza el
+/// reloj; no castiga al par.
+pub const MAINNET_MAX_FUTURE_SECS: u64 = 30 * 60;
+
+/// Cuánto puede adelantarse la hora de un bloque en cada red.
+pub fn max_future_secs(network: Network) -> u64 {
+    match network {
+        Network::Mainnet => MAINNET_MAX_FUTURE_SECS,
+        Network::Testnet | Network::Regtest => MAX_FUTURE_SECS,
+    }
+}
+
+/// [`max_future_secs`] de la red cuyas reglas sigue `chain_id`; el de la
+/// testnet si no es de Quantic.
+pub fn max_future_secs_for_chain(chain_id: &str) -> u64 {
+    difficulty_network(chain_id).map_or(MAX_FUTURE_SECS, max_future_secs)
+}
 
 /// La mediana de la hora de los últimos [`MEDIAN_TIME_SPAN`] bloques de la
 /// rama que termina en `parent` (incluido). 0 antes del génesis.
@@ -612,7 +634,12 @@ pub fn target_for_child_after(
     }
     let time_delta = parent.header.timestamp as i64 - anchor_time as i64;
     let height_delta = (parent.header.block_height - anchor_height) as i64;
-    Ok(difficulty::asert_target(&initial, time_delta, height_delta))
+    Ok(difficulty::asert_target(
+        &initial,
+        time_delta,
+        height_delta,
+        difficulty::halflife_secs(network),
+    ))
 }
 
 /// Lo mismo, en el formato compacto en que el nodo guarda la dificultad.
@@ -672,7 +699,7 @@ fn validate_block_with(
     let params = params.clone();
     validate_shape(candidate)?;
     // La hora: después de la mediana de los últimos bloques de la rama, y no
-    // más de dos horas adelante del reloj propio.
+    // más adelante del reloj propio que lo que admite la red.
     let median = median_time_past(storage, parent)?;
     if candidate.header.timestamp <= median {
         return Err(QuanticBlockError::TimeTooOld {
@@ -680,7 +707,7 @@ fn validate_block_with(
             median,
         });
     }
-    if candidate.header.timestamp > now_secs().saturating_add(MAX_FUTURE_SECS) {
+    if candidate.header.timestamp > now_secs().saturating_add(max_future_secs(params.network)) {
         return Err(QuanticBlockError::TimeTooNew {
             time: candidate.header.timestamp,
         });
