@@ -11,8 +11,10 @@
 //! - **ASERT** (el `aserti3-2d` de Bitcoin Cash): el objetivo de cada bloque
 //!   sale del génesis y del adelanto o atraso acumulado de la cadena,
 //!   `objetivo = objetivo_génesis · 2^((t_padre − t_génesis − 120 · (h_padre − h_génesis)) / τ)`,
-//!   con aritmética entera exacta. Con τ = 1 hora: si la red mina el doble de
-//!   rápido, en una hora la dificultad se duplica; si nadie mina, baja sola.
+//!   con aritmética entera exacta. τ es la vida media: 1 hora en la testnet y
+//!   30 minutos en la mainnet ([`halflife_secs`]). Con τ = 1 hora, si la red
+//!   mina el doble de rápido, en una hora la dificultad se duplica; si nadie
+//!   mina, baja sola.
 //! - **Trabajo** de un bloque = 2^256 / (objetivo + 1): la cadena que se elige
 //!   es la de más cómputo esperado.
 
@@ -22,9 +24,17 @@ use crate::economics;
 
 /// Tiempo de bloque buscado, el mismo de Zenith.
 pub const IDEAL_BLOCK_SECS: i64 = economics::TARGET_BLOCK_TIME_SECS as i64;
-/// Vida media del ajuste: cuánto atraso o adelanto acumulado duplica o divide
-/// a la mitad la dificultad.
-pub const HALFLIFE_SECS: i64 = 3600;
+/// Vida media del ajuste en la testnet, la de su lanzamiento: cuánto atraso o
+/// adelanto acumulado duplica o divide a la mitad la dificultad.
+pub const TESTNET_HALFLIFE_SECS: i64 = 3600;
+/// La de la mainnet: 30 minutos (15 bloques). Con la de 1 hora, la prueba de
+/// carga del 13/12 vio horas de bloques cada pocos segundos cuando entró un
+/// minero grande, y horas de bloques lentos cuando se fue. Con 30 minutos los
+/// bloques de más y la vuelta a los 120 s se reducen a la mitad, y en estado
+/// estable el intervalo es el mismo (docs/PRUEBA-CARGA-2026-12-13.md, 3.3).
+/// Va con un límite de hora futura de 30 minutos (`MAINNET_MAX_FUTURE_SECS`):
+/// un bloque fechado adelante abarata el siguiente 2^(adelanto/τ) veces.
+pub const MAINNET_HALFLIFE_SECS: i64 = 1800;
 /// Dificultad mínima de las redes públicas: 12 bits, el piso de Zenith.
 pub const MIN_DIFFICULTY_BITS: u32 = 12;
 /// Dificultad del génesis y de los primeros bloques de la testnet. La PC sola
@@ -33,6 +43,14 @@ pub const TESTNET_INITIAL_DIFFICULTY_BITS: u32 = 14;
 /// La de la mainnet: un poco por encima, porque arranca con más mineros que la
 /// PC sola. Si es poca, ASERT la sube en horas; si es mucha, la baja.
 pub const MAINNET_INITIAL_DIFFICULTY_BITS: u32 = 16;
+
+/// La vida media de la ASERT de cada red. Regtest tiene dificultad fija.
+pub fn halflife_secs(network: zoka_quantic::Network) -> i64 {
+    match network {
+        zoka_quantic::Network::Mainnet => MAINNET_HALFLIFE_SECS,
+        zoka_quantic::Network::Testnet | zoka_quantic::Network::Regtest => TESTNET_HALFLIFE_SECS,
+    }
+}
 
 /// La dificultad del génesis y de sus primeros hijos en cada red pública.
 pub fn initial_difficulty_bits(network: zoka_quantic::Network) -> u32 {
@@ -126,13 +144,19 @@ pub fn work_for_target(target: &BigUint) -> u128 {
 }
 
 /// El objetivo de un bloque cuyo padre está `height_delta` bloques después del
-/// génesis y tiene `time_delta` segundos más que él. `aserti3-2d` de Bitcoin
-/// Cash, con el génesis como ancla.
-pub fn asert_target(anchor_target: &BigUint, time_delta: i64, height_delta: i64) -> BigUint {
+/// ancla y tiene `time_delta` segundos más que ella, con vida media
+/// `halflife_secs` ([`halflife_secs`] de la red). `aserti3-2d` de Bitcoin
+/// Cash.
+pub fn asert_target(
+    anchor_target: &BigUint,
+    time_delta: i64,
+    height_delta: i64,
+    halflife_secs: i64,
+) -> BigUint {
     // Exponente en punto fijo 16.16.
     let exponent: i128 =
         ((i128::from(time_delta) - i128::from(IDEAL_BLOCK_SECS) * i128::from(height_delta)) * 65_536)
-            / i128::from(HALFLIFE_SECS);
+            / i128::from(halflife_secs);
     let shifts = exponent >> 16;
     let fraction = (exponent - (shifts << 16)) as u128;
     debug_assert!(fraction < 65_536);
@@ -224,24 +248,42 @@ mod tests {
     #[test]
     fn asert_keeps_the_target_on_schedule_and_moves_it_otherwise() {
         let anchor = target_for_bits(16);
-        // En horario: el mismo objetivo.
-        assert_eq!(asert_target(&anchor, 120 * 100, 100), anchor);
-        // Una vida media de adelanto: el doble de difícil (la mitad del objetivo).
-        let ahead = asert_target(&anchor, 120 * 100 - HALFLIFE_SECS, 100);
-        let half = &anchor >> 1usize;
-        assert!(ahead <= &half + 1u32 && ahead >= &half - (&half >> 16usize));
-        // Una vida media de atraso: la mitad de difícil.
-        let behind = asert_target(&anchor, 120 * 100 + HALFLIFE_SECS, 100);
-        let double = &anchor << 1usize;
-        assert!(behind <= &double + 2u32 && behind >= &double - (&double >> 16usize));
-        // Muy atrasada (nadie mina hace días): el piso de 12 bits, no más fácil.
-        assert_eq!(asert_target(&anchor, 86_400 * 3, 1), max_target());
-        // Monótono: más adelanto, objetivo menor.
-        let mut previous = asert_target(&anchor, 0, 1);
-        for seconds in (0..7200).step_by(97) {
-            let next = asert_target(&anchor, -seconds, 1);
-            assert!(next <= previous);
-            previous = next;
+        for halflife in [TESTNET_HALFLIFE_SECS, MAINNET_HALFLIFE_SECS] {
+            let asert = |time: i64, height: i64| asert_target(&anchor, time, height, halflife);
+            // En horario: el mismo objetivo.
+            assert_eq!(asert(120 * 100, 100), anchor);
+            // Una vida media de adelanto: el doble de difícil (la mitad del objetivo).
+            let ahead = asert(120 * 100 - halflife, 100);
+            let half = &anchor >> 1usize;
+            assert!(ahead <= &half + 1u32 && ahead >= &half - (&half >> 16usize));
+            // Una vida media de atraso: la mitad de difícil.
+            let behind = asert(120 * 100 + halflife, 100);
+            let double = &anchor << 1usize;
+            assert!(behind <= &double + 2u32 && behind >= &double - (&double >> 16usize));
+            // Muy atrasada (nadie mina hace días): el piso de 12 bits, no más fácil.
+            assert_eq!(asert(86_400 * 3, 1), max_target());
+            // Monótono: más adelanto, objetivo menor.
+            let mut previous = asert(0, 1);
+            for seconds in (0..7200).step_by(97) {
+                let next = asert(-seconds, 1);
+                assert!(next <= previous);
+                previous = next;
+            }
         }
+    }
+
+    /// La testnet sigue con la vida media de 1 hora con que se lanzó; la
+    /// mainnet usa 30 minutos: el mismo adelanto la endurece el doble de
+    /// rápido, y una hora de adelanto en la mainnet son dos vidas medias.
+    #[test]
+    fn each_network_has_its_half_life() {
+        use zoka_quantic::Network;
+        assert_eq!(halflife_secs(Network::Testnet), 3600);
+        assert_eq!(halflife_secs(Network::Mainnet), 1800);
+        let anchor = target_for_bits(16);
+        let hour_ahead =
+            |network| asert_target(&anchor, 120 * 100 - 3600, 100, halflife_secs(network));
+        assert_eq!(hour_ahead(Network::Testnet), &anchor >> 1usize);
+        assert_eq!(hour_ahead(Network::Mainnet), &anchor >> 2usize);
     }
 }

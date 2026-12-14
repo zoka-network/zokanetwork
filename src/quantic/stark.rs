@@ -472,7 +472,8 @@ pub fn validate(
     }
     let median = super::median_time_past(storage, parent).map_err(err)?;
     if block.header.timestamp <= median
-        || block.header.timestamp > super::now_secs().saturating_add(super::MAX_FUTURE_SECS)
+        || block.header.timestamp
+            > super::now_secs().saturating_add(super::max_future_secs_for_chain(profile.chain_id))
     {
         return Err("STARK block timestamp".into());
     }
@@ -599,9 +600,10 @@ pub fn template_paying(
             .saturating_add(1),
     );
     // Before the opening there is nothing to mine after the genesis: a block
-    // dated at the opening is valid only within the 2 h a clock may lead.
+    // dated at the opening is valid only within the 30 min a mainnet block
+    // may lead the clock (`super::MAINNET_MAX_FUTURE_SECS`).
     if let Some(opening) = profile.opening_time().filter(|_| height > 1) {
-        if timestamp.saturating_add(super::MAX_FUTURE_SECS) < opening {
+        if timestamp.saturating_add(super::max_future_secs_for_chain(profile.chain_id)) < opening {
             return Err(format!(
                 "mining paused: the {} opens at {opening} (Unix time)",
                 profile.name
@@ -1101,9 +1103,12 @@ mod tests {
     /// its child the target is the starting one, whatever the clock says.
     #[test]
     fn the_mainnet_difficulty_starts_at_block_2() {
-        use super::super::difficulty::{asert_target, initial_difficulty_bits, target_for_bits};
+        use super::super::difficulty::{
+            asert_target, halflife_secs, initial_difficulty_bits, target_for_bits,
+        };
         use zoka_quantic::Network;
         let mainnet = Profile::MAINNET.chain_id;
+        let halflife = halflife_secs(Network::Mainnet);
         assert_eq!(super::super::asert_anchor_height(Network::Mainnet), 2);
         assert_eq!(super::super::asert_anchor_height(Network::Testnet), 1);
         let initial = target_for_bits(initial_difficulty_bits(Network::Mainnet));
@@ -1124,7 +1129,10 @@ mod tests {
         // Block 3, three days after the genesis: still the starting target
         // (anchored on the testnet's rule it would be the easiest one).
         assert_eq!(target(&at(2, launch), launch), initial);
-        assert_eq!(asert_target(&initial, launch as i64 - genesis_time as i64, 1), super::super::difficulty::max_target());
+        assert_eq!(
+            asert_target(&initial, launch as i64 - genesis_time as i64, 1, halflife),
+            super::super::difficulty::max_target()
+        );
         // From there on, ASERT from block 2: on schedule it stays, ahead of
         // it the target falls (harder), behind it the target rises (easier).
         assert_eq!(target(&at(12, launch + 1_200), launch), initial);
@@ -1132,7 +1140,13 @@ mod tests {
         assert!(target(&at(12, launch + 7_200), launch) > initial);
         assert_eq!(
             target(&at(12, launch + 600), launch),
-            asert_target(&initial, 600, 10)
+            asert_target(&initial, 600, 10, halflife)
+        );
+        // The mainnet's half-life is 30 minutes: half an hour ahead of
+        // schedule doubles the difficulty.
+        assert_eq!(
+            target(&at(12, launch + 1_200 - 1_800), launch),
+            &initial >> 1usize
         );
     }
 
@@ -1162,8 +1176,10 @@ mod tests {
         let validated = validate(&db, mainnet, &genesis, &parent).unwrap();
         store(&db, &genesis, &validated).unwrap();
 
-        // Until 2 h before the opening there is no block 2 to mine...
-        let max_future = super::super::MAX_FUTURE_SECS;
+        // Until 30 min before the opening (the most a mainnet block may lead
+        // the clock) there is no block 2 to mine...
+        let max_future = super::super::max_future_secs_for_chain(mainnet.chain_id);
+        assert_eq!(max_future, 30 * 60);
         let paused = template(&db, mainnet, &genesis, &miner.address(), vec![], opening - max_future - 1)
             .unwrap_err();
         assert!(paused.contains("mining paused"), "{paused}");
@@ -1220,6 +1236,70 @@ mod tests {
         validate(&db, mainnet, &block3, &block2).unwrap();
     }
 
+    /// A mainnet block may lead the validating node's clock by 30 minutes,
+    /// its ASERT half-life: dated further ahead it would make its child more
+    /// than twice as cheap. The testnet keeps the 2 h it launched with.
+    #[test]
+    fn a_mainnet_block_leads_the_clock_by_30_minutes_at_most() {
+        use super::super::{max_future_secs_for_chain, now_secs};
+        assert_eq!(
+            max_future_secs_for_chain(Profile::MAINNET.chain_id),
+            30 * 60
+        );
+        assert_eq!(
+            max_future_secs_for_chain(Profile::TESTNET.chain_id),
+            2 * 60 * 60
+        );
+        let mainnet = Profile {
+            genesis: None,
+            opening: None,
+            ..Profile::MAINNET
+        };
+        let testnet = Profile {
+            genesis: None,
+            ..Profile::TESTNET
+        };
+        for (profile, limit) in [(mainnet, 30 * 60), (testnet, 2 * 60 * 60)] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = RocksDbStorage::new(dir.path()).unwrap();
+            let miner = Account::from_seed(&[9; 32], profile.network, 0).unwrap();
+            let parent = profile.genesis_parent();
+            let genesis = template(
+                &db,
+                profile,
+                &parent,
+                &miner.address(),
+                vec![],
+                1_700_000_000,
+            )
+            .unwrap();
+            let validated = validate(&db, profile, &genesis, &parent).unwrap();
+            store(&db, &genesis, &validated).unwrap();
+            // A minute of margin either way, for the clock moving meanwhile.
+            let within = template(
+                &db,
+                profile,
+                &genesis,
+                &miner.address(),
+                vec![],
+                now_secs() + limit - 60,
+            )
+            .unwrap();
+            validate(&db, profile, &within, &genesis).unwrap();
+            let ahead = template(
+                &db,
+                profile,
+                &genesis,
+                &miner.address(),
+                vec![],
+                now_secs() + limit + 60,
+            )
+            .unwrap();
+            let refused = validate(&db, profile, &ahead, &genesis).err().unwrap();
+            assert!(refused.contains("timestamp"), "{} {refused}", profile.name);
+        }
+    }
+
     /// The opening is fixed with the genesis, never one without the other.
     /// Before the genesis a rehearsal sets it with a variable that a
     /// launched mainnet ignores, and the other chains have none.
@@ -1263,7 +1343,7 @@ mod tests {
             if height < 1 {
                 initial.clone()
             } else {
-                asert_target(&initial, timestamp as i64 - genesis_time as i64, (height - 1) as i64)
+                asert_target(&initial, timestamp as i64 - genesis_time as i64, (height - 1) as i64, 3600)
             }
         };
         for (height, timestamp) in [
