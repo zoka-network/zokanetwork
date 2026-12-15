@@ -75,6 +75,8 @@ fijan el día L. Lo que cambió para ella y no toca a la testnet:
 | Linux 5.4.0 (Debian 11 aislado en WSL) | compilado en 14 min desde `39857624`; pide glibc 2.30; sincronizó 1.288 bloques en 4 min, y su bloque 1.000 tiene el hash de ZokaScan (`ab6d6d0f…`) |
 | Firmas | las dos listas de sumas, firmadas con la clave `61c2afa5…`, verifican |
 | Prueba de carga (ráfaga 6, mismo código de reenvío) | 32 de 32 pagos a la vez; el VPS tuvo los 32 a los 11,7 s del nodo de la casa (25,9 s con la 5.3.1) |
+| Prueba de carga (ráfaga 7, ya publicada y con las semillas en la 5.4.0) | 32 de 32; el VPS tuvo los 32 a los 18,7 s del nodo de la casa, con la CPU más cargada. Con las dos medidas, las releases dicen «entre 12 y 19 s, contra 26 s» |
+| API pública con las semillas en la 5.4.0 | 20 páginas de `/scan2` pedidas a la vez: las 20 con 200, en 4,3 s |
 
 El binario de Windows sale de `34cf9ba9` y el de Linux de `39857624`. Entre
 los dos solo cambia el código de esa prueba, que no entra en el binario.
@@ -105,3 +107,17 @@ los dos solo cambia el código de esa prueba, que no entra en el binario.
 5. El nodo de Bitnex, a `bin-5.4.0`.
 6. Aviso de Discord.
 7. Ráfaga 7 de la prueba de carga, con las semillas en la 5.4.0.
+
+## Publicada (15/12)
+
+- `main` `cb4d77ad` y la etiqueta `v5.4.0` en GitHub y GitLab. Release
+  Latest a las 10:16; la 5.3.1 lleva la nota «Superseded». Las sumas bajadas
+  de la release verifican con la firma.
+- Los dos VPS en la 5.4.0 desde las 10:18, de vuelta como autoridad; la
+  anterior quedó en `/usr/local/bin/zoka-5.3.1`.
+- ZSilent 5.4.0 publicada (zsilent-core `main` `52ada4d`, Latest).
+- zoka.network `9c0c5d7`: descargas en la 5.4.0 (bundle `index-BqOYpDrE.js`).
+- Bitnex `ca92b7e`: su nodo en `bin-5.4.0`, el `zoka.exe` sacado del zip
+  firmado de la release.
+- Aviso de Discord enviado (`release-540`).
+- La PC sigue con ZSilent 5.3.1 hasta verificar el bloque 25.000.
