@@ -72,3 +72,36 @@ el 24.178):
 | Pruebas completas del nodo (`cargo test --release --features randomx,quantic-pq`) | biblioteca: 1.162 aprobadas, 10 ignoradas; binario: 105; fuzz del nodo: 5; las demás, 5. Ninguna falla |
 | Pruebas nuevas | el formato de ida y vuelta, cuerpos corruptos, la conversión en los dos sentidos, el mempool tras un reinicio, `/status`, `/mining`, la plantilla y la admisión sin el cuerpo de la punta, y la conversión con el nodo andando |
 | La 5.4.0 sobre la base devuelta a JSON | arrancó y dio los mismos bloques |
+| ZSilent 5.4.1 contra este nodo (`gradlew test --rerun`) | 114 pruebas sin fallas, con las de punta a punta del nodo y la billetera y la de Tor (43 s) |
+| Binario de Linux (Debian 11, glibc 2.30) desde cero contra la testnet | 1.991 bloques en 5 min (la 5.4.0 hizo 1.288 en 4 min); el hash del bloque 1000 es igual al de la red |
+
+## Archivos
+
+| Archivo | SHA-256 |
+| --- | --- |
+| `zoka.exe` (Windows, dentro del zip y del MSI de ZSilent 5.4.1) | `514e507958593148e1f6a7298906e3dedcd03dc34d25655da13927a208db10d1` |
+| `zokahd.exe` | `a61e6c690488ea9a25f99f1bd808caf87aa422dc9aea3c4db6cbf0d0dea4d78f` |
+| `zoka-5.4.1-linux-x64` | `cd8ca9a52692f6cb782b974d6a989cc162777b6f70655d28ebc95b742f1e6123` |
+| `zoka-cli-miner-5.4.1-linux-x64.tar.gz` | `2657522f05454788440bedecb24bffebed05429cd46039204b87e672c8c96aee` |
+| `zoka-cli-miner-5.4.1-windows-x64.zip` | `450c39f34fb71bcb5656dc4e6a566562c7b4d2da92b170661d18f3f7cc521212` |
+
+`SHA256SUMS.txt` lleva la firma Ed25519 + ML-DSA-65 de la clave de releases
+`61c2afa5…63ed5c99`, verificada otra vez bajando la release publicada.
+
+## Publicada (15/12)
+
+- Etiqueta `v5.4.1` en `0ef99490`, en GitHub y GitLab; release Latest en
+  `zoka-network/zokanetwork`, con la 5.4.0 marcada como reemplazada.
+- **VPS:** primero el 1 y después el 2, con `vps-actualizar-binario.ps1`.
+  Los dos volvieron como autoridad a la par de la red. El VPS 1 convirtió
+  24.433 bloques en segundo plano: la base pasó de 2,2 GB a 904 MB y
+  `/mining` de 515 ms a 12 ms. El VPS 2 convirtió 24.444 y quedó en 831 MB. El binario anterior quedó en
+  `/usr/local/bin/zoka-5.4.0`. El script ahora pasa la base a JSON antes de
+  volver al binario viejo si la versión nueva no arranca como autoridad.
+- **ZSilent 5.4.1** publicada con este nodo (MSI `050b6e40…6561`).
+- **ZKAPriv 4.2.1** publicada el mismo día: hasta 10 páginas por paso lejos
+  de la punta. En el teléfono de prueba (SM-A135M, 32 bits), una billetera
+  nueva leyó los 24.339 bloques en 190 s, contra 284 s con una página por
+  paso como la 4.2.0.
+- **zoka.network** con las descargas nuevas y **Bitnex** con `bin-5.4.1`.
+- **Discord:** aviso `release-541` enviado en inglés y castellano.
