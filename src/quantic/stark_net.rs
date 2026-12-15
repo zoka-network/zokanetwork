@@ -642,13 +642,26 @@ fn tip(state: &NodeState) -> Result<Block, String> {
         .map_err(err)?
         .ok_or_else(|| "missing STARK tip".into())
 }
+/// Height and hash of the canonical tip, the ones `tip` gives, without
+/// reading the block: stored as JSON, a full block is ~26 MB, and every peer
+/// asks HEAD several times a second. Parsing it each time kept every idle
+/// node at ~40 % of a core while a 13 MB block was the tip (mainnet
+/// rehearsal, 15/12/2026). Both keys are written in one batch with the tip.
+pub(crate) fn tip_id(state: &NodeState) -> Result<(u64, String), String> {
+    let height = state.storage.get_chain_height().map_err(err)?;
+    if height == 0 {
+        let parent = state.profile.genesis_parent();
+        return Ok((parent.header.block_height, parent.header.hash));
+    }
+    Ok((height, state.storage.get_last_block_hash().map_err(err)?))
+}
 /// Caller holds the gate.
 pub(crate) fn head(state: &NodeState) -> Result<Head, String> {
-    let block = tip(state)?;
+    let (height, hash) = tip_id(state)?;
     Ok(Head {
         chain_id: state.profile.chain_id.into(),
-        height: block.header.block_height,
-        hash: block.header.hash,
+        height,
+        hash,
         checkpoint: state.latest_checkpoint()?.map(|cp| cp.height),
         mempool: true,
         partials: state.partials_digest()?,
@@ -737,15 +750,14 @@ fn handle_request(state: &NodeState, tag: u8, body: &[u8]) -> Result<Vec<u8>, St
 /// even when it has not yet accumulated more work than the current tip.
 fn import_block_locked(state: &NodeState, block: &Block) -> Result<bool, String> {
     use crate::state::chain::ChainError;
-    let previous = tip(state)?.header.hash;
+    let (_, previous) = tip_id(state)?;
     let fresh = match apply_block(&state.storage, state.profile.chain_id, block) {
         Ok(_) | Err(ChainError::SideBranchNotHeavier { .. }) => true,
         Err(ChainError::BlockAlreadyKnown(_)) => false,
         Err(error) => return Err(err(error)),
     };
-    let current = tip(state)?;
-    if current.header.hash != previous {
-        let ledger = stark::branch(&state.storage, state.profile, &current)?;
+    if tip_id(state)?.1 != previous {
+        let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
         state
             .mempool
             .lock()
@@ -1896,5 +1908,26 @@ mod tests {
         assert!(client.get_address(&short.digest).await.unwrap().is_some());
         client.close().await;
         server.close().await;
+    }
+
+    /// HEAD names the tip without reading its body: a full block is ~26 MB
+    /// of JSON and peers ask several times a second. Same height and hash as
+    /// the block itself, from the empty chain on, and still with the body
+    /// gone from storage.
+    #[tokio::test]
+    async fn head_names_the_tip_without_reading_its_body() {
+        let (node, _dir) = state();
+        let parent = Profile::REGTEST.genesis_parent();
+        let empty = with_state(&node, head).await.unwrap();
+        assert_eq!((empty.height, empty.hash), (0, parent.header.hash.clone()));
+        let genesis = mine_on(&node, parent, vec![], 1_700_000_000).await;
+        let second = mine_on(&node, genesis, vec![], 1_700_000_120).await;
+        let named = with_state(&node, head).await.unwrap();
+        assert_eq!((named.height, named.hash.clone()), (2, second.header.hash.clone()));
+        let block = with_state(&node, tip).await.unwrap();
+        assert_eq!((block.header.block_height, block.header.hash), (named.height, named.hash));
+        node.storage.delete_block_body(&second.header.hash).unwrap();
+        let bodiless = with_state(&node, head).await.unwrap();
+        assert_eq!((bodiless.height, bodiless.hash), (2, second.header.hash));
     }
 }

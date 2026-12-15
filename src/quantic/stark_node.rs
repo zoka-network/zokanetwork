@@ -314,23 +314,23 @@ async fn with_state<T: Send + 'static>(
 
 /// Caller holds the gate. Returns whether `block` became the canonical tip.
 pub(crate) fn import_mined_locked(state: &NodeState, block: &Block) -> Result<bool, String> {
-    let previous = tip(state)?;
+    let (_, previous) = stark_net::tip_id(state)?;
     match apply_block(&state.storage, state.profile.chain_id, block) {
         Ok(_)
         | Err(ChainError::SideBranchNotHeavier { .. })
         | Err(ChainError::BlockAlreadyKnown(_)) => {}
         Err(error) => return Err(err(error)),
     }
-    let current = tip(state)?;
-    if previous.header.hash != current.header.hash {
-        let ledger = stark::branch(&state.storage, state.profile, &current)?;
+    let (_, current) = stark_net::tip_id(state)?;
+    if previous != current {
+        let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
         state
             .mempool
             .lock()
             .map_err(|_| "mempool poisoned")?
             .revalidate(&ledger);
     }
-    Ok(current.header.hash == block.header.hash)
+    Ok(current == block.header.hash)
 }
 
 pub(crate) async fn mine_once(state: &NodeState, to: Address) -> Result<(Block, bool), String> {
