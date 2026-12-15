@@ -651,6 +651,21 @@ impl Hashable for Block {
     }
 }
 
+/// What reads only a block's header takes either the block or the header
+/// alone, which the node keeps apart (`RocksDbStorage::get_block_header`):
+/// a full Quantic block is ~12 MB, its header a few hundred bytes.
+impl AsRef<BlockHeader> for Block {
+    fn as_ref(&self) -> &BlockHeader {
+        &self.header
+    }
+}
+
+impl AsRef<BlockHeader> for BlockHeader {
+    fn as_ref(&self) -> &BlockHeader {
+        self
+    }
+}
+
 // ==================== Network Types ====================
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

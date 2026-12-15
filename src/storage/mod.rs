@@ -1,5 +1,5 @@
-use crate::types::{AccountState, Block, State, StorageError, Transaction};
-use rocksdb::{IteratorMode, Options, WriteBatch, WriteOptions, DB};
+use crate::types::{AccountState, Block, BlockHeader, State, StorageError, Transaction};
+use rocksdb::{DBCompressionType, IteratorMode, Options, WriteBatch, WriteOptions, DB};
 use std::collections::HashMap;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,166 @@ const PENDING_PRIVATE_TX_COUNT_KEY: &str = "mempool:private:count";
 /// an O(1) point lookup. This is the canonical double-spend guard consulted
 /// during block application.
 const SPENT_NULLIFIER_PREFIX: &str = "nullifier:spent:";
+/// Block bodies by hash, in either [`BlockFormat`].
+const BLOCK_PREFIX: &str = "block:";
+/// A block's header on its own, as JSON, next to its body: what the tip, the
+/// difficulty and the Stratum read, without the ~12 MB of a full block.
+const BLOCK_HEADER_PREFIX: &str = "block_header:";
+/// The first bytes of a block body stored in [`BlockFormat::Binary`]. A JSON
+/// body starts with `{`, so the first byte tells the two apart.
+const BINARY_BLOCK_MAGIC: &[u8; 4] = b"\0ZB1";
+/// Set once every stored body is binary, so later starts skip the pass that
+/// converts the bodies an older node left as JSON.
+const BLOCKS_FORMAT_KEY: &str = "storage:blocks-format";
+const BLOCKS_FORMAT_BINARY: &[u8] = b"binary-1";
+
+/// How a block body is stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockFormat {
+    /// Up to 5.4.0: the block's JSON, each Quantic transaction in hex. Twice
+    /// the bytes of the transactions, and parsing a full block (~24 MB) kept
+    /// a core busy for a fraction of a second each time it was read.
+    Json,
+    /// From 5.4.1: [`BINARY_BLOCK_MAGIC`], then the block without its Quantic
+    /// transactions as JSON (a `u32` length first), then the transactions as
+    /// raw bytes (a `u32` count, then a `u32` length and the bytes of each).
+    /// Lengths are little-endian. The header also goes apart, under
+    /// [`BLOCK_HEADER_PREFIX`].
+    Binary,
+}
+
+/// The stored form of `block` in `format`.
+pub fn encode_block_body(block: &Block, format: BlockFormat) -> Result<Vec<u8>, StorageError> {
+    let json = |block: &Block| {
+        serde_json::to_vec(block).map_err(|e| StorageError::SerializationError(e.to_string()))
+    };
+    if format == BlockFormat::Json {
+        return json(block);
+    }
+    // Every field but the Quantic transactions, which are left out of the
+    // JSON when empty. Built field by field so a new field of `Block` cannot
+    // be forgotten here.
+    let rest = json(&Block {
+        header: block.header.clone(),
+        transactions: block.transactions.clone(),
+        private_tx_hashes: block.private_tx_hashes.clone(),
+        private_tx_bodies: block.private_tx_bodies.clone(),
+        private_nullifiers: block.private_nullifiers.clone(),
+        private_fee_claims: block.private_fee_claims.clone(),
+        private_coinbase: block.private_coinbase.clone(),
+        quantic_transactions: Vec::new(),
+    })?;
+    let transactions: usize = block
+        .quantic_transactions
+        .iter()
+        .map(|tx| 4 + tx.len())
+        .sum();
+    let mut out = Vec::with_capacity(BINARY_BLOCK_MAGIC.len() + 8 + rest.len() + transactions);
+    out.extend_from_slice(BINARY_BLOCK_MAGIC);
+    push_length(&mut out, rest.len())?;
+    out.extend_from_slice(&rest);
+    push_length(&mut out, block.quantic_transactions.len())?;
+    for tx in &block.quantic_transactions {
+        push_length(&mut out, tx.len())?;
+        out.extend_from_slice(tx);
+    }
+    Ok(out)
+}
+
+fn push_length(out: &mut Vec<u8>, length: usize) -> Result<(), StorageError> {
+    let length = u32::try_from(length)
+        .map_err(|_| StorageError::SerializationError("block part over 4 GiB".into()))?;
+    out.extend_from_slice(&length.to_le_bytes());
+    Ok(())
+}
+
+/// The block a stored body holds, in either [`BlockFormat`].
+pub fn decode_block_body(bytes: &[u8]) -> Result<Block, StorageError> {
+    let Some(rest) = bytes.strip_prefix(BINARY_BLOCK_MAGIC.as_slice()) else {
+        return serde_json::from_slice(bytes)
+            .map_err(|e| StorageError::SerializationError(e.to_string()));
+    };
+    let mut reader = BodyReader(rest);
+    let length = reader.length()?;
+    let mut block: Block = serde_json::from_slice(reader.take(length)?)
+        .map_err(|e| StorageError::SerializationError(e.to_string()))?;
+    if !block.quantic_transactions.is_empty() {
+        return Err(corrupt_body("transactions in its JSON part"));
+    }
+    let count = reader.length()?;
+    // Each transaction takes at least its length: a corrupt count cannot
+    // reserve more than the bytes that are left.
+    if count > reader.0.len() / 4 {
+        return Err(corrupt_body("transaction count"));
+    }
+    let mut transactions = Vec::with_capacity(count);
+    for _ in 0..count {
+        let length = reader.length()?;
+        transactions.push(reader.take(length)?.to_vec());
+    }
+    if !reader.0.is_empty() {
+        return Err(corrupt_body("bytes after its last transaction"));
+    }
+    block.quantic_transactions = transactions;
+    Ok(block)
+}
+
+/// The format a stored body is in.
+fn body_format(bytes: &[u8]) -> BlockFormat {
+    if bytes.starts_with(BINARY_BLOCK_MAGIC) {
+        BlockFormat::Binary
+    } else {
+        BlockFormat::Json
+    }
+}
+
+fn corrupt_body(what: &str) -> StorageError {
+    StorageError::SerializationError(format!("corrupt stored block: {what}"))
+}
+
+struct BodyReader<'a>(&'a [u8]);
+
+impl<'a> BodyReader<'a> {
+    fn take(&mut self, length: usize) -> Result<&'a [u8], StorageError> {
+        if self.0.len() < length {
+            return Err(corrupt_body("truncated"));
+        }
+        let (head, tail) = self.0.split_at(length);
+        self.0 = tail;
+        Ok(head)
+    }
+
+    fn length(&mut self) -> Result<usize, StorageError> {
+        let bytes: [u8; 4] = self.take(4)?.try_into().expect("four bytes");
+        Ok(u32::from_le_bytes(bytes) as usize)
+    }
+}
+
+/// Puts `block`'s body and its header apart in `batch`.
+fn put_block(batch: &mut WriteBatch, block: &Block) -> Result<(), StorageError> {
+    let hash = &block.header.hash;
+    batch.put(
+        format!("{BLOCK_PREFIX}{hash}"),
+        encode_block_body(block, BlockFormat::Binary)?,
+    );
+    batch.put(
+        format!("{BLOCK_HEADER_PREFIX}{hash}"),
+        serde_json::to_vec(&block.header)
+            .map_err(|e| StorageError::SerializationError(e.to_string()))?,
+    );
+    Ok(())
+}
+
+/// What one turn of [`RocksDbStorage::rewrite_block_bodies`] did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RewriteTurn {
+    /// Bodies it read.
+    pub read: u64,
+    /// Of those, the ones it rewrote: the rest were in the format already.
+    pub rewritten: u64,
+    /// The key to go on after, or None once past the last body.
+    pub next: Option<String>,
+}
 
 /// Storage trait defining the interface for blockchain persistence
 pub trait StorageBackend: Send + Sync {
@@ -68,6 +228,12 @@ impl RocksDbStorage {
         // default keeps 1000 of them. Wallet commands open their mirror on
         // each call (ZSilent several times a minute), so keep only a few.
         opts.set_keep_log_file_num(5);
+        // The settled data (most of a node's disk) is compressed with zstd;
+        // the levels a new block goes through keep RocksDB's faster default.
+        // STARK proofs are close to random, so blocks shrink only ~7 %; the
+        // rest of the database more. Files written before keep their own
+        // compression, which RocksDB reads either way.
+        opts.set_bottommost_compression_type(DBCompressionType::Zstd);
 
         let db = Arc::new(
             DB::open(&opts, &path).map_err(|e| StorageError::DatabaseError(e.to_string()))?,
@@ -172,10 +338,127 @@ impl RocksDbStorage {
     /// Save only the block body by hash. This is used for side branches:
     /// a block can be known without becoming canonical at its height.
     pub fn save_block_body(&self, block: &Block) -> Result<(), StorageError> {
-        let key = format!("block:{}", block.header.hash);
-        let value = serde_json::to_vec(block)
-            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
-        self.put_raw(&key, value)
+        let mut batch = WriteBatch::default();
+        put_block(&mut batch, block)?;
+        self.db
+            .write(batch)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))
+    }
+
+    /// The header of a stored block, without reading its body. A block an
+    /// older node stored has no header apart until it is converted
+    /// ([`Self::rewrite_block_bodies`]): then it comes from the body.
+    pub fn get_block_header(&self, hash: &str) -> Result<Option<BlockHeader>, StorageError> {
+        if let Some(bytes) = self.get_raw(&format!("{BLOCK_HEADER_PREFIX}{hash}"))? {
+            return serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|e| StorageError::SerializationError(e.to_string()));
+        }
+        Ok(self.get_block(hash)?.map(|block| block.header))
+    }
+
+    /// The header of the canonical block at `height` (see
+    /// [`Self::get_block_header`]).
+    pub fn get_canonical_block_header_by_height(
+        &self,
+        height: u64,
+    ) -> Result<Option<BlockHeader>, StorageError> {
+        let Some(hash) = self.get_canonical_block_hash_at_height(height)? else {
+            return Ok(None);
+        };
+        self.get_block_header(&hash)
+    }
+
+    /// Rewrites in `format` up to `limit` stored bodies after the body key
+    /// `after` (from the first when None), or fewer once about `budget` bytes
+    /// were read, and puts the header apart of each one it reads. Bodies in
+    /// `format` already are left as they are. The caller keeps every other
+    /// writer of blocks out meanwhile (the node's gate): a body deleted
+    /// between the read and the write would come back.
+    pub fn rewrite_block_bodies(
+        &self,
+        format: BlockFormat,
+        after: Option<&str>,
+        limit: usize,
+        budget: usize,
+    ) -> Result<RewriteTurn, StorageError> {
+        let start = after.unwrap_or(BLOCK_PREFIX);
+        let iter = self.db.iterator(IteratorMode::From(
+            start.as_bytes(),
+            rocksdb::Direction::Forward,
+        ));
+        let mut batch = WriteBatch::default();
+        let mut turn = RewriteTurn::default();
+        let mut bytes = 0usize;
+        let mut past_last = true;
+        for item in iter {
+            let (key, value) = item.map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+            if !key.starts_with(BLOCK_PREFIX.as_bytes()) {
+                break;
+            }
+            if after.is_some_and(|after| key.as_ref() == after.as_bytes()) {
+                continue;
+            }
+            if turn.read > 0 && (turn.read as usize >= limit || bytes >= budget) {
+                past_last = false;
+                break;
+            }
+            let key = String::from_utf8(key.to_vec()).map_err(|_| {
+                StorageError::SerializationError("Invalid UTF-8 in a block key".to_string())
+            })?;
+            turn.read += 1;
+            bytes = bytes.saturating_add(value.len());
+            let current = body_format(&value);
+            let needs_header = format == BlockFormat::Binary && current == BlockFormat::Json;
+            if current != format || needs_header {
+                let block = decode_block_body(&value)?;
+                if block.header.hash != key[BLOCK_PREFIX.len()..] {
+                    return Err(corrupt_body("stored under another hash"));
+                }
+                if current != format {
+                    batch.put(key.as_bytes(), encode_block_body(&block, format)?);
+                    turn.rewritten += 1;
+                }
+                if needs_header {
+                    batch.put(
+                        format!("{BLOCK_HEADER_PREFIX}{}", block.header.hash),
+                        serde_json::to_vec(&block.header)
+                            .map_err(|e| StorageError::SerializationError(e.to_string()))?,
+                    );
+                }
+            }
+            turn.next = Some(key);
+        }
+        if past_last {
+            turn.next = None;
+        }
+        self.db
+            .write(batch)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))?;
+        Ok(turn)
+    }
+
+    /// Whether every stored body was found binary by a full pass of
+    /// [`Self::rewrite_block_bodies`] ([`Self::set_blocks_binary`]).
+    pub fn blocks_binary(&self) -> Result<bool, StorageError> {
+        Ok(self.get_raw(BLOCKS_FORMAT_KEY)?.as_deref() == Some(BLOCKS_FORMAT_BINARY))
+    }
+
+    /// Records that every stored body is binary (`true`), or that some may
+    /// be JSON again (`false`, after converting them back for an older node).
+    pub fn set_blocks_binary(&self, binary: bool) -> Result<(), StorageError> {
+        if binary {
+            self.put_raw(BLOCKS_FORMAT_KEY, BLOCKS_FORMAT_BINARY.to_vec())
+        } else {
+            self.delete_raw(BLOCKS_FORMAT_KEY)
+        }
+    }
+
+    /// Lets RocksDB drop now the space of the bodies a conversion replaced,
+    /// instead of in its own time.
+    pub fn compact_block_bodies(&self) {
+        self.db
+            .compact_range(Some(BLOCK_PREFIX.as_bytes()), Some(b"block;".as_slice()));
     }
 
     /// Set the canonical block hash for a height.
@@ -227,9 +510,11 @@ impl RocksDbStorage {
     /// removing height-index and per-block metadata too — see
     /// `state::chain::prune_below_head`.
     pub fn delete_block_body(&self, hash: &str) -> Result<(), StorageError> {
-        let key = format!("block:{}", hash);
+        let mut batch = WriteBatch::default();
+        batch.delete(format!("{BLOCK_PREFIX}{hash}"));
+        batch.delete(format!("{BLOCK_HEADER_PREFIX}{hash}"));
         self.db
-            .delete(key.as_bytes())
+            .write(batch)
             .map_err(|e| StorageError::DatabaseError(e.to_string()))
     }
 
@@ -249,10 +534,7 @@ impl RocksDbStorage {
     ) -> Result<(), StorageError> {
         let mut batch = WriteBatch::default();
 
-        let block_key = format!("block:{}", block.header.hash);
-        let block_value = serde_json::to_vec(block)
-            .map_err(|e| StorageError::SerializationError(e.to_string()))?;
-        batch.put(block_key.as_bytes(), block_value);
+        put_block(&mut batch, block)?;
 
         let height_key = format!("chain:block_height:{}", block.header.block_height);
         batch.put(height_key.as_bytes(), block.header.hash.as_bytes());
@@ -288,13 +570,8 @@ impl RocksDbStorage {
 
     /// Retrieve a block by hash
     pub fn get_block(&self, hash: &str) -> Result<Option<Block>, StorageError> {
-        let key = format!("block:{}", hash);
-        match self.get_raw(&key)? {
-            Some(data) => {
-                let block = serde_json::from_slice(&data)
-                    .map_err(|e| StorageError::SerializationError(e.to_string()))?;
-                Ok(Some(block))
-            }
+        match self.get_raw(&format!("{BLOCK_PREFIX}{hash}"))? {
+            Some(data) => decode_block_body(&data).map(Some),
             None => Ok(None),
         }
     }
@@ -825,7 +1102,7 @@ impl RocksDbStorage {
                         break;
                     }
 
-                    if let Ok(block) = serde_json::from_slice::<Block>(&value) {
+                    if let Ok(block) = decode_block_body(&value) {
                         blocks.push(block);
                     }
                 }
@@ -1524,5 +1801,209 @@ mod tests {
         assert_eq!(retrieved, Some(account_json));
 
         let _ = fs::remove_dir_all(test_dir);
+    }
+
+    fn quantic_like_block(height: u64) -> Block {
+        let mut block = Block::new(
+            format!("parent-{height}"),
+            1_797_000_000 + height,
+            height,
+            height,
+            vec![],
+            PublicKey(vec![]),
+            Signature(vec![]),
+        );
+        block.private_nullifiers = vec![format!("{height:064x}")];
+        block.quantic_transactions = vec![vec![height as u8; 4096], vec![], vec![0xAB; 777]];
+        block
+    }
+
+    fn zenith_like_block() -> Block {
+        let mut block = Block::new(
+            "zenith-prev".to_string(),
+            1_700_000_000,
+            9,
+            42,
+            vec![],
+            PublicKey(vec![1, 2, 3]),
+            Signature(vec![4, 5]),
+        );
+        block.private_tx_hashes = vec!["aa".repeat(32)];
+        block.private_tx_bodies = vec![vec![1, 2, 3, 255]];
+        block.private_nullifiers = vec!["bb".repeat(32)];
+        block
+    }
+
+    fn same(a: &Block, b: &Block) -> bool {
+        serde_json::to_value(a).unwrap() == serde_json::to_value(b).unwrap()
+    }
+
+    #[test]
+    fn binary_bodies_round_trip_and_halve_the_transactions() {
+        for block in [quantic_like_block(7), zenith_like_block()] {
+            let binary = encode_block_body(&block, BlockFormat::Binary).unwrap();
+            assert!(binary.starts_with(BINARY_BLOCK_MAGIC));
+            assert!(same(&decode_block_body(&binary).unwrap(), &block));
+            let json = encode_block_body(&block, BlockFormat::Json).unwrap();
+            assert_eq!(json, serde_json::to_vec(&block).unwrap());
+            assert!(same(&decode_block_body(&json).unwrap(), &block));
+        }
+        // Hex in the JSON doubles every transaction byte.
+        let block = quantic_like_block(7);
+        let raw: usize = block.quantic_transactions.iter().map(Vec::len).sum();
+        let binary = encode_block_body(&block, BlockFormat::Binary)
+            .unwrap()
+            .len();
+        let json = encode_block_body(&block, BlockFormat::Json).unwrap().len();
+        assert!(
+            binary < raw + 1024,
+            "{binary} bytes for {raw} of transactions"
+        );
+        assert!(json > 2 * raw, "{json} bytes for {raw} of transactions");
+    }
+
+    #[test]
+    fn corrupt_binary_bodies_are_errors() {
+        let good = encode_block_body(&quantic_like_block(3), BlockFormat::Binary).unwrap();
+        assert!(decode_block_body(&good[..good.len() - 1]).is_err());
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert!(decode_block_body(&trailing).is_err());
+        // A count far over the bytes left reserves nothing.
+        let rest = u32::from_le_bytes(good[4..8].try_into().unwrap()) as usize;
+        let mut count = good[..12 + rest].to_vec();
+        count[8 + rest..12 + rest].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_block_body(&count).is_err());
+        // The transactions cannot also come in the JSON part.
+        let block = quantic_like_block(3);
+        let json = serde_json::to_vec(&block).unwrap();
+        let mut twice = BINARY_BLOCK_MAGIC.to_vec();
+        twice.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        twice.extend_from_slice(&json);
+        twice.extend_from_slice(&0u32.to_le_bytes());
+        assert!(decode_block_body(&twice).is_err());
+    }
+
+    #[test]
+    fn stored_blocks_keep_the_header_apart_and_lose_it_with_the_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = RocksDbStorage::new(dir.path()).unwrap();
+        let block = quantic_like_block(5);
+        storage.save_block(&block).unwrap();
+        let hash = block.header.hash.clone();
+        let raw = storage
+            .get_raw(&format!("{BLOCK_PREFIX}{hash}"))
+            .unwrap()
+            .unwrap();
+        assert!(raw.starts_with(BINARY_BLOCK_MAGIC));
+        assert!(same(&storage.get_block(&hash).unwrap().unwrap(), &block));
+        let header = storage
+            .get_canonical_block_header_by_height(5)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&header).unwrap(),
+            serde_json::to_value(&block.header).unwrap()
+        );
+        // The header is read without the body.
+        storage
+            .delete_raw(&format!("{BLOCK_PREFIX}{hash}"))
+            .unwrap();
+        assert_eq!(storage.get_block_header(&hash).unwrap().unwrap().hash, hash);
+        storage.save_block_body(&block).unwrap();
+        storage.delete_block_body(&hash).unwrap();
+        assert!(storage.get_block(&hash).unwrap().is_none());
+        assert!(storage.get_block_header(&hash).unwrap().is_none());
+    }
+
+    #[test]
+    fn json_bodies_of_older_nodes_are_read_and_converted_both_ways() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = RocksDbStorage::new(dir.path()).unwrap();
+        let blocks: Vec<Block> = (1..=3).map(quantic_like_block).collect();
+        // As 5.4.0 stored them: JSON bodies, no header apart.
+        for block in &blocks {
+            storage
+                .put_raw(
+                    &format!("{BLOCK_PREFIX}{}", block.header.hash),
+                    serde_json::to_vec(block).unwrap(),
+                )
+                .unwrap();
+            storage
+                .set_block_hash_at_height(block.header.block_height, &block.header.hash)
+                .unwrap();
+        }
+        let block_key = |block: &Block| format!("{BLOCK_PREFIX}{}", block.header.hash);
+        let header_key = |block: &Block| format!("{BLOCK_HEADER_PREFIX}{}", block.header.hash);
+        for block in &blocks {
+            assert!(same(
+                &storage
+                    .get_block_by_height(block.header.block_height)
+                    .unwrap()
+                    .unwrap(),
+                block
+            ));
+            assert_eq!(
+                storage
+                    .get_block_header(&block.header.hash)
+                    .unwrap()
+                    .unwrap()
+                    .hash,
+                block.header.hash
+            );
+            assert!(storage.get_raw(&header_key(block)).unwrap().is_none());
+        }
+        assert!(!storage.blocks_binary().unwrap());
+
+        // Two turns of two: the second ends past the last body.
+        let first = storage
+            .rewrite_block_bodies(BlockFormat::Binary, None, 2, usize::MAX)
+            .unwrap();
+        assert_eq!((first.read, first.rewritten), (2, 2));
+        let next = first.next.clone().expect("one body left");
+        let second = storage
+            .rewrite_block_bodies(BlockFormat::Binary, Some(&next), 2, usize::MAX)
+            .unwrap();
+        assert_eq!((second.read, second.rewritten, second.next), (1, 1, None));
+        for block in &blocks {
+            let raw = storage.get_raw(&block_key(block)).unwrap().unwrap();
+            assert!(raw.starts_with(BINARY_BLOCK_MAGIC));
+            assert!(storage.get_raw(&header_key(block)).unwrap().is_some());
+            assert!(same(
+                &storage.get_block(&block.header.hash).unwrap().unwrap(),
+                block
+            ));
+        }
+        // Nothing left to do; a byte budget of one reads one body a turn.
+        let again = storage
+            .rewrite_block_bodies(BlockFormat::Binary, None, 10, usize::MAX)
+            .unwrap();
+        assert_eq!((again.read, again.rewritten, again.next), (3, 0, None));
+        let small = storage
+            .rewrite_block_bodies(BlockFormat::Binary, None, 10, 1)
+            .unwrap();
+        assert_eq!(small.read, 1);
+        assert!(small.next.is_some());
+
+        // Back to JSON for an older node: the very bytes it wrote.
+        storage.set_blocks_binary(true).unwrap();
+        assert!(storage.blocks_binary().unwrap());
+        let back = storage
+            .rewrite_block_bodies(BlockFormat::Json, None, 10, usize::MAX)
+            .unwrap();
+        assert_eq!((back.read, back.rewritten, back.next), (3, 3, None));
+        storage.set_blocks_binary(false).unwrap();
+        assert!(!storage.blocks_binary().unwrap());
+        for block in &blocks {
+            assert_eq!(
+                storage.get_raw(&block_key(block)).unwrap().unwrap(),
+                serde_json::to_vec(block).unwrap()
+            );
+        }
+        storage.compact_block_bodies();
+        assert!(same(
+            &storage.get_block(&blocks[0].header.hash).unwrap().unwrap(),
+            &blocks[0]
+        ));
     }
 }

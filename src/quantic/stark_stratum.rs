@@ -203,7 +203,7 @@ impl Backend for StarkBackend {
             .ok_or("fee overflow")?;
         // Before the coinbase upgrade (and for block 1, the premine) a block
         // pays one address: the first share takes it all.
-        let next = u32::try_from(parent.header.block_height.saturating_add(1)).map_err(|e| e.to_string())?;
+        let next = u32::try_from(parent.block_height.saturating_add(1)).map_err(|e| e.to_string())?;
         if pays.len() > coinbase_outputs_allowed(profile.network, next) {
             pays.truncate(1);
         }
@@ -353,7 +353,7 @@ mod tests {
             (block, reward, values)
         };
         let upgrade = u64::from(REGTEST_COINBASE_OUTPUTS_HEIGHT);
-        while state.tip().map_or(0, |tip| tip.header.block_height) + 1 < upgrade {
+        while state.tip().map_or(0, |tip| tip.block_height) + 1 < upgrade {
             let (block, _, values) = mine(&backend);
             let height = block.header.block_height;
             let expected = if height == 1 { PREMINE } else { 12 * ATOMS };

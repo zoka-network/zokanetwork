@@ -45,7 +45,7 @@ use crate::{
     checkpoint_authority::{self, Acceptance, SignedCheckpoint},
     network::pq_tls::RequiredPostQuantumTls,
     state::chain::apply_block,
-    types::Block,
+    types::{Block, BlockHeader},
 };
 use stark::protocol::{
     scan::{ScanPage2, MAX_SCAN_BLOCKS, MAX_SCAN_PAGE_BYTES},
@@ -631,22 +631,24 @@ pub struct Head {
     pub partials: Option<String>,
 }
 
-fn tip(state: &NodeState) -> Result<Block, String> {
+/// The canonical tip's header: a payment's admission and the mempool's
+/// revalidation build the ledger on it, which needs no block body.
+fn tip(state: &NodeState) -> Result<BlockHeader, String> {
     if state.storage.get_chain_height().map_err(err)? == 0 {
-        return Ok(state.profile.genesis_parent());
+        return Ok(state.profile.genesis_parent().header);
     }
     let hash = state.storage.get_last_block_hash().map_err(err)?;
     state
         .storage
-        .get_block(&hash)
+        .get_block_header(&hash)
         .map_err(err)?
         .ok_or_else(|| "missing STARK tip".into())
 }
 /// Height and hash of the canonical tip, the ones `tip` gives, without
-/// reading the block: stored as JSON, a full block is ~26 MB, and every peer
-/// asks HEAD several times a second. Parsing it each time kept every idle
-/// node at ~40 % of a core while a 13 MB block was the tip (mainnet
-/// rehearsal, 15/12/2026). Both keys are written in one batch with the tip.
+/// reading even its header: every peer asks HEAD several times a second.
+/// Parsing the whole tip each time (JSON up to 5.4.0, ~26 MB when full) kept
+/// every idle node at ~40 % of a core while a 13 MB block was the tip
+/// (mainnet rehearsal, 15/12/2026).
 pub(crate) fn tip_id(state: &NodeState) -> Result<(u64, String), String> {
     let height = state.storage.get_chain_height().map_err(err)?;
     if height == 0 {
@@ -1924,8 +1926,8 @@ mod tests {
         let second = mine_on(&node, genesis, vec![], 1_700_000_120).await;
         let named = with_state(&node, head).await.unwrap();
         assert_eq!((named.height, named.hash.clone()), (2, second.header.hash.clone()));
-        let block = with_state(&node, tip).await.unwrap();
-        assert_eq!((block.header.block_height, block.header.hash), (named.height, named.hash));
+        let header = with_state(&node, tip).await.unwrap();
+        assert_eq!((header.block_height, header.hash), (named.height, named.hash));
         node.storage.delete_block_body(&second.header.hash).unwrap();
         let bodiless = with_state(&node, head).await.unwrap();
         assert_eq!((bodiless.height, bodiless.hash), (2, second.header.hash));
