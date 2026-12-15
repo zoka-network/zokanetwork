@@ -201,6 +201,34 @@ Entre paréntesis, lo que tardó cada nodo después de que el local tuviera los
   nada más. Cada pago entró en el primer bloque posible (el primero tardó
   ~5 min en salir, suerte del minado).
 
+### Ráfaga 7: las semillas en la 5.4.0 (15/12, 10:34)
+
+El nodo 5.4.0 publicado (`zoka.exe` `62ade515…`) en el nodo de prueba y en
+las billeteras. Los dos VPS pasaron a la 5.4.0 a las 10:18. El nodo de
+ZSilent de la PC sigue en la 5.3.1, y esta vez no se muestreó (el `carga.py`
+usado mira solo el nodo local y el VPS). La CPU estaba más cargada que en la
+ráfaga 6: XMRig con todos los hilos y la mainnet de ensayo de la fase 3 (7
+nodos y otro XMRig). Archivo `rafaga-103440.json`.
+
+| Medida | Ráfaga 5 | Ráfaga 6 | Ráfaga 7 |
+| --- | --- | --- | --- |
+| Pagos aceptados | 32 de 32 | 32 de 32 | **32 de 32** |
+| Prueba + envío (mín / mediana / máx) | 5,6 / 9,4 / 12,0 s | 8,0 / 12,9 / 16,1 s | 8,3 / 12,5 / 18,5 s |
+| Todos en el mempool local | 15,9 s | 24,3 s | 22,7 s |
+| **Todos en el VPS 1** | 41,8 s (**+25,9**) | 36,0 s (**+11,7**) | 41,4 s (**+18,7**) |
+| Bloques | 23.585 y 23.586 | 23.712 y 23.713 | 24.175 y 24.176 (16 + 16) |
+
+- **El VPS tuvo los 32 a los 18,7 s del nodo local**: mejor que con la 5.3.1
+  (25,9 s), peor que en la ráfaga 6 (11,7 s). El VPS se muestrea cada 5 s,
+  así que cada cifra tiene ±5 s, y la ruta cambia de una corrida a otra: el
+  nodo de prueba no recibe conexiones y sale por 4 pares, que no siempre
+  incluyen al VPS 1. Con dos medidas, lo justo es decir «entre 12 y 19 s,
+  contra 26 s»; así quedó en las releases y en el aviso.
+- La curva del VPS: 6, 11, 23, 29 y 32 pagos a los 15, 25, 30, 36 y 41 s.
+- Cada pago entró en el primer bloque posible. Los dos bloques salieron a
+  los ~4 y ~7 min, por la suerte del minado y una dificultad que la ASERT
+  todavía estaba bajando después de la noche sin la PC minando.
+
 ## 3. Lo que falló o hay que revisar (para arreglar)
 
 Orden: de lo que más pega a lo que menos. Cada punto dice dónde está y qué
