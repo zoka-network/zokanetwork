@@ -27,7 +27,7 @@ use zoka_quantic::tx::QuanticTransaction;
 use zoka_quantic::Network;
 
 use crate::storage::RocksDbStorage;
-use crate::types::Block;
+use crate::types::{Block, BlockHeader};
 
 pub use zoka_quantic as protocol;
 
@@ -361,10 +361,10 @@ impl Iterator for Ancestors<'_> {
     }
 }
 
-fn ancestors<'a>(storage: &'a RocksDbStorage, parent: &Block) -> Ancestors<'a> {
+fn ancestors<'a>(storage: &'a RocksDbStorage, parent: &BlockHeader) -> Ancestors<'a> {
     Ancestors {
         storage,
-        next: (parent.header.block_height >= GENESIS_HEIGHT).then(|| parent.header.hash.clone()),
+        next: (parent.block_height >= GENESIS_HEIGHT).then(|| parent.hash.clone()),
     }
 }
 
@@ -409,7 +409,7 @@ fn branch_state(
     let maturing_height = maturing_coinbase_height(params, block.height).map(u64::from);
     let mut recent_roots = std::collections::HashSet::new();
     let mut maturing = Vec::new();
-    for (index, ancestor) in ancestors(storage, parent).enumerate() {
+    for (index, ancestor) in ancestors(storage, &parent.header).enumerate() {
         let (_, meta) = ancestor?;
         if index < params.anchor_window {
             let root: [u8; 32] = hex::decode(&meta.tree_root)
@@ -512,9 +512,12 @@ pub fn max_future_secs_for_chain(chain_id: &str) -> u64 {
 
 /// La mediana de la hora de los últimos [`MEDIAN_TIME_SPAN`] bloques de la
 /// rama que termina en `parent` (incluido). 0 antes del génesis.
-pub fn median_time_past(storage: &RocksDbStorage, parent: &Block) -> Result<u64, QuanticBlockError> {
+pub fn median_time_past(
+    storage: &RocksDbStorage,
+    parent: &impl AsRef<BlockHeader>,
+) -> Result<u64, QuanticBlockError> {
     let mut times = Vec::with_capacity(MEDIAN_TIME_SPAN);
-    for ancestor in ancestors(storage, parent).take(MEDIAN_TIME_SPAN) {
+    for ancestor in ancestors(storage, parent.as_ref()).take(MEDIAN_TIME_SPAN) {
         times.push(ancestor?.1.timestamp);
     }
     if times.is_empty() {
@@ -600,8 +603,9 @@ pub(crate) fn anchor_time_for_new_block(
 pub fn target_for_child(
     storage: &RocksDbStorage,
     chain_id: &str,
-    parent: &Block,
+    parent: &impl AsRef<BlockHeader>,
 ) -> Result<num_bigint::BigUint, QuanticBlockError> {
+    let parent = parent.as_ref();
     let network = difficulty_network(chain_id).ok_or_else(|| QuanticBlockError::NotQuantic(chain_id.to_string()))?;
     if network == Network::Regtest {
         return Ok(difficulty::target_for_bits(crate::economics::QUANTIC_REGTEST_DIFFICULTY_BITS));
@@ -609,8 +613,8 @@ pub fn target_for_child(
     let anchor_time = branch_anchor_time(
         storage,
         asert_anchor_height(network),
-        &parent.header.hash,
-        parent.header.block_height,
+        &parent.hash,
+        parent.block_height,
     )?;
     target_for_child_after(chain_id, parent, anchor_time.unwrap_or(0))
 }
@@ -620,20 +624,21 @@ pub fn target_for_child(
 /// leer la ficha del padre. Antes del ancla, `anchor_time` no se usa.
 pub fn target_for_child_after(
     chain_id: &str,
-    parent: &Block,
+    parent: &impl AsRef<BlockHeader>,
     anchor_time: u64,
 ) -> Result<num_bigint::BigUint, QuanticBlockError> {
+    let parent = parent.as_ref();
     let network = difficulty_network(chain_id).ok_or_else(|| QuanticBlockError::NotQuantic(chain_id.to_string()))?;
     if network == Network::Regtest {
         return Ok(difficulty::target_for_bits(crate::economics::QUANTIC_REGTEST_DIFFICULTY_BITS));
     }
     let initial = difficulty::target_for_bits(difficulty::initial_difficulty_bits(network));
     let anchor_height = asert_anchor_height(network);
-    if parent.header.block_height < anchor_height || parent.header.block_height < GENESIS_HEIGHT {
+    if parent.block_height < anchor_height || parent.block_height < GENESIS_HEIGHT {
         return Ok(initial);
     }
-    let time_delta = parent.header.timestamp as i64 - anchor_time as i64;
-    let height_delta = (parent.header.block_height - anchor_height) as i64;
+    let time_delta = parent.timestamp as i64 - anchor_time as i64;
+    let height_delta = (parent.block_height - anchor_height) as i64;
     Ok(difficulty::asert_target(
         &initial,
         time_delta,
@@ -643,7 +648,11 @@ pub fn target_for_child_after(
 }
 
 /// Lo mismo, en el formato compacto en que el nodo guarda la dificultad.
-pub fn compact_target_for_child(storage: &RocksDbStorage, chain_id: &str, parent: &Block) -> Result<u32, QuanticBlockError> {
+pub fn compact_target_for_child(
+    storage: &RocksDbStorage,
+    chain_id: &str,
+    parent: &impl AsRef<BlockHeader>,
+) -> Result<u32, QuanticBlockError> {
     target_for_child(storage, chain_id, parent).map(|target| difficulty::to_compact(&target))
 }
 
@@ -651,11 +660,11 @@ pub fn compact_target_for_child(storage: &RocksDbStorage, chain_id: &str, parent
 pub fn compact_target_for_tip(storage: &RocksDbStorage, chain_id: &str) -> Result<u32, QuanticBlockError> {
     let tip = storage.get_chain_height().map_err(storage_error)?;
     let parent = if tip == 0 {
-        crate::state::chain::genesis_parent_for(chain_id)
+        crate::state::chain::genesis_parent_for(chain_id).header
     } else {
         let hash = storage.get_last_block_hash().map_err(storage_error)?;
         storage
-            .get_block(&hash)
+            .get_block_header(&hash)
             .map_err(storage_error)?
             .ok_or_else(|| QuanticBlockError::MissingAncestor(hash.clone()))?
     };

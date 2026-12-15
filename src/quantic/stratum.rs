@@ -268,10 +268,12 @@ impl Hub {
     fn build_job(&self, payout: &str) -> Result<Arc<Job>, String> {
         let (block, reward_atoms) = self.backend.template(payout)?;
         let storage = self.backend.storage();
+        // The header only: a job is built at every new tip and every few
+        // seconds, and a full parent is ~12 MB.
         let parent = storage
-            .get_block(&block.header.prev_hash)
+            .get_block_header(&block.header.prev_hash)
             .map_err(|e| format!("{e:?}"))?
-            .unwrap_or_else(|| crate::state::chain::genesis_parent_for(&self.chain_id));
+            .unwrap_or_else(|| crate::state::chain::genesis_parent_for(&self.chain_id).header);
         let compact = super::compact_target_for_child(storage, &self.chain_id, &parent)
             .map_err(|e| e.to_string())?;
         let network_target = difficulty::from_compact(compact);

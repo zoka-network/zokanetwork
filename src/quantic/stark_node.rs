@@ -43,7 +43,8 @@ use crate::{
     },
     hybrid_signature::{load_mldsa_seed, HybridSigningKey},
     state::chain::{apply_block, ChainError},
-    types::Block,
+    storage::BlockFormat,
+    types::{Block, BlockHeader},
 };
 use stark::protocol::{
     transaction::{Transaction, MAX_TRANSACTION_BYTES},
@@ -285,14 +286,16 @@ fn descriptor(path: &Path) -> Result<NodeDescriptor, String> {
     Ok(value)
 }
 
-fn tip(state: &NodeState) -> Result<Block, String> {
+/// The canonical tip's header: the ledger, a template and the wallets'
+/// replay start from it without reading its body.
+fn tip(state: &NodeState) -> Result<BlockHeader, String> {
     if state.storage.get_chain_height().map_err(err)? == 0 {
-        return Ok(state.profile.genesis_parent());
+        return Ok(state.profile.genesis_parent().header);
     }
     let hash = state.storage.get_last_block_hash().map_err(err)?;
     state
         .storage
-        .get_block(&hash)
+        .get_block_header(&hash)
         .map_err(err)?
         .ok_or_else(|| "canonical STARK tip missing".into())
 }
@@ -1404,6 +1407,118 @@ async fn treasury_loop(state: NodeState, mut stop: watch::Receiver<bool>) {
     }
 }
 
+/// Bodies [`blocks_format_loop`] converts per turn, and about the bytes it
+/// reads at most: each turn holds the gate, so a full block or two at a time.
+const BLOCKS_PER_TURN: usize = 64;
+const BLOCK_BYTES_PER_TURN: usize = 32 * 1024 * 1024;
+
+/// Converts to binary, a few at a time under the gate, the block bodies a
+/// node up to 5.4.0 stored as JSON (`storage::BlockFormat`), then lets RocksDB
+/// drop the space they took and records that the database is done: later
+/// starts skip it. Blocks stored meanwhile are binary already. Each turn
+/// holds one API worker.
+async fn blocks_format_loop(state: NodeState, mut stop: watch::Receiver<bool>) {
+    let mut after: Option<String> = None;
+    let (mut read, mut rewritten) = (0u64, 0u64);
+    loop {
+        let Ok(permit) = state.work.clone().acquire_owned().await else {
+            return;
+        };
+        let turning = state.clone();
+        let cursor = after.clone();
+        let turn = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _gate = turning.gate.lock().map_err(|_| "node gate poisoned".to_string())?;
+            turning
+                .storage
+                .rewrite_block_bodies(
+                    BlockFormat::Binary,
+                    cursor.as_deref(),
+                    BLOCKS_PER_TURN,
+                    BLOCK_BYTES_PER_TURN,
+                )
+                .map_err(err)
+        })
+        .await
+        .map_err(err)
+        .and_then(|turn| turn);
+        let turn = match turn {
+            Ok(turn) => turn,
+            Err(reason) => {
+                eprintln!("STARK block storage: {reason}; the rest stays JSON this run");
+                return;
+            }
+        };
+        read += turn.read;
+        rewritten += turn.rewritten;
+        let Some(next) = turn.next else {
+            break;
+        };
+        after = Some(next);
+        tokio::select! {
+            _ = stopped(&mut stop) => return,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+        }
+    }
+    let storage = state.storage.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        storage.set_blocks_binary(true).map_err(err)?;
+        storage.compact_block_bodies();
+        Ok::<_, String>(())
+    })
+    .await
+    .map_err(err)
+    .and_then(|done| done);
+    match done {
+        Err(reason) => eprintln!("STARK block storage: {reason}"),
+        Ok(()) if rewritten > 0 => {
+            eprintln!("STARK block storage: {rewritten} of {read} stored blocks converted to binary")
+        }
+        Ok(()) => {}
+    }
+}
+
+/// `blocks-format`: every stored block body in one format, with the node
+/// stopped (RocksDB lets one process open a database). `json` is what a node
+/// up to 5.4.0 reads, before going back to one; `binary` converts at once
+/// what a newer node would convert as it runs.
+async fn blocks_format(options: Options) -> Result<(), String> {
+    let path = PathBuf::from(options.required("--db")?);
+    let format = match options.required("--to")? {
+        "json" => BlockFormat::Json,
+        "binary" => BlockFormat::Binary,
+        _ => return Err("--to must be json or binary".into()),
+    };
+    if !path.is_dir() {
+        return Err(format!("no database at {}", path.display()));
+    }
+    tokio::task::spawn_blocking(move || {
+        let (db, profile) = open_db(&path, None)?;
+        let (mut read, mut rewritten, mut after) = (0u64, 0u64, None::<String>);
+        loop {
+            let turn = db
+                .rewrite_block_bodies(format, after.as_deref(), BLOCKS_PER_TURN, BLOCK_BYTES_PER_TURN)
+                .map_err(err)?;
+            read += turn.read;
+            rewritten += turn.rewritten;
+            match turn.next {
+                Some(next) => after = Some(next),
+                None => break,
+            }
+        }
+        db.set_blocks_binary(format == BlockFormat::Binary).map_err(err)?;
+        db.compact_block_bodies();
+        println!(
+            "{}: {rewritten} of {read} stored blocks rewritten as {}",
+            profile.chain_id,
+            if format == BlockFormat::Json { "JSON" } else { "binary" }
+        );
+        Ok(())
+    })
+    .await
+    .map_err(err)?
+}
+
 /// How often the transaction index reads on, once it reached the tip.
 const TX_INDEX_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -1830,6 +1945,9 @@ async fn serve(options: Options) -> Result<(), String> {
     }
     if tx_index {
         workers.push(tokio::spawn(tx_index_loop(state.clone(), stop.clone())));
+    }
+    if !state.storage.blocks_binary().map_err(err)? {
+        workers.push(tokio::spawn(blocks_format_loop(state.clone(), stop.clone())));
     }
     // The accept loop never ends by itself: it is aborted at shutdown.
     let mut stratum_task = None;
@@ -2302,6 +2420,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
             .await
         }
         "identity" => identity(Options::parse(rest, &["--identity", "--network"])?).await,
+        "blocks-format" => blocks_format(Options::parse(rest, &["--db", "--to"])?).await,
         "help" | "--help" | "-h" => {
             println!("Zoka Quantic node (STARK). --network regtest (default for a new --db: CPU test PoW),\n\
 testnet (zoka-quantic-testnet-v3: RandomX, ASERT) or mainnet (zoka-quantic-mainnet: RandomX,\n\
@@ -2335,6 +2454,9 @@ keeps its chain.\n\
   broadcast --tx FILE [--peer DESCRIPTOR | --network NAME] [--relay N0|none]\n\
   identity --identity FILE [--network NAME]   (prints the endpoint id and ML-DSA key id a\n\
         manifest pins; creates the identity if the file does not exist)\n\
+  blocks-format --db DIR --to json|binary   (with the node stopped: every stored block in one\n\
+        format. Since 5.4.1 blocks are stored binary and a running node converts older ones;\n\
+        json before going back to a node up to 5.4.0)\n\
   checkpoint-sign --authority DIR --network NAME --height H --hash HASH [--out FILE]\n\
         (signs by hand to correct the branch; POST the output to a node's /checkpoint)\n\
   authority-keygen --authority NEW_DIR --network NAME --label TEXT   (a new authority key, both\n\
@@ -2372,6 +2494,55 @@ mod tests {
 
     const P: Profile = Profile::REGTEST;
     const CHAIN: &str = P.chain_id;
+
+    #[tokio::test]
+    async fn a_running_node_converts_the_json_blocks_of_an_older_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chain");
+        let state = new_state(path.clone(), None).await.unwrap();
+        let alice = Account::from_seed(&[5; 32], 3, 0).unwrap();
+        for _ in 0..3 {
+            mine_once(&state, alice.address()).await.unwrap();
+        }
+        let every = |format| {
+            state
+                .storage
+                .rewrite_block_bodies(format, None, 100, usize::MAX)
+                .unwrap()
+        };
+        // As a node up to 5.4.0 left them.
+        assert_eq!(every(BlockFormat::Json).rewritten, 3);
+        state.storage.set_blocks_binary(false).unwrap();
+
+        let (_running, stop) = watch::channel(false);
+        blocks_format_loop(state.clone(), stop).await;
+        assert!(state.storage.blocks_binary().unwrap());
+        let again = every(BlockFormat::Binary);
+        assert_eq!((again.read, again.rewritten), (3, 0));
+        drop(state);
+
+        // Back to JSON with the node stopped, for an older one; and binary
+        // again at once.
+        let args = |to: &str| {
+            let args = ["--db", &path.display().to_string(), "--to", to].map(String::from);
+            Options::parse(&args, &["--db", "--to"]).unwrap()
+        };
+        blocks_format(args("json")).await.unwrap();
+        let state = new_state(path.clone(), None).await.unwrap();
+        assert!(!state.storage.blocks_binary().unwrap());
+        let json = state.storage.rewrite_block_bodies(BlockFormat::Json, None, 100, usize::MAX).unwrap();
+        assert_eq!((json.read, json.rewritten), (3, 0));
+        drop(state);
+        blocks_format(args("binary")).await.unwrap();
+        let state = new_state(path, None).await.unwrap();
+        assert!(state.storage.blocks_binary().unwrap());
+        assert!(blocks_format(Options::parse(
+            &["--db", "nowhere-at-all", "--to", "json"].map(String::from),
+            &["--db", "--to"],
+        ).unwrap())
+        .await
+        .is_err());
+    }
 
     #[test]
     fn identity_is_encrypted_and_never_replaces_existing_files() {

@@ -13,7 +13,7 @@ use crate::{
     },
     state::chain::genesis_parent_for,
     storage::RocksDbStorage,
-    types::{Block, PublicKey, Signature},
+    types::{Block, BlockHeader, PublicKey, Signature},
 };
 use protocol::{
     crypto::Digest,
@@ -303,8 +303,9 @@ impl LedgerState for Branch<'_> {
 pub fn branch<'a>(
     storage: &'a RocksDbStorage,
     profile: Profile,
-    parent: &Block,
+    parent: &impl AsRef<BlockHeader>,
 ) -> Result<Branch<'a>, String> {
+    let parent = parent.as_ref();
     let network = profile.network;
     let fresh = |record| Branch {
         storage,
@@ -315,7 +316,7 @@ pub fn branch<'a>(
         fork_height: 0,
         spent: BTreeSet::new(),
     };
-    if parent.header.block_height == 0 {
+    if parent.block_height == 0 {
         let frontier = Frontier::default();
         return Ok(fresh(Record {
             state: Committed {
@@ -327,28 +328,28 @@ pub fn branch<'a>(
                 nullifiers: [0; 32],
             },
             frontier,
-            prev: parent.header.hash.clone(),
+            prev: parent.hash.clone(),
             coinbase: vec![],
             spent: vec![],
         }));
     }
-    let top = read_record(storage, &parent.header.hash)?;
-    if state_root(&top.state)? != parent.header.state_root {
+    let top = read_record(storage, &parent.hash)?;
+    if state_root(&top.state)? != parent.state_root {
         return Err("stored STARK state commitment mismatch".into());
     }
-    if u64::from(top.state.height) != parent.header.block_height || top.state.network != network {
+    if u64::from(top.state.height) != parent.block_height || top.state.network != network {
         return Err("stored STARK state network/height".into());
     }
     let next = top.state.height + 1;
     let due = next.checked_sub(maturity(network)).filter(|h| *h >= 2);
     let mut walk = fresh(Record {
-        prev: parent.header.hash.clone(),
+        prev: parent.hash.clone(),
         coinbase: vec![],
         spent: vec![],
         ..top.clone()
     });
     let mut fork_height = None;
-    let (mut hash, mut record, mut depth) = (parent.header.hash.clone(), top, 0usize);
+    let (mut hash, mut record, mut depth) = (parent.hash.clone(), top, 0usize);
     loop {
         let height = record.state.height;
         if depth < ANCHOR_WINDOW {
@@ -386,10 +387,11 @@ pub fn branch<'a>(
 pub fn full_ledger(
     storage: &RocksDbStorage,
     profile: Profile,
-    tip: &Block,
+    tip: &impl AsRef<BlockHeader>,
 ) -> Result<Ledger, String> {
+    let tip = tip.as_ref();
     let mut ledger = Ledger::new(profile.network).map_err(err)?;
-    let height = tip.header.block_height;
+    let height = tip.block_height;
     if height == 0 {
         return Ok(ledger);
     }
@@ -397,7 +399,7 @@ pub fn full_ledger(
         .get_canonical_block_hash_at_height(height)
         .map_err(err)?
         .as_deref()
-        != Some(tip.header.hash.as_str())
+        != Some(tip.hash.as_str())
     {
         return Err("a full ledger needs a canonical tip".into());
     }
@@ -410,7 +412,7 @@ pub fn full_ledger(
         let (coinbase, transfers) = txs.split_first().ok_or("block without a coinbase")?;
         ledger.replay(coinbase, transfers).map_err(err)?;
     }
-    if ledger.tree.root() != read_record(storage, &tip.header.hash)?.state.root {
+    if ledger.tree.root() != read_record(storage, &tip.hash)?.state.root {
         return Err("replayed notes do not match the stored state".into());
     }
     Ok(ledger)
@@ -526,7 +528,7 @@ pub fn store(storage: &RocksDbStorage, block: &Block, validated: &Validated) -> 
 pub fn template(
     storage: &RocksDbStorage,
     profile: Profile,
-    parent: &Block,
+    parent: &impl AsRef<BlockHeader>,
     to: &Address,
     txs: Vec<Transaction>,
     timestamp: u64,
@@ -568,11 +570,12 @@ pub fn split_reward(reward: u64, shares: &[(Address, u64)]) -> Result<Vec<Paymen
 pub fn template_paying(
     storage: &RocksDbStorage,
     profile: Profile,
-    parent: &Block,
+    parent: &impl AsRef<BlockHeader>,
     shares: &[(Address, u64)],
     txs: Vec<Transaction>,
     timestamp: u64,
 ) -> Result<Block, String> {
+    let parent = parent.as_ref();
     if shares.iter().any(|(to, _)| to.network != profile.network) {
         return Err(format!("{} requires a {} v2 address", profile.chain_id, profile.name));
     }
@@ -612,7 +615,7 @@ pub fn template_paying(
         timestamp = timestamp.max(opening);
     }
     let mut block = Block::new(
-        parent.header.hash.clone(),
+        parent.hash.clone(),
         timestamp,
         0,
         height.into(),
@@ -639,7 +642,7 @@ pub fn template_paying(
 pub fn mine(
     storage: &RocksDbStorage,
     profile: Profile,
-    parent: &Block,
+    parent: &impl AsRef<BlockHeader>,
     to: &Address,
     txs: Vec<Transaction>,
     timestamp: u64,

@@ -43,7 +43,7 @@ use crate::{
     mining::pow,
     state::chain::{apply_block, ChainError},
     storage::RocksDbStorage,
-    types::Block,
+    types::{Block, BlockHeader},
 };
 
 pub const DB_MARKER: &str = "quantic:stark:chain-id";
@@ -239,8 +239,9 @@ impl NodeState {
             .is_some_and(|hash| hash == checkpoint.block_hash))
     }
 
-    /// The canonical tip (the genesis parent of an empty chain). Hold `gate`.
-    pub fn tip(&self) -> Result<Block, String> {
+    /// The canonical tip's header (the genesis parent's on an empty chain).
+    /// Hold `gate`.
+    pub fn tip(&self) -> Result<BlockHeader, String> {
         current_tip(self.profile, &self.storage).map_err(|e| e.message)
     }
 }
@@ -450,13 +451,16 @@ fn json_response<T: Serialize>(status: StatusCode, value: &T) -> ApiResult<Respo
     Ok((status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response())
 }
 
-fn current_tip(profile: Profile, storage: &RocksDbStorage) -> ApiResult<Block> {
+/// The canonical tip's header (the genesis parent's on an empty chain): what
+/// the status, the difficulty, a template and a payment's admission read of
+/// it. Its body, up to ~12 MB, stays on disk.
+fn current_tip(profile: Profile, storage: &RocksDbStorage) -> ApiResult<BlockHeader> {
     if storage.get_chain_height().map_err(ApiError::internal)? == 0 {
-        return Ok(profile.genesis_parent());
+        return Ok(profile.genesis_parent().header);
     }
     let hash = storage.get_last_block_hash().map_err(ApiError::internal)?;
     storage
-        .get_block(&hash)
+        .get_block_header(&hash)
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::internal("canonical tip is missing"))
 }
@@ -891,7 +895,7 @@ async fn public_status(
         json_response(StatusCode::OK, &serde_json::json!({
             "chain_id":state.profile.chain_id,"ticker":state.profile.ticker(),
             "node_version":env!("CARGO_PKG_VERSION"),"pool_version":2,
-            "height":ledger.height,"hash":tip.header.hash,"tip_timestamp":tip.header.timestamp,
+            "height":ledger.height,"hash":tip.hash,"tip_timestamp":tip.timestamp,
             "issued_atoms":ledger.issued,"notes":ledger.notes,"mempool_transactions":count,
             "pow_algorithm":state.profile.pow_algorithm(),
             "target_block_secs":difficulty::IDEAL_BLOCK_SECS,
@@ -956,9 +960,9 @@ async fn status(
         let network_height = peers["best_height"].as_u64().unwrap_or(0).max(height);
         json_response(StatusCode::OK, &serde_json::json!({
             "chain_id":state.profile.chain_id,"ticker":state.profile.ticker(),"pool_version":2,
-            "height":ledger.height,"hash":tip.header.hash,
+            "height":ledger.height,"hash":tip.hash,
             "network_height":network_height,"in_step":state.in_step(height).is_ok(),
-            "tip_timestamp":tip.header.timestamp,
+            "tip_timestamp":tip.timestamp,
             "issued_atoms":ledger.issued,"notes":ledger.notes,"mempool_transactions":count,
             "pow_algorithm":state.profile.pow_algorithm(),"xmrig_compatible":state.profile.xmrig_compatible(),
             "max_transaction_bytes":MAX_TRANSACTION_BYTES,"max_block_request_bytes":MAX_BLOCK_REQUEST_BYTES,
@@ -1270,14 +1274,17 @@ fn target_of(state: &NodeState, block: &Block) -> ApiResult<num_bigint::BigUint>
     }
     let parent = state
         .storage
-        .get_block(&block.header.prev_hash)
+        .get_block_header(&block.header.prev_hash)
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::internal("the block's parent is missing"))?;
     child_target(state, &parent)
 }
 
 /// The target of the block after `parent`.
-fn child_target(state: &NodeState, parent: &Block) -> ApiResult<num_bigint::BigUint> {
+fn child_target(
+    state: &NodeState,
+    parent: &impl AsRef<BlockHeader>,
+) -> ApiResult<num_bigint::BigUint> {
     let anchor = anchor_time(state)?;
     target_after(state, parent, anchor)
 }
@@ -1290,16 +1297,21 @@ fn anchor_time(state: &NodeState) -> ApiResult<Option<u64>> {
         .ok_or_else(|| ApiError::internal("not a Quantic chain"))?;
     Ok(state
         .storage
-        .get_canonical_block_by_height(height)
+        .get_canonical_block_header_by_height(height)
         .map_err(ApiError::internal)?
-        .map(|block| block.header.timestamp))
+        .map(|header| header.timestamp))
 }
 
 /// [`child_target`] with the anchor's time already read.
-fn target_after(state: &NodeState, parent: &Block, anchor: Option<u64>) -> ApiResult<num_bigint::BigUint> {
+fn target_after(
+    state: &NodeState,
+    parent: &impl AsRef<BlockHeader>,
+    anchor: Option<u64>,
+) -> ApiResult<num_bigint::BigUint> {
+    let parent = parent.as_ref();
     let anchor_height = super::asert_anchor_height_for_chain(state.profile.chain_id)
         .ok_or_else(|| ApiError::internal("not a Quantic chain"))?;
-    let anchor = if parent.header.block_height < anchor_height.max(super::GENESIS_HEIGHT) {
+    let anchor = if parent.block_height < anchor_height.max(super::GENESIS_HEIGHT) {
         0
     } else {
         anchor.ok_or_else(|| ApiError::internal("the ASERT anchor block is missing"))?
@@ -1360,7 +1372,7 @@ async fn mining_summary(
     blocking(permit, move || {
         let _gate = state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"))?;
         let tip = current_tip(state.profile, &state.storage)?;
-        let height = tip.header.block_height;
+        let height = tip.block_height;
         let anchor = anchor_time(&state)?;
         let next = target_after(&state, &tip, anchor)?;
         // Measured: the work the last blocks met over the time they took.
@@ -1368,24 +1380,25 @@ async fn mining_summary(
         let start = height.saturating_sub(MINING_WINDOW - 1).max(first);
         let mut measured = None;
         if height >= first {
+            // Headers only: 180 full blocks would be ~2 GB to read.
             let mut parent = state
                 .storage
-                .get_canonical_block_by_height(start - 1)
+                .get_canonical_block_header_by_height(start - 1)
                 .map_err(ApiError::internal)?
                 .ok_or_else(|| ApiError::internal("a canonical block is missing"))?;
-            let since = parent.header.timestamp;
+            let since = parent.timestamp;
             let mut work: u128 = 0;
             for at in start..=height {
-                let block = state
+                let header = state
                     .storage
-                    .get_canonical_block_by_height(at)
+                    .get_canonical_block_header_by_height(at)
                     .map_err(ApiError::internal)?
                     .ok_or_else(|| ApiError::internal("a canonical block is missing"))?;
                 let target = target_after(&state, &parent, anchor)?;
                 work = work.saturating_add(difficulty::work_for_target(&target));
-                parent = block;
+                parent = header;
             }
-            let span = tip.header.timestamp.saturating_sub(since).max(1);
+            let span = tip.timestamp.saturating_sub(since).max(1);
             measured = Some((height - start + 1, work, span));
         }
         let reward = subsidy(u32::try_from(height + 1).unwrap_or(u32::MAX));
@@ -1394,7 +1407,7 @@ async fn mining_summary(
             "algorithm":state.profile.xmrig_compatible().then_some("RandomX"),
             "xmrig_algo":state.profile.xmrig_compatible().then_some("rx/0"),
             "pow_algorithm":state.profile.pow_algorithm(),
-            "height":height,"last_block_timestamp":tip.header.timestamp,
+            "height":height,"last_block_timestamp":tip.timestamp,
             "target_block_secs":difficulty::IDEAL_BLOCK_SECS,
             "difficulty":u64::try_from(difficulty::work_for_target(&next)).unwrap_or(u64::MAX),
             "difficulty_bits":difficulty::bits_of_target(&next),
@@ -1437,11 +1450,11 @@ async fn block_stats(
         let start = end.saturating_sub(count - 1).max(super::GENESIS_HEIGHT);
         let anchor = anchor_time(&state)?;
         let mut parent = if start == super::GENESIS_HEIGHT {
-            state.profile.genesis_parent()
+            state.profile.genesis_parent().header
         } else {
             state
                 .storage
-                .get_canonical_block_by_height(start - 1)
+                .get_canonical_block_header_by_height(start - 1)
                 .map_err(ApiError::internal)?
                 .ok_or_else(|| ApiError::internal("a canonical block is missing"))?
         };
@@ -1454,7 +1467,7 @@ async fn block_stats(
                 .ok_or_else(|| ApiError::internal("a canonical block is missing"))?;
             let target = target_after(&state, &parent, anchor)?;
             let interval = (height > super::GENESIS_HEIGHT)
-                .then(|| block.header.timestamp.saturating_sub(parent.header.timestamp));
+                .then(|| block.header.timestamp.saturating_sub(parent.timestamp));
             entries.push(serde_json::json!({
                 "height":height,"timestamp":block.header.timestamp,"interval_secs":interval,
                 "difficulty_bits":difficulty::bits_of_target(&target),
@@ -1462,7 +1475,7 @@ async fn block_stats(
                 "transactions":block.quantic_transactions.len(),
                 "size_bytes":block.quantic_transactions.iter().map(Vec::len).sum::<usize>(),
             }));
-            parent = block;
+            parent = block.header;
         }
         let body = serde_json::json!({"height":tip,"blocks":entries});
         Ok(cached(json_response(StatusCode::OK, &body)?, "public, max-age=30"))
@@ -1777,7 +1790,7 @@ pub fn record_network_sample(state: &NodeState) -> Result<(), String> {
         .as_secs();
     let mut samples = history(state)?;
     samples.push(serde_json::json!({
-        "time":now,"height":tip.header.block_height,
+        "time":now,"height":tip.block_height,
         "outbound":peers["outbound"],"inbound":peers["inbound"],"known":peers["known"],
         "difficulty_bits":difficulty::bits_of_target(&next),
         "hashrate_estimate_hps":difficulty::network_hashrate_for_target(&next),
@@ -1944,14 +1957,14 @@ async fn submit_block(
             Err(e) => return Err(ApiError::invalid(e)),
         };
         let tip = current_tip(state.profile, &state.storage)?;
-        if tip.header.hash != old_tip.header.hash {
+        if tip.hash != old_tip.hash {
             let ledger = stark::branch(&state.storage, state.profile, &tip).map_err(ApiError::internal)?;
             state.mempool.lock().map_err(|_| ApiError::internal("mempool poisoned"))?.revalidate(&ledger);
         }
         let canonical = state.storage.get_canonical_block_by_height(block.header.block_height)
             .map_err(ApiError::internal)?.is_some_and(|b| b.header.hash == block.header.hash);
         json_response(status, &serde_json::json!({"accepted":true,"hash":block.header.hash,"height":block.header.block_height,
-            "canonical":canonical,"already_known":known,"tip_hash":tip.header.hash,"tip_height":tip.header.block_height}))
+            "canonical":canonical,"already_known":known,"tip_hash":tip.hash,"tip_height":tip.block_height}))
     }).await
 }
 
@@ -2515,6 +2528,12 @@ mod tests {
         let encoded_payment = payment.encode().unwrap();
         let lookup = format!("/transactions/{}", hex::encode(payment.txid()));
         assert_eq!(get(&app, &lookup).await.status(), StatusCode::NOT_FOUND);
+        // A payment's admission, the status, the mining figures and a
+        // template read the tip's header only: they answer the same with its
+        // body gone.
+        let tip_body = format!("block:{}", restored.header.hash);
+        let body = state.storage.get_raw(&tip_body).unwrap().unwrap();
+        state.storage.delete_raw(&tip_body).unwrap();
         assert_eq!(
             post(
                 &app,
@@ -2540,8 +2559,12 @@ mod tests {
         assert_eq!(again.status(), StatusCode::OK);
         assert_eq!(json(again).await["already_known"], true);
         assert_eq!(state.mempool.lock().unwrap().len(), 1);
+        assert_eq!(json(get(&app, "/status").await).await["height"], 1);
+        assert_eq!(get(&app, "/mining").await.status(), StatusCode::OK);
         let paid = solved_template(&app, &state, &bob.address()).await;
         assert_eq!(paid.quantic_transactions.len(), 2);
+        // Applying a block still reads its parent whole.
+        state.storage.put_raw(&tip_body, body).unwrap();
         let response = post(
             &app,
             "/blocks",
