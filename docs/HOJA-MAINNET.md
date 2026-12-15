@@ -74,15 +74,67 @@ está en las etapas, más abajo.
 
 ### Fase 3 (27/12 al 9/1): ensayo general 2 en la PC
 
-- [ ] El bloque 2 con hora vieja se rechaza, y la apertura normal anda.
-- [ ] Coinbase de varias salidas que maduran y se gastan.
+Lo del nodo se adelantó al 14 y 15/12, en una mainnet de ensayo en la PC
+(`C:\tmp\zoka-ensayo-fase3`, rama `ensayo-fase3`, binario de
+`mainnet-integracion`). Fueron 427 bloques en unas 15 h, con 9 nodos:
+
+- una semilla con la tesorería;
+- un minero con XMRig de 2 hilos;
+- cuatro autoridades del equipo y tres de afuera.
+
+La PC (4 núcleos) estaba compartida con el minero de la testnet y otras
+compilaciones: los tiempos son de una máquina cargada.
+
+- [x] El bloque 2 con hora vieja se rechaza, y la apertura normal anda
+      (14-15/12):
+  - Con la apertura a 3 h, `/mining/template` contesta «mining paused: the
+    mainnet opens at …». El Stratum de un nodo sin pares corta antes, con
+    «not connected to the network yet».
+  - El bloque 2 real de la cadena está fechado justo en la apertura.
+    - En un nodo con la apertura 1 s o 1 h más tarde se rechaza: «STARK
+      block dated before the mainnet opens».
+    - Con la apertura igual, o sin apertura, entra (`scripts/t1b.sh`).
+  - La apertura normal:
+    - El bloque 2 salió a la hora de la apertura, con 16 bits y 63 salidas.
+      Los seis nodos tenían el mismo.
+    - En 394 bloques la ASERT anduvo entre 24 min adelantada y 32 min
+      atrasada respecto de los 120 s por bloque, con 14 a 16 bits.
+    - Intervalo medio 124 s, mediana 92 s, aun con la PC cargada.
+- [x] Coinbase de varias salidas que maduran y se gastan (14-15/12):
+  - El minero usó `--share-to` con 33 direcciones y 63 salidas: pesos 4, 2
+    y 1, más 30 billeteras repetidas dos veces.
+  - Los otros nodos aceptaron todos los bloques desde el 2. Un bloque vacío
+    pesa 174 KB, unos 125 MB por día solo de coinbase.
+  - En el 361, m1 tenía 360 notas: 214,93 gastables y 42,99 inmaduras
+    (60 bloques × 0,71642).
+  - Pagó 1 ZOKA a m2, con 2 entradas y comisión 200. Tardó 2,1 s y se
+    confirmó en el 362.
+  - Las 30 billeteras repetidas gastaron después 56 pagos de 8 entradas
+    hechos solo con salidas del coinbase.
 - [ ] La misma frase da la misma `ZQ…` en ZSilent, la web, la CLI y el RPC.
 - [ ] Bitnex como ensayo de listado (en una rama local de Bitnex).
-- [ ] Fallas:
-  - una semilla caída;
-  - una y dos autoridades caídas;
-  - rotación de clave por altura;
-  - recuperación desde un respaldo.
+- [x] Fallas (15/12), con autoridad de 2 de 3 y una semilla
+      (`scripts/escenario.py`):
+  - **Semilla caída** en el 361:
+    - Los otros cinco siguieron conectados entre ellos, con bloques y
+      checkpoint.
+    - Al volver, la semilla se puso al día en 20 s.
+    - Ojo: la malla completa tarda unos 10 min en armarse al arrancar,
+      porque los pares se intercambian cada 600 s. Hasta entonces todos
+      cuelgan de la semilla.
+  - **Una autoridad caída** (a2): el checkpoint siguió con a1 + a4.
+  - **Dos autoridades caídas** (a2 y a4):
+    - Los bloques siguieron del 366 al 370 y el checkpoint quedó en el 363.
+    - La alerta saltó a los 2 min. Fue `tools/alerts-worker` corrido en la
+      PC, con el límite bajado a 4 bloques.
+    - Al volver, en 13 s el checkpoint pasó al 367 y la alerta se resolvió.
+  - **Rotación de clave por altura**: en el 12, a3 dio paso a a4. a3 firmó
+    hasta el 11 y a4 desde el 12.
+  - **Recuperación desde un respaldo**: la semilla, restaurada de una copia
+    de toda su carpeta hecha en el 371.
+    - Arrancó en 3 s y se puso al día en 17 s.
+    - `/treasury` vuelve a escanear desde cero tras cada reinicio
+      (`scanning: true` un rato) y después da lo mismo.
 - [x] Dificultad inicial fijada con el hashrate de la testnet (13/12):
       **queda en 16 bits**.
   - La testnet, del 29/11 al 12/12 (10.080 bloques de `/blocks/stats`):
@@ -149,6 +201,64 @@ está en las etapas, más abajo.
   - cuánto tarda ZKAPriv en el teléfono de 32 bits.
 
   Se suma a [MAINNET-CAPACITY.md](MAINNET-CAPACITY.md).
+
+  Lo del nodo se midió el 15/12 en la mainnet de ensayo. Faltan dos cosas:
+  9 minutos para la hora y la prueba en el teléfono.
+
+  - **Bloques:** 24 llenos, cada uno con 16 pagos de 8 entradas y de 12,97
+    a 13,02 MB.
+    - Del 395 al 418 salieron 23 llenos en 51 min; el otro tuvo 13 pagos.
+    - El intervalo fue de 133 s de media y 103 s de mediana.
+    - Al terminar los pagos, del 419 al 423, los bloques bajaron a entre 6
+      y 15.
+    - Se minaron 456 pagos.
+    - Armar cada pago, con su prueba y el envío, tardó 12,4 s de mediana y
+      25,5 s en el 10 % peor. Se armaban tres a la vez.
+  - **Validación:** con `quantic-pq import-block`, un proceso por bloque:
+    - un bloque lleno tarda 6,4 s de mediana (de 5,7 a 6,9);
+    - uno vacío, 2,0 s, que es lo fijo de abrir la base y RandomX;
+    - validar y guardar un bloque lleno lleva entonces unos 4,4 s, con la
+      PC compartida.
+  - **Nodo nuevo:** sincronizó los 427 bloques desde cero en 240 s.
+    - Los 393 primeros, en 44 s.
+    - Los 34 últimos, 30 de ellos con pagos, en 196 s: unos 6,5 s por
+      bloque lleno.
+  - **Memoria:** cada nodo usó 390 MB de mediana, con picos de 610 MB. El
+    minero con Stratum llegó a 1,25 GB.
+  - **CPU:** cada nodo usó del 12 al 13 % de un núcleo durante la hora. El
+    minero, el 39 %.
+  - **Disco: el doble de lo previsto.** La base crece 26 MB por bloque
+    lleno, no 13.
+    - El nodo guarda cada bloque como JSON, con las pruebas en
+      hexadecimal, y RocksDB no lo achica.
+    - Con bloques llenos serían unos 19 GB por día, no 9.
+    - Comprimido con zlib, el JSON queda en el 55 %, casi lo que pesa el
+      bloque.
+  - **Error encontrado y arreglado** en la rama `ensayo-fase3`. La prueba
+    es `head_names_the_tip_without_reading_its_body`, y no toca el
+    consenso.
+    - El problema: cada HEAD leía y decodificaba entero el bloque de la
+      punta, y los pares lo piden varias veces por segundo.
+    - Con un bloque lleno en la punta y sin bloques nuevos, cada nodo
+      gastaba del 37 al 40 % de un núcleo, y el minero el 49 %.
+    - La PC se ahogaba, y el XMRig del ensayo bajó a 30 H/s.
+    - Con el arreglo, lo mismo cuesta el 1 %, y XMRig volvió a 150 a
+      380 H/s.
+
+  Propuestas para la 5.4.0, sin hacer:
+  - Guardar los bloques comprimidos (zstd en RocksDB) o en binario. El
+    disco volvería a unos 13 MB por bloque lleno.
+  - Leer solo la cabecera de la punta en estos casos, porque hoy cada uno
+    decodifica 26 MB:
+    - en `/status`;
+    - al recibir cada pago (`SUBMIT_TX` y la bajada del mempool);
+    - en la plantilla del Stratum, que la lee dos veces cada 30 s.
+  - El mempool no se guarda en disco.
+    - Si todos los nodos se reinician a la vez, se pierden los pagos
+      pendientes, y la billetera no los reenvía.
+    - Sus notas quedan reservadas hasta que vencen, a los 30 bloques.
+    - Pasó en el ensayo con 40 pagos. En una actualización, los nodos se
+      reinician de a uno.
 - [x] **La regla de 2 de 3 a 4 de 6** (D12), con pruebas (13/12):
       `two_of_three_opens_to_four_of_six_and_neither_side_signs_alone`. El
       nodo y `zoka-light` leen el mismo archivo de autoridad y coinciden en
@@ -156,13 +266,60 @@ está en las etapas, más abajo.
   - antes de la altura alcanzan dos del equipo;
   - desde ella, ni las tres del equipo ni las tres de afuera solas;
   - sí cuatro, con cualquier mezcla.
-- [ ] **La rotación de 2 de 3 a 4 de 6 en nodos** (D12), con tres claves de
-      prueba en el papel de los operadores de afuera. Además:
+- [x] **La rotación de 2 de 3 a 4 de 6 en nodos** (D12), con tres claves de
+      prueba en el papel de los operadores de afuera (15/12). Además:
   - con 3 de las 6 caídas la finalidad se frena y salta la alerta;
   - con las nuestras solas no alcanza para firmar.
-- [ ] **La tesorería a la vista** (D11): la clave de vista completa de una
-      billetera de prueba muestra el saldo y los gastos en el explorador
-      del ensayo, y no deja gastar.
+
+  Cómo se hizo:
+  - Un archivo de autoridad nuevo agregó la rotación en el 383, con umbral 4
+    y las claves a1, a2, a4, o1, o2 y o3.
+  - Cinco nodos se reiniciaron con el archivo nuevo, en 7 s cada uno.
+  - Los tres de afuera sincronizaron 373 bloques desde cero, en 42 a 44 s.
+
+  Lo que pasó:
+  - Antes del 383 firmaron solas a1 + a2 (del 371 al 373).
+  - Desde el 383, con las del equipo solas (las de afuera apagadas):
+    - el checkpoint quedó en el 382 con la punta en el 388;
+    - saltó la alerta.
+  - Con las de afuera solas:
+    - El 385 se completó con firmas parciales del equipo de antes más o1.
+      Es legítimo.
+    - Desde el 386 no se firmó nada, con la punta en el 390, y saltó la
+      alerta.
+  - Con cuatro mezcladas se firmó:
+    - a1 + o1 + o2 + o3: el 387 en 10 s;
+    - a1 + a2 + o1 + o2: el 389 en 5 s.
+    - La alerta se resolvió.
+
+  **Para la mainnet:** un nodo que no tiene el archivo nuevo antes de la
+  altura sigue con la regla vieja. Lo mostró n3:
+  - aceptó el 385 con a1 + a2;
+  - rechaza los checkpoints con firmantes nuevos («malformed signed
+    checkpoint: signer»);
+  - sigue los bloques por trabajo, con el checkpoint viejo.
+
+  El 4 de 6 protege solo a los nodos y billeteras que ya tienen la rotación.
+  Por eso la release con la rotación tiene que salir con tiempo antes de la
+  altura (ver «Después del lanzamiento»), y el aviso tiene que pedir que
+  actualicen nodos, apps y exchanges. Queda como propuesta que el nodo diga
+  algo más claro que «malformed signed checkpoint: signer» cuando ve
+  firmantes que no conoce, por ejemplo «actualizá: hay una rotación de
+  autoridad que este nodo no tiene».
+- [x] **La tesorería a la vista** (D11), 15/12, por la API. El ZokaScan de
+      ensayo no se probó.
+  - `serve --treasury` con las claves de vista de Desarrollo, Liquidez y
+    Comunidad.
+  - `/treasury` muestra los saldos: 1.999.999,9994, 1.500.000 y 1.000.000.
+  - Muestra también los movimientos de Desarrollo: los tres pagos del
+    día L, uno por bloque. Cada uno tardó 3,4 s, 4,5 s y 2,9 s en armar la
+    prueba y enviarse.
+  - `/supply` marca `treasury: true`. El circulante, 504.344,0006, es lo
+    emitido menos lo que tiene la tesorería.
+  - Con la clave de vista, `restore` contesta «invalid recovery phrase»: la
+    clave no trae la de gasto.
+  - Detalle: `received_atoms` incluye el vuelto, y `change_atoms` lo da
+    aparte.
 - [ ] **El recorrido de los tokens del premine** (pedido del usuario el
       13/12). Lo practica el usuario de punta a punta, con billeteras de
       prueba, en una mainnet de ensayo en la PC; al final se tira todo:
