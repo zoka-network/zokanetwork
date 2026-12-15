@@ -245,20 +245,35 @@ compilaciones: los tiempos son de una máquina cargada.
     - Con el arreglo, lo mismo cuesta el 1 %, y XMRig volvió a 150 a
       380 H/s.
 
-  Propuestas para la 5.4.0, sin hacer:
-  - Guardar los bloques comprimidos (zstd en RocksDB) o en binario. El
-    disco volvería a unos 13 MB por bloque lleno.
-  - Leer solo la cabecera de la punta en estos casos, porque hoy cada uno
-    decodifica 26 MB:
-    - en `/status`;
-    - al recibir cada pago (`SUBMIT_TX` y la bajada del mempool);
-    - en la plantilla del Stratum, que la lee dos veces cada 30 s.
-  - El mempool no se guarda en disco.
-    - Si todos los nodos se reinician a la vez, se pierden los pagos
-      pendientes, y la billetera no los reenvía.
-    - Sus notas quedan reservadas hasta que vencen, a los 30 bloques.
-    - Pasó en el ensayo con 40 pagos. En una actualización, los nodos se
-      reinician de a uno.
+  Propuestas que salieron del ensayo, hechas el 15/12 en la rama
+  `almacen-bloques-mempool` (para la 5.4.1, sin consenso nuevo):
+  - [x] **Bloques en binario, con la cabecera aparte, y zstd en RocksDB.**
+    - Un bloque lleno ocupa lo que pesa, 12 a 13 MB, y un 7 % menos ya
+      comprimido: unos 9 GB por día con bloques llenos, no 19.
+    - Los bloques en JSON de un nodo anterior se siguen leyendo, y el nodo
+      los convierte solo, en segundo plano, la primera vez que arranca.
+    - Para volver a la 5.4.0, con el nodo parado:
+      `quantic-pq-node blocks-format --db DIR --to json`.
+    - Medido sobre una copia de la base de un nodo de la testnet (24.871
+      bloques): de 1,78 GB a 0,96 GB, y la conversión tardó 25 s. Los
+      bloques que da el API son idénticos byte a byte antes y después, y la
+      5.4.0 lee la base devuelta a JSON.
+    - El nodo nuevo, sobre esa base vieja, alcanzó a la red en 31 s mientras
+      la convertía.
+  - [x] **Solo la cabecera de la punta** en `/status`, al recibir cada pago
+    (`SUBMIT_TX` y la bajada del mempool), en la revalidación del mempool,
+    en la plantilla del Stratum y en `/mining`.
+    - `/mining` leía 180 bloques enteros: pasó de 527 ms a 7 ms.
+    - `/blocks/stats` pasó de 538 ms a 56 ms.
+    - Aplicar un bloque todavía lee entero a su padre: está en el código de
+      consenso, compartido con Zenith, y en binario cuesta milisegundos.
+  - [x] **El mempool se guarda en disco.**
+    - Cada pago se escribe en la base al entrar y se borra al salir.
+    - Al arrancar, el nodo vuelve a revisar los guardados, con la prueba, y
+      se queda con los que la cadena todavía acepta.
+    - Antes, si todos los nodos se reiniciaban a la vez, se perdían los
+      pagos pendientes, y sus notas quedaban reservadas hasta vencer, a los
+      30 bloques. Pasó en el ensayo con 40 pagos.
 - [x] **La regla de 2 de 3 a 4 de 6** (D12), con pruebas (13/12):
       `two_of_three_opens_to_four_of_six_and_neither_side_signs_alone`. El
       nodo y `zoka-light` leen el mismo archivo de autoridad y coinciden en
