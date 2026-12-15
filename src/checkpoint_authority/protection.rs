@@ -369,7 +369,15 @@ mod tests {
         assert_eq!(&seeds[32..], &[43u8; 32]);
         assert!(decode_backup(&bytes, "wrong").is_err());
         let mut tampered: Backup = serde_json::from_slice(&bytes).unwrap();
-        tampered.encrypted_seeds_hex.replace_range(100..102, "ff");
+        // Always a different byte: one time in 256 the ciphertext already has "ff".
+        let flipped = if &tampered.encrypted_seeds_hex[100..102] == "ff" {
+            "00"
+        } else {
+            "ff"
+        };
+        tampered
+            .encrypted_seeds_hex
+            .replace_range(100..102, flipped);
         assert!(
             decode_backup(&serde_json::to_vec(&tampered).unwrap(), "fixture password").is_err()
         );
