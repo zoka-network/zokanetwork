@@ -68,24 +68,37 @@ those of a busy 4-core machine.
 | A new node syncing 427 blocks from zero | 240 s: 44 s for the first 393, then about 6.5 s per full block |
 | Memory of a node | median 390 MB, peaks of 610 MB; the Stratum miner up to 1.25 GB |
 | CPU of a node during the full blocks | 12–13 % of one core; the Stratum miner 39 % |
-| Disk | **26 MB per full block** |
+| Disk | **26 MB per full block** (5.4.0; its own size, 12–13 MB, from 5.4.1: below) |
 
 What it showed:
 
-- **Disk is twice the block.**
-  - The node stores each block as JSON, with the proofs in hex, and the
-    database does not compress it.
-  - With every block full, that is about **19 GB a day**.
-  - Compressing the stored blocks, or storing them in binary, brings it
-    back to about the block's size: deflate alone leaves the JSON at 55 %.
+- **Disk was twice the block, fixed from 5.4.1.**
+  - Up to 5.4.0 the node stored each block as JSON, with the proofs in hex,
+    and the database did not compress it: about **19 GB a day** with every
+    block full.
+  - From 5.4.1 a block is stored in binary, its header apart, and the
+    database compresses its settled data with zstd. A full block takes about
+    its own size, 12–13 MB, and ~7 % less once compressed (proofs are close
+    to random): some **9 GB a day** with every block full.
+  - Measured on a copy of a testnet node's database (24,871 blocks, 15/12):
+    1.78 GB in 5.4.0, 0.96 GB after the conversion, which took 25 s. A node
+    converts an older database by itself, in the background, the first time
+    it runs.
 - **A full block at the tip cost every node CPU, found and fixed.**
   - Each HEAD request, which peers send several times a second, read and
     decoded the whole tip block.
   - With a full block at the tip and no new blocks, every node used 37–40 %
     of a core.
   - Since the fix, the same idle node uses about 1 %.
-  - Other paths still decode the whole tip: `/status`, each incoming payment
-    and the Stratum template. They are next.
+  - From 5.4.1, `/status`, each incoming payment, the mempool's revalidation,
+    the Stratum template and `/mining` read only the tip's header. `/mining`
+    went from 527 ms to 7 ms on the same database, and reading a full block
+    from the API from 0.5–2.3 s to 0.2–0.6 s.
+- **The mempool survives a restart from 5.4.1.** Each payment is written to
+  the database when it is accepted and deleted when it leaves; at start the
+  node checks the stored ones again, proofs included, and keeps those the
+  chain still takes. In the rehearsal, restarting every node at once had
+  lost 40 pending payments.
 
 ## When the limit goes up
 
