@@ -1678,6 +1678,10 @@ async fn serve(options: Options) -> Result<(), String> {
     let mut state = new_state(db, network).await?;
     let profile = state.profile;
     pre_genesis.check(profile)?;
+    let waiting = state.mempool.lock().map_err(|_| "mempool poisoned")?.len();
+    if waiting > 0 {
+        eprintln!("STARK mempool: {waiting} payment(s) kept from the last run");
+    }
     // The treasury wallets the explorer shows and the circulating supply
     // leaves out (`stark_treasury`, D11 of the mainnet sheet).
     if let Some(path) = options.get("--treasury") {

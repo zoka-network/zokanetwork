@@ -2,6 +2,7 @@
 //! Its chains have their own ids (see [`Profile`]). Public v1 chains cannot
 //! accept this format.
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -653,14 +654,77 @@ pub fn mine(
     Ok(block)
 }
 
+/// Where a node keeps the payments of its mempool, one key each (this prefix
+/// and the txid in hex, the encoded transaction): a restart, or a window
+/// closed by mistake, does not drop the payments that were waiting.
+const MEMPOOL_KEY: &str = "quantic:stark:mempool:";
+
+fn mempool_key(txid: &[u8; 32]) -> String {
+    format!("{MEMPOOL_KEY}{}", hex::encode(txid))
+}
+
 /// Bounded mempool with proof validation, conflicting-spend rejection and
 /// revalidation against the canonical state after a tip change/reorganization.
 #[derive(Default)]
 pub struct Mempool {
     transactions: BTreeMap<[u8; 32], Transaction>,
     bytes: usize,
+    /// Where it keeps each payment while it holds it ([`Mempool::restore`]).
+    /// None: in memory only (a wallet's local pool, most tests).
+    store: Option<Arc<RocksDbStorage>>,
 }
+
+/// What [`Mempool::restore`] found on disk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Restored {
+    /// Payments back in the pool.
+    pub kept: usize,
+    /// Payments the chain no longer takes (mined meanwhile, spent, their
+    /// anchor too old) or that could not be read: deleted.
+    pub dropped: usize,
+}
+
 impl Mempool {
+    /// A pool that keeps its payments in `storage`, holding again those a
+    /// previous run left there that `state` (the tip's ledger) still takes.
+    /// Each one is checked as when it first came, proof included.
+    pub fn restore(
+        storage: Arc<RocksDbStorage>,
+        state: &impl LedgerState,
+    ) -> Result<(Self, Restored), String> {
+        let mut pool = Self::default();
+        let mut restored = Restored::default();
+        let mut stale = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let page = storage
+                .raw_with_prefix(MEMPOOL_KEY, after.as_deref(), 64)
+                .map_err(err)?;
+            let Some((last, _)) = page.last() else {
+                break;
+            };
+            after = Some(last.clone());
+            for (key, bytes) in page {
+                let admitted = Transaction::decode(&bytes).map_err(err).and_then(|tx| {
+                    if mempool_key(&tx.txid()) != key {
+                        return Err("stored under another txid".into());
+                    }
+                    pool.insert(state, tx)
+                });
+                match admitted {
+                    Ok(()) => restored.kept += 1,
+                    Err(_) => {
+                        restored.dropped += 1;
+                        stale.push(key);
+                    }
+                }
+            }
+        }
+        let stale: Vec<&str> = stale.iter().map(String::as_str).collect();
+        storage.write_raw_batch(&[], &stale).map_err(err)?;
+        pool.store = Some(storage);
+        Ok((pool, restored))
+    }
     pub fn len(&self) -> usize {
         self.transactions.len()
     }
@@ -678,7 +742,8 @@ impl Mempool {
         self.transactions.get(txid)
     }
     pub fn insert(&mut self, state: &impl LedgerState, tx: Transaction) -> Result<(), String> {
-        let size = tx.encode().map_err(err)?.len();
+        let encoded = tx.encode().map_err(err)?;
+        let size = encoded.len();
         if self.transactions.contains_key(&tx.txid()) {
             return Err("already in mempool".into());
         }
@@ -695,18 +760,38 @@ impl Mempool {
             return Err("conflicting mempool nullifier".into());
         }
         rules::check_transfer(state, &tx).map_err(err)?;
+        let txid = tx.txid();
+        // On disk before it is in the pool: a payment the node accepted is
+        // one a restart keeps.
+        if let Some(store) = &self.store {
+            store
+                .put_raw(&mempool_key(&txid), encoded)
+                .map_err(|e| format!("STARK mempool storage: {e}"))?;
+        }
         self.bytes += size;
-        self.transactions.insert(tx.txid(), tx);
+        self.transactions.insert(txid, tx);
         Ok(())
     }
     pub fn revalidate(&mut self, state: &impl LedgerState) {
-        self.transactions
-            .retain(|_, tx| rules::check_transfer(state, tx).is_ok());
+        let mut gone = Vec::new();
+        self.transactions.retain(|txid, tx| {
+            let keep = rules::check_transfer(state, tx).is_ok();
+            if !keep {
+                gone.push(mempool_key(txid));
+            }
+            keep
+        });
         self.bytes = self
             .transactions
             .values()
             .map(|t| t.encode().map(|v| v.len()).unwrap_or(0))
             .sum();
+        if let Some(store) = &self.store {
+            let gone: Vec<&str> = gone.iter().map(String::as_str).collect();
+            // A key left behind by a failed write is judged again at the
+            // next start, and dropped then.
+            let _ = store.write_raw_batch(&[], &gone);
+        }
     }
     pub fn select(&self) -> Vec<Transaction> {
         let mut size = 0usize;
@@ -739,6 +824,72 @@ mod tests {
     };
     const P: Profile = Profile::REGTEST;
     const CHAIN: &str = P.chain_id;
+
+    #[test]
+    fn a_restart_keeps_the_waiting_payments_and_drops_the_mined_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(RocksDbStorage::new(dir.path()).unwrap());
+        let alice = Account::from_seed(&[7; 32], 3, 0).unwrap();
+        let bob = Account::from_seed(&[8; 32], 3, 0).unwrap();
+        let genesis = mine(&db, P, &P.genesis_parent(), &alice.address(), vec![], 1_700_000_000).unwrap();
+        apply_block(&db, CHAIN, &genesis).unwrap();
+        let ledger = full_ledger(&db, P, &genesis).unwrap();
+        let cb = decode(&genesis).unwrap().remove(0);
+        let (note, _) = alice
+            .receive(cb.statement.commitments[0], &cb.envelopes[0])
+            .unwrap();
+        let payment = transfer(
+            &alice,
+            ledger.tree.root(),
+            vec![Input {
+                key: alice.spend.clone(),
+                note,
+                path: ledger.tree.path(0).unwrap(),
+            }],
+            vec![
+                Payment::new(bob.address(), ATOMS),
+                Payment::new(alice.address(), PREMINE - ATOMS - 200),
+            ],
+            200,
+            zoka_pq_pool::ledger::proof_version_for(3, ledger.height + 1),
+        )
+        .unwrap();
+        let key = mempool_key(&payment.txid());
+        let on_tip = |tip: &Block| branch(&db, P, tip).unwrap();
+
+        // Nothing on disk yet: an empty pool, which keeps what it takes.
+        let (mut pool, restored) = Mempool::restore(db.clone(), &on_tip(&genesis)).unwrap();
+        assert_eq!(restored, Restored::default());
+        pool.insert(&on_tip(&genesis), payment.clone()).unwrap();
+        assert_eq!(db.get_raw(&key).unwrap().unwrap(), payment.encode().unwrap());
+        // A payment it refuses is not kept.
+        assert!(pool.insert(&on_tip(&genesis), payment.clone()).is_err());
+        assert_eq!(db.raw_with_prefix(MEMPOOL_KEY, None, 10).unwrap().len(), 1);
+        drop(pool);
+
+        // A restart: the payment is waiting again, ready for the next block.
+        let (mut pool, restored) = Mempool::restore(db.clone(), &on_tip(&genesis)).unwrap();
+        assert_eq!(restored, Restored { kept: 1, dropped: 0 });
+        let waiting: Vec<_> = pool.select().iter().map(Transaction::txid).collect();
+        assert_eq!(waiting, vec![payment.txid()]);
+
+        // Mined: the pool forgets it, on disk too.
+        let paid = mine(&db, P, &genesis, &bob.address(), pool.select(), 1_700_000_120).unwrap();
+        apply_block(&db, CHAIN, &paid).unwrap();
+        pool.revalidate(&on_tip(&paid));
+        assert!(pool.is_empty());
+        assert!(db.get_raw(&key).unwrap().is_none());
+
+        // What a node left behind (it stopped before the block came) and an
+        // unreadable leftover are dropped at the next start.
+        db.put_raw(&key, payment.encode().unwrap()).unwrap();
+        db.put_raw(&format!("{MEMPOOL_KEY}{}", "00".repeat(32)), vec![1, 2, 3])
+            .unwrap();
+        let (pool, restored) = Mempool::restore(db.clone(), &on_tip(&paid)).unwrap();
+        assert_eq!(restored, Restored { kept: 0, dropped: 2 });
+        assert!(pool.is_empty());
+        assert!(db.raw_with_prefix(MEMPOOL_KEY, None, 10).unwrap().is_empty());
+    }
 
     #[test]
     fn real_node_import_reorg_and_restart_with_private_stark_payments() {
