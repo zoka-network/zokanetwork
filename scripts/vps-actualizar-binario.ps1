@@ -52,6 +52,12 @@ for i in $(seq 1 30); do
 done
 if [ $started != yes ]; then
   systemctl stop zoka-seed
+  # Desde la 5.4.1 el nodo pasa los bloques a binario apenas arranca, y las
+  # versiones anteriores no los leen: antes de volver, la base vuelve a JSON.
+  db=$(grep -o -- '--db [^ ]*' /etc/systemd/system/zoka-seed.service | head -1 | cut -d' ' -f2)
+  if /usr/local/bin/zoka quantic-pq-node --help 2>&1 | grep -q blocks-format; then
+    runuser -u zoka -- /usr/local/bin/zoka quantic-pq-node blocks-format --db "$db" --to json
+  fi
   install -m 0755 /usr/local/bin/zoka-$old /usr/local/bin/zoka
   systemctl start zoka-seed
   echo "la semilla $VERSION no arranco como autoridad: volvio la $old"
