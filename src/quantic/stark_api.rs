@@ -148,14 +148,18 @@ impl NodeState {
             .and_then(|marker| Profile::for_chain(&marker))
             .ok_or("STARK API requires a database marked with a STARK v2 chain id")?;
         let parent = current_tip(profile, &storage).map_err(|e| e.message)?;
-        stark::branch(&storage, profile, &parent)?;
+        // The payments a previous run left waiting, those the tip still takes.
+        let (mempool, _) = {
+            let ledger = stark::branch(&storage, profile, &parent)?;
+            stark::Mempool::restore(storage.clone(), &ledger)?
+        };
         let peers = Peers::new(PeerBook::load(&storage, profile));
         // Records from 5.1.x get a time once, so a full directory can make room.
         stark_directory::prepare(&storage).map_err(|e| e.to_string())?;
         Ok(Self {
             profile,
             storage,
-            mempool: Arc::new(Mutex::new(stark::Mempool::default())),
+            mempool: Arc::new(Mutex::new(mempool)),
             gate: Arc::new(Mutex::new(())),
             work: Arc::new(Semaphore::new(MAX_CRYPTO_WORKERS)),
             peers,
