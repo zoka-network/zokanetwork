@@ -3,8 +3,227 @@
 Primera versión: 22/10/2026, un borrador de diseño de un pool. Actualizado el
 23/10/2026, después de que el usuario pidiera apuntar a los pools grandes y a
 P2Pool, con opciones Stratum. **Rehecho el 26/11/2026 para la testnet v3
-(STARK):** la sección que sigue manda; lo de abajo de «Historia (octubre,
-Quantic v1)» describe la red de Orchard y queda como antecedente.
+(STARK).** El 17/12/2026 se sumó, arriba de todo, la propuesta de un pool
+oficial sin custodia. Lo de abajo de «Historia (octubre, Quantic v1)»
+describe la red de Orchard y queda como antecedente.
+
+## 17/12/2026: pool oficial sin custodia (para aprobar)
+
+El usuario preguntó si conviene tener antes de la mainnet un pool propio en
+`pool.zoka.network`, con su web y su código. La respuesta es que sí, con dos
+condiciones: que sea **sin custodia** y que **no frene el lanzamiento**.
+
+Esto cambia la decisión del 27/11 («Zoka no opera ningún pool»). Aquella
+hablaba de pools con custodia, y este no la tiene, pero igual Zoka pasaría a
+operar un pool. Lo decide el usuario.
+
+### Por qué antes de la mainnet
+
+- **Los mineros chicos.** Cuando la red crezca, una PC común puede pasar días
+  sin encontrar un bloque. Si no hay un pool sin custodia, aparece uno de
+  terceros que cobra por los mineros y les paga después. Si ese pool
+  desaparece con las monedas, el daño se lo lleva el nombre de Zoka.
+- **Los listados.** miningpoolstats y algunos exchanges miran si una moneda
+  tiene pools.
+- **La base ya existe.** El coinbase paga hasta 64 salidas (mainnet desde el
+  bloque 2, testnet desde el 25.000) y `stark::template_paying` reparte por
+  peso. Lo usa `--share-to`, con una lista fija.
+- **No toca el consenso.** Si el día L no está listo, la mainnet sale igual
+  y el pool se suma después, sin actualización de red.
+
+### Qué es
+
+- **Un modo del nodo**, `serve --pool`, y no un programa aparte. Es el
+  Stratum de hoy con una cuenta de aciertos por dirección y un único trabajo
+  para todos los mineros. Cada conexión conserva su extranonce.
+- **Cada bloque del pool paga a sus mineros en su propio coinbase.** El pool
+  nunca tiene monedas: no hay saldo para retirar ni una billetera que se
+  pueda robar. Lo único que guarda es la cuenta de quién aportó cuánto y
+  cuánto cobró.
+- **Cada minero ve su pago en su billetera**, en el bloque que indica la web.
+  La cadena no muestra a quién le paga un coinbase, así que la web publica
+  el reparto y cada uno comprueba el suyo.
+
+### Cómo se reparte (PPLNS con cuenta)
+
+1. **Los aciertos.** Cada acierto suma su dificultad a la dirección que entró
+   en el login. El nombre del trabajador solo sirve para la web.
+2. **La ventana.** Son los últimos aciertos que suman el doble de la
+   dificultad de la red, es decir, unos dos bloques de trabajo.
+3. **El bloque encontrado.** Cuando un bloque del pool queda canónico, su
+   recompensa (subsidio más comisiones, menos la comisión del pool) se anota
+   a los que están en la ventana, en proporción a lo que aportaron.
+4. **El pago.** Cada plantilla les paga primero a los que tienen más anotado
+   sin cobrar, hasta K salidas y con un pago mínimo.
+   - El coinbase tiene que repartir entera la recompensa del bloque que se
+     arma. Si lo anotado no alcanza, como pasa en los primeros bloques, el
+     resto se reparte por la ventana y queda en la cuenta como adelanto.
+5. **El descuento.** Cuando el bloque con esos pagos queda canónico, se
+   descuenta lo pagado. Si queda huérfano, no se descuenta nada.
+6. **La maduración.** Los pagos maduran a los 60 bloques, como cualquier
+   coinbase.
+
+Así el tope de salidas no deja a nadie afuera: el que no entra en un bloque,
+entra primero en el siguiente.
+
+### Pocas salidas y un pago mínimo
+
+- **El costo de cada salida.** Pesa unos 2,6 KB, y cada billetera liviana
+  tiene que probarla al escanear.
+  - En el ensayo de la fase 3, un bloque vacío con 63 salidas pesó 174 KB:
+    unos 125 MB por día de cadena, solo de coinbase.
+- **Propuesta:** hasta **16 salidas por bloque** (15 mineros más la comisión)
+  y un **pago mínimo de 1 ZOKA**. Con 12 ZOKA por bloque, nadie espera mucho
+  y la cadena no crece de más.
+
+### La dificultad de cada minero
+
+- **Hoy:** un acierto es 16 veces más fácil que un bloque, igual para todos.
+  Un minero chico tardaría minutos en mandar uno.
+- **En el pool:** cada conexión tiene su propia dificultad (vardiff), que se
+  ajusta para un acierto cada unos 15 s, con un piso. XMRig toma el `target`
+  de cada trabajo, así que no cambia nada de su lado.
+- **El costo.** El nodo ya recalcula con RandomX el hash de cada acierto. Con
+  1.000 mineros serían unos 70 hashes por segundo. Hay que medirlo en el
+  servidor.
+
+### Lo que se guarda
+
+La ventana, la cuenta y los bloques del pool van en la base del nodo, en una
+familia de columnas propia, para que un reinicio no borre nada.
+
+### Protecciones
+
+- **Las de hoy:** aciertos repetidos, trabajos viejos, tope de conexiones y
+  direcciones de depósito con código.
+- **Nuevas:**
+  - tope de conexiones por IP;
+  - cortar a quien manda aciertos inválidos;
+  - login solo con la dirección completa o la corta. La corta, solo si el
+    directorio la conoce, y las billeteras se reanotan cada semana.
+- **Sin defensa completa:** contra quien retiene los bloques que encuentra
+  (*block withholding*). Es un riesgo de todos los pools, y en la web se ve
+  como mala suerte.
+
+### API, web y ZSilent
+
+- **API**, por un túnel como el de api.zokascan.cc:
+  - `/pool/stats`: el hashrate estimado, la parte de la red que tiene el
+    pool, los mineros, los bloques, la comisión y la ventana;
+  - `/pool/blocks`: los bloques del pool, cada uno con su reparto y un
+    enlace a ZokaScan;
+  - `/pool/miner/<dirección>`: el hashrate, los trabajadores, los aciertos
+    en la ventana, lo anotado y los pagos.
+- **pool.zoka.network:** una web estática en Cloudflare Pages, negro y vidrio
+  como ZokaScan, con GitHub, X y Discord al pie. Tiene:
+  - el comando de XMRig listo para copiar;
+  - un buscador por dirección;
+  - los bloques;
+  - preguntas frecuentes («el pool nunca tiene tus monedas»).
+- **Formato de la API** (JSON; montos en atoms como enteros, dificultades
+  grandes como texto decimal, horas en segundos Unix). La web y el nodo se
+  hacen en paralelo contra esto:
+
+  ```text
+  GET /pool/stats
+  { "network": "testnet" | "mainnet", "coin": "ZKA" | "ZOKA",
+    "atoms_per_coin": u64, "height": u64,
+    "network_difficulty": "…", "network_hashrate": f64,
+    "pool_hashrate": f64, "pool_share_of_network": f64,
+    "miners": u32, "workers": u32,
+    "fee_percent": f64, "min_payout_atoms": u64, "max_outputs": u32,
+    "window_difficulty": "…", "blocks_found": u64,
+    "last_block": { "height": u64, "hash": "…", "time": u64 } | null,
+    "stratum": "stratum.pool.zoka.network:3333", "updated": u64 }
+
+  GET /pool/blocks?limit=50&before=<altura>
+  { "blocks": [ { "height": u64, "hash": "…", "time": u64,
+      "reward_atoms": u64, "fee_atoms": u64, "payments": u32,
+      "paid_atoms": u64, "confirmations": u64,
+      "status": "pending" | "mature" | "orphaned" } ] }
+
+  GET /pool/miner/<dirección corta o completa>
+  { "address": "ZQ…", "hashrate": f64, "hashrate_1h": f64,
+    "workers": [ { "name": "…", "hashrate": f64, "last_share": u64 } ],
+    "window_difficulty": "…", "window_fraction": f64,
+    "credit_atoms": i64, "paid_atoms": u64,
+    "payments": [ { "height": u64, "hash": "…", "atoms": u64,
+      "status": "pending" | "mature" | "orphaned" } ] }
+  ```
+
+  `credit_atoms` es lo anotado sin cobrar. Si es negativo, es un adelanto.
+  Una dirección desconocida devuelve 404. La lista de bloques no publica a
+  quién le pagó cada uno, solo cuántos pagos hubo y su total: cada minero
+  busca su dirección.
+- **El Stratum no pasa por Cloudflare.** Es TCP directo a la IP del servidor
+  (`stratum.pool.zoka.network:3333`, sin proxy), así que la IP queda a la
+  vista.
+- **ZSilent:** en la sección de minería, «Minar en el pool» arma la
+  configuración de XMRig con el pool y la dirección de la billetera.
+
+### Privacidad
+
+Entrar con una dirección le dice al pool qué dirección mina y desde qué IP.
+También lo ve en la web quien busque esa dirección. La guía va a recomendar
+una billetera solo para minar y, a quien quiera, XMRig por Tor, que acepta
+SOCKS5.
+
+### Dónde corre
+
+- **Contabo.** Prohíbe minar en sus VPS. Un pool no mina, pero sus reglas no
+  hablan de pools: hay que preguntarles por escrito antes. Si dicen que no,
+  va a otro servidor.
+- **Recursos.** Un nodo de la mainnet usa unos 400 MB, y en el ensayo de la
+  fase 3 el nodo con Stratum llegó a 1,25 GB. Los VPS tienen 8 GB y ya van a
+  llevar la testnet y la mainnet. Se mide antes de elegir.
+- **Nunca en la PC del usuario:** no se pueden abrir puertos, y la PC queda
+  libre.
+
+### Concentración
+
+Un pool del equipo, sumado a los checkpoints del equipo, puede atraer
+críticas si junta la mayor parte del hashrate. Por eso:
+- la web muestra la parte de la red que tiene el pool;
+- el código está en el nodo (`serve --pool`), así que cualquiera puede montar
+  el suyo.
+
+### Calendario propuesto
+
+1. **17/12:** este diseño. No se escribe código hasta que termine la hora de
+   bloques llenos de la fase 3, que necesita la CPU de la PC.
+2. **Fines de diciembre:** el modo pool en el nodo, en una rama local, con
+   pruebas en regtest, y la web.
+3. **Mediados de enero:** el pool de la testnet en línea durante dos semanas,
+   con un nodo que sale como versión sin consenso nuevo.
+4. **Día L:** el pool de la mainnet desde la apertura, y ZSilent Mainnet con
+   la opción del pool.
+
+### Lo que decide el usuario
+
+- Si Zoka opera el pool (cambia la decisión del 27/11).
+- La comisión, 0 % o 1 %, y a qué billetera va. Propuesta: Comunidad, que
+  tiene la clave de vista publicada.
+- El pago mínimo y las salidas por bloque. Propuesta: 1 ZOKA y 16.
+- El servidor: preguntarle a Contabo o pasar directo a otro.
+- Los nombres. Propuesta: `pool.zoka.network` para la mainnet y
+  `testnet.pool.zoka.network` para la testnet.
+- El texto del roadmap. Hoy dice «Mining pools: Monero pool software and a
+  pool tab in ZSilent»; pasaría a «An official pool without custody, paid in
+  the block itself, and a pool option in ZSilent».
+
+### Decisión provisoria (17/12/2026)
+
+El usuario delegó («no pares… tú ya sabes todo lo que hay que hacer»). Queda
+así hasta que diga otra cosa:
+
+- **El código y la web se hacen** con los valores de la propuesta. La
+  comisión se configura al arrancar (`--pool-fee`) y en la testnet es 0 %.
+  El pago mínimo es 1 y hay 16 salidas.
+- **El pool no se pone en línea hasta tener servidor.** Antes de correrlo en
+  un VPS de Contabo se les pregunta por escrito, porque una suspensión de la
+  cuenta se llevaría las semillas de la testnet. El mensaje lo manda el
+  usuario.
+- **Nada se publica** (roadmap, web, release) sin pasar por la hoja.
 
 ## 26/11/2026: diseño para la testnet v3 (para aprobar)
 
