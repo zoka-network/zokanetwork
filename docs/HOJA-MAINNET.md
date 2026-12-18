@@ -112,7 +112,9 @@ compilaciones: los tiempos son de una máquina cargada.
   - Las 30 billeteras repetidas gastaron después 56 pagos de 8 entradas
     hechos solo con salidas del coinbase.
 - [ ] La misma frase da la misma `ZQ…` en ZSilent, la web, la CLI y el RPC.
-- [ ] Bitnex como ensayo de listado (en una rama local de Bitnex).
+- [x] Bitnex como ensayo de listado (17/12, rama local `ensayo-mainnet` de
+      Bitnex): depósito a una `ZQ…`, crédito, finalidad, retiros y fallas a
+      propósito. El detalle está en la etapa 6.
 - [x] Fallas (15/12), con autoridad de 2 de 3 y una semilla
       (`scripts/escenario.py`):
   - **Semilla caída** en el 361:
@@ -191,7 +193,7 @@ compilaciones: los tiempos son de una máquina cargada.
   El CPU no es el límite: es el disco. Con bloques llenos, la cadena crece
   unos 9 GB por día, y los VPS tienen unos 70 GB libres. Está en
   [MAINNET-CAPACITY.md](MAINNET-CAPACITY.md), que se publica con la mainnet.
-- [ ] **Bloques llenos durante una hora** (D13): 16 pagos por bloque, de la
+- [x] **Bloques llenos durante una hora** (D13): 16 pagos por bloque, de la
       forma más pesada (8 entradas → 2 salidas), en una red de ensayo. Se
       mide:
   - el tiempo de validación por bloque en una máquina como los VPS
@@ -202,8 +204,8 @@ compilaciones: los tiempos son de una máquina cargada.
 
   Se suma a [MAINNET-CAPACITY.md](MAINNET-CAPACITY.md).
 
-  Lo del nodo se midió el 15/12 en la mainnet de ensayo. Faltan dos cosas:
-  9 minutos para la hora y la prueba en el teléfono.
+  Lo del nodo se midió el 15/12 en la mainnet de ensayo (51 minutos), y la
+  hora entera y el teléfono el 17/12 (abajo, después del 15/12).
 
   - **Bloques:** 24 llenos, cada uno con 16 pagos de 8 entradas y de 12,97
     a 13,02 MB.
@@ -244,6 +246,51 @@ compilaciones: los tiempos son de una máquina cargada.
     - La PC se ahogaba, y el XMRig del ensayo bajó a 30 H/s.
     - Con el arreglo, lo mismo cuesta el 1 %, y XMRig volvió a 150 a
       380 H/s.
+
+  **La hora entera, 17/12** (nodo 5.4.1, génesis de ensayo nuevo en la PC,
+  los mismos seis nodos y 30 billeteras pagando de a tres; rama
+  `fase3-llenos-bitnex`). Se hizo un génesis nuevo porque la cadena del 15/12
+  estaba unas 50 horas atrasada contra la ASERT y no hay reloj simulado.
+  - **Bloques:** todos los bloques minados durante **67 minutos** salieron
+    llenos: 14 seguidos (del 109 al 122), cada uno con 16 pagos de 8
+    entradas y de 12,99 a 13,03 MB. Se armaron 225 pagos, sin un error.
+  - **La PC no estaba libre:** durante toda la hora hubo dos juegos abiertos
+    (Fortnite, cerca de un cuarto de la CPU, y Roblox, cerca de un quinto)
+    además del XMRig de la testnet. El XMRig del ensayo bajó a 18-70 H/s
+    (el 15/12, 150-380), así que salieron 14 bloques y no 30:
+    - intervalo de 316 s de media y 246 de mediana; la dificultad bajó de 14
+      bits al piso de 12 en la hora, y los últimos intervalos fueron de 80 a
+      215 s;
+    - armar cada pago tardó 22,8 s de mediana y 34,5 en el 10 % peor.
+  - **Validación** (`import-block`, un proceso por bloque, medida a las
+    23 h con Roblox todavía abierto): un bloque lleno, 8,8 s de mediana (de
+    7,9 a 9,7); uno vacío, 3,2 s.
+  - **Disco: 13,05 MB por bloque lleno** en una base que importó los
+    bloques (el 15/12, 26 MB), y 178 KB por bloque vacío. Los nodos en
+    marcha crecieron unos 15,8 MB por bloque lleno: lo demás son archivos
+    de la base sin compactar (lo más probable, la copia de cada pago que
+    guarda el mempool hasta que se mina).
+  - **Nodo nuevo:** 287 bloques desde cero en 123 s; unos 6,3 s por bloque
+    lleno, como el 15/12.
+  - **Memoria:** cada nodo, de 383 a 391 MB de mediana y picos de 500 a
+    522 MB. El minero con Stratum, 1,0 GB de mediana y 1,45 GB de pico.
+  - **CPU:** cada nodo, el 3,6 % de un núcleo; el minero, el 13 %.
+  - **ZKAPriv en el teléfono de 32 bits** (Samsung A13, Exynos 850 de ocho
+    núcleos): el motor de la app (`LightWallet::add_page_for`), armado para
+    armeabi-v7a y corrido por `adb shell` contra el nodo del ensayo
+    (`examples/read_pages.rs`, sin APK y sin tocar la app instalada):
+    - los 14 bloques llenos (1.330 salidas, 3,7 MB) en **3,5 s** de trabajo
+      más 0,2 s de descarga, en páginas de 100 como pide la app (tres
+      vueltas: 3,53, 3,55 y 3,55 s). En la PC, el mismo binario tardó 1,2 s;
+    - 2,7 ms por salida; un bloque lleno solo, 0,55 s, y uno vacío, 0,37 s;
+    - la cadena entera (274 bloques, 17.650 salidas, 48 MB), 42 s;
+    - una hora a ritmo completo (unas 1.000 salidas con un coinbase de una)
+      serían unos 3 s, y un día de bloques llenos, un minuto y 62 MB. Es
+      el motor solo: falta medir la app entera en el teléfono.
+  - El 15/12 y el 17/12 juntos cubren la hora; falta una hora a ritmo
+    completo (30 bloques) en una máquina con la CPU libre, y lo mismo en un
+    servidor como las semillas. Quedó en
+    [MAINNET-CAPACITY.md](MAINNET-CAPACITY.md#an-hour-of-full-blocks).
 
   Propuestas que salieron del ensayo, hechas el 15/12 en la rama
   `almacen-bloques-mempool` (para la 5.4.1, sin consenso nuevo):
@@ -751,8 +798,8 @@ tira:
   - [x] XMRig y pagos con la billetera de línea de comandos (a la `ZQ…`
         corta y a una de exchange).
   - [ ] Las apps: con sus builds de mainnet apuntando al ensayo (T−7).
-- [ ] Bitnex contra la red de ensayo: depósito, crédito, finalidad y retiro
-      (etapa 6).
+- [x] Bitnex contra la red de ensayo: depósito, crédito, finalidad y retiro
+      (17/12, etapa 6).
 - [x] Fallas provocadas:
   - una semilla caída, y toda la red reiniciada a la vez;
   - una autoridad caída (siguió con 2 de 3) y dos caídas (se frenó la
@@ -968,7 +1015,7 @@ En todas, para la mainnet (decidido el 9/12):
 
 ### Etapa 6: exchanges y listado
 
-- [ ] Kit de la mainnet probado de punta a punta con Bitnex.
+- [x] Kit de la mainnet probado de punta a punta con Bitnex (17/12).
   - [x] **Ensayo del kit, 10/12**, en la PC con el perfil de la mainnet y
         todo desechable:
     - tres nodos 5.2.0 con `--pre-genesis yes` y una autoridad de 2 de 3 de
@@ -984,7 +1031,7 @@ En todas, para la mainnet (decidido el 9/12):
         un token incorrecto;
     - arreglado: el ejemplo de TypeScript usaba `constructor(public code…)`,
       que Node no corre sin compilar.
-  - [ ] **Bitnex como ensayo de listado.** Bitnex es un proyecto local del
+  - [x] **Bitnex como ensayo de listado.** Bitnex es un proyecto local del
         usuario, no un exchange en marcha: su valor es hacer antes y en casa
         lo que va a hacer cada exchange que liste ZOKA. Solo usa la release
         pública, la guía y los ejemplos; cada tropiezo se arregla en la guía
@@ -1000,6 +1047,46 @@ En todas, para la mainnet (decidido el 9/12):
           clases tienen la misma forma y conviene fijar la red con el
           `network` de `get_info`. Está en la sección 9 de
           EXCHANGE-INTEGRATION.md (11/12).
+    - [x] **El ensayo, 17/12**, contra la mainnet de ensayo de la hora de
+          bloques llenos (autoridad 2 de 3 de prueba). Bitnex en un worktree
+          propio (`D:\bitnex-ensayo-mainnet-20261217`, rama local
+          `ensayo-mainnet`, sin tocar su copia de trabajo ni su `.data`) y con
+          puertos propios (nodo 9270, billetera 18290):
+      - la release 5.4.1 bajada y comprobada como un exchange de afuera
+        (SHA256SUMS y las firmas Ed25519 y ML-DSA-65); su `zoka.exe` es el
+        mismo `514e5079…`;
+      - el nodo con el guion de Bitnex sincronizó 275 bloques en menos de
+        2 min; la billetera se creó con el comando de la guía (el `wallet-new`
+        de Bitnex pide una terminal, a propósito) y se publicó su dirección;
+      - **depósito:** dirección `ZQ…` de 63 caracteres con mayúsculas; 5 ZOKA
+        acreditados a 1 confirmación y `finalized` con el checkpoint, a las 5;
+      - **retiros:** 1, 0,5 y 0,3 ZOKA a una `ZQ…`, completados. El mismo
+        `request_id` con los mismos datos devolvió el mismo txid; con otro
+        monto, `-32004`. Los dos ejemplos (Python y TypeScript) anduvieron
+        contra el servidor de la mainnet;
+      - **direcciones malas,** todas rechazadas (`INVALID_ADDRESS`): una
+        letra cambiada, pasada a minúsculas, con una letra menos y una de la
+        testnet. La `ZQKEY…` también: Bitnex solo acepta la `ZQ…` (es su
+        política), y su formulario corta en 200 caracteres;
+      - **autoridad parada** (dos de las tres claves apagadas): el
+        checkpoint quedó en 293 mientras la punta seguía; un depósito nuevo
+        se acreditó sin finalidad y Bitnex rechazó el retiro
+        (`DEPOSIT_NOT_FINAL`). Al volver las claves, el checkpoint alcanzó
+        la punta en unos 100 s y el retiro pedido otra vez salió;
+      - **nodo caído y servidor de billetera reiniciado** con un retiro en
+        vuelo: el retiro, ya minado, pasaba a revisión manual con la primera
+        falla. **Arreglado en Bitnex** (`ensayo-mainnet`): la cola contaba
+        como intentos las consultas que esperan confirmaciones, y la primera
+        falla real después de 10 la daba por muerta. Ahora cuenta las fallas
+        aparte (migración 0039, con su prueba). Repetidas las dos fallas, el
+        retiro siguió solo y se completó.
+      - Otros dos arreglos en Bitnex: el perfil de la mainnet
+        (`ZOKA_NETWORK=mainnet`, migración 0038, pruebas) y 30 s en vez de 5
+        para la revisión de permisos de Windows, que con la PC cargada daba
+        un falso `SIGNING_KEY_FILE_PERMISSIONS`.
+      - **En la guía** (rama `fase3-llenos-bitnex`): el largo de la
+        `ZQKEY…` (1.761 caracteres), la autoridad que pasa a 4 de 6 y qué
+        hacer con los retiros mientras el nodo o el servidor se reinician.
 - [ ] SafeTrade: la integración técnica hoy en la testnet; el listado, con la
       mainnet (ya acordado).
 - [x] Datos para los sitios de precios: emisión, circulante, explorador,

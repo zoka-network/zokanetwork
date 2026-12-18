@@ -167,6 +167,16 @@ Call `transfer` with a `request_id` you generate and store **before** the call
   one not mined within 30 blocks (about an hour) is `expired`, and its funds
   are spendable again: issue a new withdrawal with a **new** `request_id`.
 
+**When the node or the server restarts.** While either is down, `transfer`
+and `get_withdrawal` fail (connection refused, timeouts, `-32001`). A
+withdrawal already sent is safe: it is recorded under its `request_id` and
+mined on its own. Keep asking with the same `request_id`. Count only these
+failures toward a retry limit, never the checks that answered `pending`: in
+the mainnet rehearsal (17/12/2026), a backend that counted both sent a
+withdrawal that was already mined to manual review at the first failure after
+its node went down. Mark a withdrawal failed, or issue a new one with a
+**new** `request_id`, only when it is `rejected` or `expired`.
+
 Several withdrawals can be pending at once: each spends its own notes, and
 change comes back when it is mined. A payment spends at most 8 notes; the fee
 is fixed by how many it spends: **0.0002, 0.0004 or 0.0008 ZKA** (2, 4 or 8
@@ -311,6 +321,7 @@ The same software, methods and flows, with these differences:
 | Addresses | `zqtest2…`, deposit addresses `zqtesti2…` | `ZQ…`, always 63 characters; deposit addresses are `ZQ…` too, with the customer code inside |
 | Full address | `zqtest2…` (long form) | `ZQKEY…` |
 | `get_info` → `network` | `zoka-quantic-testnet-v3` | `zoka-quantic-mainnet` |
+| Checkpoints | 2 of 3 team keys | 2 of 3 team keys at launch; **4 of 6** within six months, three of them run outside the team, from a height announced in advance. Update the node and the wallet server before that height. |
 
 A testnet node and a mainnet node can run on the same machine: they use other
 ports and other data folders. Keep a separate wallet, token and RPC port for
@@ -331,6 +342,11 @@ Three things that break code written for the testnet:
   apart.
 - **`ZQKEY…` is not a deposit address.** It is a full address (the long form);
   customers may paste it to withdraw to, and `transfer` accepts it.
+
+A `ZQKEY…` address is about **1,760 characters**: a withdrawal form or a
+database column capped at a few hundred characters refuses it. Raise the cap,
+or ask customers for their `ZQ…` address (63 characters), which `transfer`
+resolves through your node.
 
 ## 10. Security
 
