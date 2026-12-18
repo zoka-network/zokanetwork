@@ -1,0 +1,219 @@
+# Running a pool without custody
+
+A Zoka node can run a mining pool: `zoka quantic-pq-node serve --pool`. Every
+block the pool finds pays its miners **in its own coinbase**, so the pool never
+holds anybody's coins. There is no balance to withdraw and no hot wallet to
+steal. What the node keeps is an account of who brought how much work and how
+much each was paid.
+
+```text
+XMRig (address A, rig-1) ─┐
+XMRig (address A, rig-2) ─┼──▶ node: serve --pool --stratum 0.0.0.0:3333 ──▶ network
+XMRig (address B)        ─┘         │
+                                    └─▶ coinbase of each pool block:
+                                        A 7.31 · B 4.57 · fee 0.12
+```
+
+- **It is a mode of the node, not another program.** The Stratum server that
+  every node has (XMRig, `rx/0`) gets a share account per address and one job
+  for every miner. The code is in the node: anybody can run a pool.
+- **It does not touch consensus.** A pool block is an ordinary block whose
+  coinbase has several outputs (up to 64; on the mainnet from block 2, on the
+  testnet from block 25,000).
+- **Each miner checks its own payments.** The chain does not show whom a
+  coinbase pays: the pool's API publishes each block's split, and each miner
+  sees its payments in its own wallet.
+
+Design and decisions: [QUANTIC-POOL-DE-MINERIA.md](QUANTIC-POOL-DE-MINERIA.md)
+(in Spanish, section of 17/12/2026).
+
+## 1. How the reward is split
+
+The pool uses **PPLNS with a credit account**:
+
+1. **Shares.** XMRig sends shares easier than a block. Each connection has its
+   own difficulty (*vardiff*), adjusted for about one share every 15 seconds.
+   Each share adds its difficulty to the address it logged in with.
+2. **The window.** The latest shares that add up to `--pool-window` times the
+   network's difficulty (2 by default: about two blocks of work).
+3. **The credit.** When a pool block is on the canonical chain, its reward
+   (subsidy plus transaction fees, less the pool's fee) is credited to the
+   miners of the window it was found with, in proportion to their work.
+4. **The payment.** Each block template pays first the miners with the largest
+   credit above `--pool-min-payout`, up to `--pool-max-outputs` outputs (the
+   fee is one of them).
+   - A coinbase must pay its whole reward. When the credits do not cover it,
+     as in the pool's first blocks, the rest goes to the window by weight and
+     stays in the account as an **advance** (a negative credit), which the
+     next blocks pay back.
+5. **The debit.** When the block with those payments is canonical, what it
+   paid is debited. If it is orphaned, nothing is: the pool reviews its recent
+   blocks at every new tip, and a block that leaves the chain undoes its
+   credit and its debit (and does them again if it comes back).
+6. **Maturity.** Coinbase outputs can be spent 60 blocks later, like any block
+   reward.
+
+A block credits exactly what it pays, so the credits of all miners add up to
+zero: what some are owed, others were advanced. Nobody is left out by the
+output limit: whoever does not fit in a block comes first in the next one.
+
+## 2. What you need
+
+- **A server, not a home PC.** Miners connect to the Stratum port over TCP,
+  so it needs a public IP and an open port. Read your provider's terms first:
+  some forbid mining on their servers, and while a pool does not mine, ask in
+  writing before you run one there.
+- **Memory.** A mainnet node uses about 400 MB; with the Stratum and many
+  miners count on more than 1 GB. The node checks every share with RandomX
+  (about 70 hashes a second for 1,000 miners).
+- **A synchronized node.** The Stratum gives no work while the node is behind
+  its peers (`GET /status` shows `in_step`).
+- **The fee address**, if you charge a fee: a full or short address of the
+  chain. A short one must already be in the node's directory (publish it with
+  the wallet), and a deposit address with a customer code does not work (a
+  block reward carries no memo).
+
+## 3. Starting the pool
+
+```sh
+zoka quantic-pq-node serve --db /var/lib/zoka/mainnet --identity /var/lib/zoka/id.json \
+  --network mainnet --stratum 0.0.0.0:3333 \
+  --pool --pool-fee 1 --pool-fee-to ZQ... \
+  --pool-stratum stratum.pool.example.org:3333 \
+  --public-api 127.0.0.1:9181
+```
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--pool` | off | Pool mode. Needs `--stratum`; not with `--share-to` or `--mine-to`. `--pool yes`/`no` also work. |
+| `--pool-fee PERCENT` | `0` | The pool's fee, with up to two decimals, at most 10. Above 0 it needs `--pool-fee-to`. |
+| `--pool-fee-to ADDRESS` | none | Who the fee pays: a full or short address of the chain. |
+| `--pool-min-payout COINS` | `1` | The smallest credit a block pays, with up to six decimals (at most 1000). |
+| `--pool-max-outputs N` | `16` | Outputs of a pool block, the fee's included: 1 to 64 (at least 2 with a fee). Each output is about 2.6 KB that every light wallet proves when it scans. |
+| `--pool-window N` | `2` | The window, in network difficulties: 1 to 16. |
+| `--pool-stratum HOST:PORT` | the `--stratum` bind | What `/pool/stats` tells miners to point XMRig at. |
+
+The pool starts at block 2: block 1 is the genesis, which pays the premine.
+Before a chain's coinbase upgrade a block has one output, so it pays one miner
+and no fee (the testnet has the upgrade since block 25,000).
+
+### Limits and protections
+
+- At most 1,024 Stratum connections, and **16 from one IP** (one /64 for
+  IPv6). A farm behind one IP uses [xmrig-proxy](XMRIG-PROXY.md) and logs in
+  with one address.
+- A connection that sends **10 or more invalid shares**, more than half of
+  its good ones, is cut. Late shares of a job a new block replaced do not
+  count as invalid.
+- Repeated shares, shares of unknown jobs, a result that does not match the
+  node's own hash and logins with a deposit address are refused, as in solo
+  mining.
+- **Not defended:** a miner who withholds the blocks it finds (*block
+  withholding*) can only be seen as bad luck. This is true of every pool.
+
+## 4. What miners do
+
+```sh
+xmrig -o stratum.pool.example.org:3333 -a rx/0 -u ADDRESS -p WORKER
+```
+
+- `-u` is the wallet's address, full or short. The short one (`ZQ…` on the
+  mainnet, `zqtest2…` on the testnet) works when the pool's node knows it:
+  ZSilent, ZKAPriv and the web wallet publish it.
+- The worker's name comes from `--rig-id` or, without it, from the password
+  (`-p`). XMRig's default password `x` is shown as `default`. Names keep
+  letters, digits, `.`, `_` and `-`, up to 32.
+- A login that is not an address is refused: the pool pays the address you
+  log in with.
+- **Privacy.** Logging in tells the pool which address mines from which IP,
+  and anybody who looks that address up on the pool's web sees its work. Mine
+  to a wallet used only for mining; XMRig can also connect through Tor
+  (`-x 127.0.0.1:9050`).
+
+## 5. The API
+
+The pool answers on the node's local API and on its public API
+(`--public-api`, for a tunnel). The public one has the same limits as the
+explorer's reads (20 requests a second for everybody together, 40 at once) and
+caches each answer for 10 seconds. Amounts are atoms (1 coin = 1,000,000) as
+integers, large difficulties are decimal strings, times are Unix seconds.
+
+```text
+GET /pool/stats
+{ "network": "testnet" | "mainnet", "coin": "ZKA" | "ZOKA",
+  "atoms_per_coin": u64, "height": u64,
+  "network_difficulty": "…", "network_hashrate": f64,
+  "pool_hashrate": f64, "pool_share_of_network": f64,
+  "miners": u32, "workers": u32,
+  "fee_percent": f64, "min_payout_atoms": u64, "max_outputs": u32,
+  "window_difficulty": "…", "blocks_found": u64,
+  "last_block": { "height": u64, "hash": "…", "time": u64 } | null,
+  "stratum": "stratum.pool.example.org:3333", "updated": u64 }
+
+GET /pool/blocks?limit=50&before=<height>
+{ "blocks": [ { "height": u64, "hash": "…", "time": u64,
+    "reward_atoms": u64, "fee_atoms": u64, "payments": u32,
+    "paid_atoms": u64, "confirmations": u64,
+    "status": "pending" | "mature" | "orphaned" } ] }
+
+GET /pool/miner/<full or short address>
+{ "address": "ZQ…", "hashrate": f64, "hashrate_1h": f64,
+  "workers": [ { "name": "…", "hashrate": f64, "last_share": u64 } ],
+  "window_difficulty": "…", "window_fraction": f64,
+  "credit_atoms": i64, "paid_atoms": u64,
+  "payments": [ { "height": u64, "hash": "…", "atoms": u64,
+    "status": "pending" | "mature" | "orphaned" } ] }
+```
+
+- Units: `pool_share_of_network` and `window_fraction` are fractions from 0
+  to 1 (not percentages; the first divides two estimates, so the node caps
+  it at 1); `fee_percent` is a percentage (1 = 1 %).
+- `max_outputs` counts the fee's output too: with a fee, a block pays at most
+  `max_outputs − 1` miners.
+- `stratum` is what `--pool-stratum` says, or the `--stratum` bind without it.
+- `network_hashrate` is what the next block's difficulty needs for one block
+  every 120 seconds; `pool_hashrate` is the pool's shares over the last ten
+  minutes.
+- `miners` are the addresses with a connection open now, `workers` the
+  connections.
+- `window_difficulty` (in the stats) is the work in the window now; in a
+  miner's answer, that miner's part of it.
+- `blocks_found` counts every block the pool found, orphans included; the
+  list shows the status of each. `last_block` is the newest one on the
+  canonical chain.
+- `reward_atoms` is the whole coinbase, `paid_atoms` what went to the miners
+  (`payments` outputs), `fee_atoms` the fee. The list does not say whom a
+  block paid: each miner looks up its own address.
+- `credit_atoms` is what the miner is owed and not yet paid; negative, an
+  advance. `paid_atoms` counts the payments of blocks on the canonical chain.
+- A miner answer lists its latest 100 payments; the pool keeps its latest
+  1,000 blocks.
+- `/pool/miner/` answers 404 for an address that never logged in to this
+  pool, 400 for something that is not an address of the chain, and every
+  route answers 404 on a node without `--pool`.
+- **A web page reads the public API.** Every answer of the public API carries
+  `Access-Control-Allow-Origin: *`, like the explorer's routes, so a pool page
+  on any domain reads `/pool/*` with plain GETs (no preflight). The local API
+  sends no CORS header and refuses cross-site browser requests on purpose:
+  it is the operator's.
+
+## 6. Storage, restarts and upgrades
+
+- The account lives in the node's database, under keys of its own
+  (`quantic:pool:ledger`, `quantic:pool:window` and one
+  `quantic:pool:address:…` per miner). Credits, payments and blocks are
+  written at every change; the window every 10 seconds and when the node
+  stops. A crash loses at most those seconds of shares.
+- A restart keeps everything. Back up the database as usual: the account is
+  in it.
+- A node of a release without the pool opens the same database and ignores
+  those keys.
+
+## 7. Before going public
+
+- Mine a few blocks on the testnet with two miners and check, with their
+  wallets, that each block pays what `/pool/miner/` says.
+- Publish the fee and the fee address. If the fee address's view key is
+  public, anybody can check that the fee is what the pool says.
+- Show `pool_share_of_network` on the pool's web: a pool that gathers most of
+  the network's work is a risk for everybody.
