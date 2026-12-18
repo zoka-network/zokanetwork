@@ -33,6 +33,7 @@ use super::{
     },
     stark_net::{self, Client, Head, NodeDescriptor, ServerIdentity},
     stark_peers::{Manifest, PeerBook, MAX_MANIFEST_BYTES},
+    stark_pool::{self, PoolConfig},
     stark_stratum::StarkBackend,
     stark_treasury, stark_txindex,
 };
@@ -79,15 +80,24 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// Options that may come without a value, meaning `yes`.
+const SWITCHES: &[&str] = &["--pool"];
+
 #[derive(Default)]
 struct Options(BTreeMap<String, Vec<String>>);
 impl Options {
     fn parse(args: &[String], allowed: &[&str]) -> Result<Self, String> {
         let mut result = Self::default();
-        let mut args = args.iter();
+        let mut args = args.iter().peekable();
         while let Some(item) = args.next() {
             let (name, value) = match item.split_once('=') {
                 Some((name, value)) => (name, value),
+                // A switch alone means yes: `--pool` as `--pool yes`.
+                None if SWITCHES.contains(&item.as_str())
+                    && args.peek().is_none_or(|next| next.starts_with("--")) =>
+                {
+                    (item.as_str(), "yes")
+                }
                 None => (
                     item.as_str(),
                     args.next()
@@ -138,6 +148,55 @@ impl Options {
             }
         }
         Ok(shares)
+    }
+    /// `--pool` and its `--pool-*` options (`stark_pool`): None without
+    /// `--pool`. `stratum` is the `--stratum` bind, what `/pool/stats` shows
+    /// when there is no `--pool-stratum`.
+    fn pool(&self, stratum: Option<&str>) -> Result<Option<PoolConfig>, String> {
+        let on = match self.get("--pool") {
+            None | Some("no") => false,
+            Some("yes") => true,
+            Some(_) => return Err("--pool is yes or no (or alone)".into()),
+        };
+        const FLAGS: [&str; 6] = [
+            "--pool-fee",
+            "--pool-fee-to",
+            "--pool-min-payout",
+            "--pool-max-outputs",
+            "--pool-window",
+            "--pool-stratum",
+        ];
+        if !on {
+            return match FLAGS.iter().find(|flag| self.get(flag).is_some()) {
+                Some(flag) => Err(format!("{flag} sets up a pool: add --pool")),
+                None => Ok(None),
+            };
+        }
+        let mut config = PoolConfig::default();
+        if let Some(value) = self.get("--pool-fee") {
+            config.fee_basis_points = stark_pool::parse_fee(value)?;
+        }
+        config.fee_to = self.get("--pool-fee-to").map(|v| v.trim().to_string());
+        if let Some(value) = self.get("--pool-min-payout") {
+            config.min_payout = stark_pool::parse_coins(value)?;
+        }
+        if let Some(value) = self.get("--pool-max-outputs") {
+            config.max_outputs = value
+                .parse()
+                .map_err(|_| format!("--pool-max-outputs {value}: a whole number of outputs"))?;
+        }
+        if let Some(value) = self.get("--pool-window") {
+            config.window = value
+                .parse()
+                .map_err(|_| format!("--pool-window {value}: a whole number of network difficulties"))?;
+        }
+        config.stratum = self
+            .get("--pool-stratum")
+            .or(stratum)
+            .unwrap_or_default()
+            .to_string();
+        config.check()?;
+        Ok(Some(config))
     }
     fn network(&self) -> Result<Option<Profile>, String> {
         self.get("--network").map(Profile::named).transpose()
@@ -1729,6 +1788,25 @@ async fn serve(options: Options) -> Result<(), String> {
             return Err("--share-to pays every block to its list, whatever the login: leave out --mine-to".into());
         }
     }
+    let pool_config = options.pool(options.get("--stratum"))?;
+    if pool_config.is_some() {
+        if stratum.is_none() {
+            return Err("--pool needs its Stratum: add --stratum HOST:PORT (0.0.0.0:3333 for miners on other machines)".into());
+        }
+        if !shares.is_empty() {
+            return Err("--pool and --share-to are two ways to pay a block: choose one".into());
+        }
+        if miner.is_some() {
+            return Err("--pool pays the address each miner logs in with: leave out --mine-to".into());
+        }
+    }
+    // The pool's account, in this node's database, before the API and the
+    // Stratum get their copy of the state.
+    let pool = match pool_config {
+        Some(config) => Some(stark_pool::Pool::open(state.storage.clone(), profile, config)?),
+        None => None,
+    };
+    state.pool = pool.clone();
     // RandomX chains are mined by XMRig through the Stratum; there --mine-to
     // only pays logins that are not addresses. The built-in CPU miner, which
     // solves one template to the end, is for the regtest PoW.
@@ -1745,10 +1823,13 @@ async fn serve(options: Options) -> Result<(), String> {
                 profile.chain_id
             ))
         }
-        (Some(bind), true) => Some((
-            bind,
-            Arc::new(StarkBackend::new(state.clone(), miner.clone())?.with_shares(shares)?),
-        )),
+        (Some(bind), true) => {
+            let mut backend = StarkBackend::new(state.clone(), miner.clone())?.with_shares(shares)?;
+            if let Some(pool) = &pool {
+                backend = backend.with_pool(Arc::clone(pool))?;
+            }
+            Some((bind, Arc::new(backend)))
+        }
         (None, _) => None,
     };
     let signer = match authority_dir {
@@ -1900,7 +1981,7 @@ async fn serve(options: Options) -> Result<(), String> {
         "{}",
         serde_json::json!({"chain_id":profile.chain_id,"api":format!("http://{actual_bind}"),
         "pow_algorithm":profile.pow_algorithm(),"xmrig_compatible":profile.xmrig_compatible(),
-        "stratum":options.get("--stratum"),"relay":relay,"pinned_peers":pinned.len(),
+        "stratum":options.get("--stratum"),"pool":state.pool.is_some(),"relay":relay,"pinned_peers":pinned.len(),
         "public_api":public_actual.map(|addr| format!("http://{addr}")),
         "tor":tor.map(|proxy| proxy.to_string()),
         "stream_address":stream_listen.as_ref().map(|(_, address)| address.clone()),
@@ -1979,6 +2060,12 @@ async fn serve(options: Options) -> Result<(), String> {
     let _ = shutdown.send(true);
     if let Some(task) = stratum_task {
         task.abort();
+    }
+    // The window is written every few seconds; at a clean stop, now.
+    if let Some(pool) = &state.pool {
+        if let Err(reason) = pool.save() {
+            eprintln!("STARK pool: {reason}");
+        }
     }
     if let Some(task) = stream_task {
         task.abort();
@@ -2391,6 +2478,13 @@ pub async fn run(args: &[String]) -> Result<(), String> {
                     "--share-to",
                     "--treasury",
                     "--tx-index",
+                    "--pool",
+                    "--pool-fee",
+                    "--pool-fee-to",
+                    "--pool-min-payout",
+                    "--pool-max-outputs",
+                    "--pool-window",
+                    "--pool-stratum",
                 ],
             )?)
             .await
@@ -2441,6 +2535,13 @@ keeps its chain.\n\
         [--share-to ADDRESS:WEIGHT ...]   (with --stratum: every block found through it pays\n\
         these addresses, full or short, split by weight, whatever the login; up to 64,\n\
         repeated or comma-separated. Before the coinbase upgrade, the first one takes it all.)\n\
+        [--pool [--pool-fee 0] [--pool-fee-to ADDRESS] [--pool-min-payout 1] [--pool-max-outputs 16]\n\
+        [--pool-window 2] [--pool-stratum HOST:PORT]]   (with --stratum: a pool without custody.\n\
+        Each miner logs in with its address, full or short, and a worker name as password or\n\
+        rig id; every block pays the miners in its own coinbase, by their shares (PPLNS with a\n\
+        credit account kept in the database), up to --pool-max-outputs outputs, the fee (a\n\
+        percentage, at most 10) one of them. GET /pool/stats, /pool/blocks, /pool/miner/ADDRESS\n\
+        on the API and the public API. docs/POOL-OPERATOR.md)\n\
         [--tor 127.0.0.1:9050]   (Tor mode: only through a local tor.exe's SOCKS port, to\n\
         peers with an onion address; no UDP, no relays, a new transport id each run)\n\
         [--stream-listen 127.0.0.1:PORT --stream-address XXXX.onion:PORT]   (a seed behind an\n\
@@ -2696,6 +2797,62 @@ mod tests {
         assert!(parse(&["--share-to", "A:three"]).unwrap().shares().is_err());
         assert!(parse(&[]).unwrap().shares().unwrap().is_empty());
         assert!(parse(&["--stratum", "a", "--stratum", "b"]).is_err());
+    }
+
+    /// `--pool`, alone or with yes/no, and its options with their defaults
+    /// and limits; a `--pool-*` option without `--pool` is an error.
+    #[test]
+    fn pool_options_have_defaults_and_limits() {
+        let allowed = [
+            "--pool", "--pool-fee", "--pool-fee-to", "--pool-min-payout", "--pool-max-outputs",
+            "--pool-window", "--pool-stratum", "--stratum",
+        ];
+        let pool = |items: &[&str]| {
+            let items: Vec<String> = items.iter().map(|s| s.to_string()).collect();
+            Options::parse(&items, &allowed).and_then(|options| options.pool(options.get("--stratum")))
+        };
+        assert_eq!(pool(&[]).unwrap(), None);
+        assert_eq!(pool(&["--pool", "no"]).unwrap(), None);
+        let defaults = pool(&["--pool", "--stratum", "0.0.0.0:3333"]).unwrap().unwrap();
+        assert_eq!(
+            defaults,
+            PoolConfig { stratum: "0.0.0.0:3333".into(), ..PoolConfig::default() }
+        );
+        assert_eq!((defaults.max_outputs, defaults.window, defaults.min_payout, defaults.fee_basis_points), (16, 2, 1_000_000, 0));
+        // Alone at the end, or before another option, or with yes.
+        assert!(pool(&["--stratum", "s:1", "--pool"]).unwrap().is_some());
+        assert!(pool(&["--pool=yes"]).unwrap().is_some());
+        assert!(pool(&["--pool", "maybe"]).is_err());
+        let full = pool(&[
+            "--pool", "--pool-fee", "1", "--pool-fee-to", "ADDR", "--pool-min-payout", "0.5",
+            "--pool-max-outputs", "8", "--pool-window", "3", "--pool-stratum", "stratum.pool.zoka.network:3333",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            full,
+            PoolConfig {
+                fee_basis_points: 100,
+                fee_to: Some("ADDR".into()),
+                min_payout: 500_000,
+                max_outputs: 8,
+                window: 3,
+                stratum: "stratum.pool.zoka.network:3333".into(),
+            }
+        );
+        for bad in [
+            &["--pool-fee", "1"][..],
+            &["--pool", "--pool-fee", "1"],
+            &["--pool", "--pool-fee", "11", "--pool-fee-to", "A"],
+            &["--pool", "--pool-fee-to", "A"],
+            &["--pool", "--pool-max-outputs", "65"],
+            &["--pool", "--pool-max-outputs", "0"],
+            &["--pool", "--pool-window", "0"],
+            &["--pool", "--pool-window", "17"],
+            &["--pool", "--pool-min-payout", "0"],
+        ] {
+            assert!(pool(bad).is_err(), "{bad:?}");
+        }
     }
 
     /// ZOKA_PRE_GENESIS=yes lets the node a wallet starts join a rehearsal,
