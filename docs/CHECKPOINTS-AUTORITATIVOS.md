@@ -485,6 +485,16 @@ compromete una, o si se muda un servidor.
   del mismo formato. Con él, el nodo ignora las demás variables de la
   autoridad. Como esas variables, vale solo en redes locales y en la mainnet
   antes de su génesis.
+- **Las claves de la ceremonia no firman en un ensayo:**
+  - mientras el génesis no está en el binario, el nodo con `--authority` y
+    `checkpoint-sign` rechazan una clave del archivo compilado de la mainnet;
+  - el motivo: un checkpoint del ensayo lleva el mismo `chain_id` que la
+    mainnet de verdad y valdría en ella. Un nodo guarda como último un
+    checkpoint más alto que su punta, así que uno del ensayo podría frenar la
+    cadena real en esa altura;
+  - el ensayo firma con claves de ensayo;
+  - respaldar, restaurar y cifrar las claves reales sigue andando, porque la
+    ceremonia lo necesita.
 - **Probado:**
   - `checkpoint_authority`: quién firma a cada lado de la altura, qué se
     acepta y qué no, el firmador que espera y el que se retira, y los archivos
