@@ -193,7 +193,10 @@ GET /pool/miner/<full or short address>
   route answers 404 on a node without `--pool`.
 - **A web page reads the public API.** Every answer of the public API carries
   `Access-Control-Allow-Origin: *`, like the explorer's routes, so a pool page
-  on any domain reads `/pool/*` with plain GETs (no preflight). The local API
+  on any domain reads `/pool/*` with plain GETs (no preflight): for instance
+  `https://testnet-pool.zoka.network` reading the API published at
+  `https://testnet-pool-api.zoka.network`. There is no option to name one
+  origin: the data is public and the rest of the same API answers any origin. The local API
   sends no CORS header and refuses cross-site browser requests on purpose:
   it is the operator's.
 
@@ -204,8 +207,12 @@ GET /pool/miner/<full or short address>
   `quantic:pool:address:…` per miner). Credits, payments and blocks are
   written at every change; the window every 10 seconds and when the node
   stops. A crash loses at most those seconds of shares.
-- A restart keeps everything. Back up the database as usual: the account is
-  in it.
+- A restart keeps everything, a crash too (tested by killing the node while
+  two XMRig mined: the account, the blocks and the window were there when it
+  came back, and XMRig reconnected by itself). Back up the database as usual:
+  the account is in it.
+- With `--descriptor-out`, move the old file away before restarting: the node
+  never overwrites it and does not start.
 - A node of a release without the pool opens the same database and ignores
   those keys.
 
