@@ -205,8 +205,10 @@ críticas si junta la mayor parte del hashrate. Por eso:
   tiene la clave de vista publicada.
 - El pago mínimo y las salidas por bloque. Propuesta: 1 ZOKA y 16.
 - El servidor: preguntarle a Contabo o pasar directo a otro.
-- Los nombres. Propuesta: `pool.zoka.network` para la mainnet y
-  `testnet.pool.zoka.network` para la testnet.
+- Los nombres. **Decidido el 18/12/2026:** la web en `pool.zoka.network`
+  (mainnet) y `testnet-pool.zoka.network` (testnet, con guion y no
+  `testnet.pool`); la API en `pool-api.zoka.network` y
+  `testnet-pool-api.zoka.network`. Los nombres del Stratum no cambian.
 - El texto del roadmap. Hoy dice «Mining pools: Monero pool software and a
   pool tab in ZSilent»; pasaría a «An official pool without custody, paid in
   the block itself, and a pool option in ZSilent».
@@ -291,8 +293,10 @@ opere un pool, en inglés: [POOL-OPERATOR.md](POOL-OPERATOR.md).
     el operador); sin esa opción, el bind de `--stratum`.
   - **CORS:** la web lee la API pública (`--public-api`), que en todas sus
     respuestas, `/pool/*` incluidas, manda `Access-Control-Allow-Origin: *`,
-    como las del explorador; la web hace GET simples, sin preflight. No se
-    agregó una opción para un origen fijo: los datos son públicos, el resto
+    como las del explorador; la web (`https://testnet-pool.zoka.network` o
+    `https://pool.zoka.network`, contra `testnet-pool-api` o `pool-api`) hace
+    GET simples, sin preflight. No se agregó una opción para un origen fijo
+    (como un `--pool-cors-origin`): los datos son públicos, el resto
     de la misma API ya responde a cualquier origen y CORS no frena a quien
     no usa un navegador. La API local no manda CORS y rechaza los pedidos
     de otro sitio a propósito (es la del operador).
@@ -315,6 +319,29 @@ opere un pool, en inglés: [POOL-OPERATOR.md](POOL-OPERATOR.md).
     lecturas (20 por segundo entre todos).
   - Una dirección que nunca entró al pool da 404; algo que no es una
     dirección de la red, 400; un nodo sin `--pool`, 404 en las tres rutas.
+- **Pruebas (18/12/2026):**
+  - 17 pruebas nuevas, todas bien: la cuenta (reparto, más mineros que
+    salidas, pago mínimo, adelanto, huérfano y reinicio), el Stratum
+    (vardiff, nombres de trabajador, tope por IP), las opciones de `serve`,
+    la forma del JSON de las tres rutas (con CORS en la API pública) y una
+    de punta a punta en regtest con dos mineros (uno con la dirección
+    completa y otro con la corta) que les paga en el coinbase con comisión.
+  - La suite entera de la biblioteca: 1.175 pruebas, todas bien (10
+    ignoradas, como antes).
+  - **Con XMRig de verdad** (C:\tmp\zoka-pool-xmrig-20261217): una mainnet
+    de ensayo en la PC, con una semilla y el nodo del pool (1 % de comisión
+    a una tercera billetera) y dos XMRig de 1 hilo (unos 230 H/s cada uno),
+    uno con la dirección completa y `-p rig-a`, el otro con la corta y
+    `--rig-id rig-b`. En 27 minutos el pool encontró 14 bloques (del 2 al
+    15), todos en la cadena; 13 les pagaron a los dos y el primero solo al
+    que tenía aciertos. Las billeteras de los dos mineros y la del operador
+    ven en cada bloque exactamente lo que dicen `/pool/miner/…` y
+    `/pool/blocks` (alice 68,035106, bob 98,284894 y el operador 1,68 ZOKA:
+    los 168 de 14 bloques); los créditos suman 0; ningún acierto rechazado.
+    A mitad de camino se cortó el nodo del pool de golpe y se reabrió: la
+    cuenta, los bloques y la ventana siguieron ahí, y los XMRig volvieron
+    solos. La API pública respondió con `Access-Control-Allow-Origin: *` y
+    `Cache-Control: public, max-age=10`; 404 y 400 donde corresponde.
 - **Falta para ponerlo en línea:** el servidor (preguntar a Contabo o elegir
   otro), un nodo de la testnet con `--pool` y `--public-api` detrás de un
   túnel, el DNS (`stratum.pool.zoka.network` sin proxy de Cloudflare), la web
