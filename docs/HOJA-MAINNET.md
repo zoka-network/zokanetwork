@@ -57,6 +57,20 @@ está en las etapas, más abajo.
   La batería completa (`quantic::`, `state::`, `checkpoint_authority::` y
   `mining::`) pasa: 342 pruebas, 0 fallas. Se saltean 3 marcadas a mano, que
   piden Tor o los archivos de la prueba en WebAssembly.
+- [x] **1e. Los checkpoints de la mainnet firman su génesis** (decisión del
+      18/12, rama `checkpoint-genesis`):
+  - lo firmado lleva el hash del bloque 1 con un dominio propio
+    (`zoka-signed-checkpoint-v3-genesis`);
+  - el JSON y la testnet no cambian;
+  - un ensayo firma sobre su propio bloque 1, así que sus checkpoints no
+    valen en la mainnet de verdad;
+  - va en el nodo, `zoka-light`, el WASM de la web y el motor del teléfono;
+  - `scripts/mainnet-genesis.py` fija el hash también en `zoka-light`.
+
+  Antes, la rama `guardia-claves-ensayo` ya no dejaba firmar con las claves
+  de la ceremonia antes del génesis; esa traba sigue. El detalle está en
+  [CHECKPOINTS-AUTORITATIVOS.md](CHECKPOINTS-AUTORITATIVOS.md), «Los
+  checkpoints de la mainnet firman su génesis».
 
 ### Fase 2 (adelantada: publicar cerca del 14/12): nodo 5.3.0 para la testnet [publica]
 
@@ -413,6 +427,15 @@ compilaciones: los tiempos son de una máquina cargada.
 ### Fase 5 (20 al 31/1): apps, textos y ensayo 3 en los VPS
 
 - [ ] Ensayo 3 sobre los VPS con las claves de la ceremonia.
+  - Hoy el nodo no firma con esas claves antes del génesis (traba de
+    `guardia-claves-ensayo`). Para usarlas en el ensayo, el usuario tiene
+    que decidir si se afloja la traba, ahora que la firma lleva el génesis
+    (1e). Eso vale solo si el bloque 1 del ensayo es distinto del real.
+  - En el ensayo, las billeteras livianas tienen que verificar sobre el
+    bloque 1 del ensayo:
+    - la web, con `confirmCheckpointOnGenesis`;
+    - ZKAPriv, con `stark_mobile::verify_checkpoint_on` o la variable
+      `ZOKA_CHECKPOINT_GENESIS`.
 - [ ] Apps de la mainnet con esas claves. El APK se prueba en el teléfono de
       32 bits.
 - [ ] Textos [publica]: sin la condición de la revisión externa en

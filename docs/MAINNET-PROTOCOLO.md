@@ -114,12 +114,21 @@ génesis, se cambia solo para la red 1, sin tocar la testnet.
 | Firma | Híbrida (Ed25519 + ML-DSA-65); las de una sola mitad no valen | `checkpoint_authority::authority_policy` |
 | Autoridad | De k de n (versión 3), con las claves de la ceremonia y umbral de 2 | `crates/zoka-light/authority/quantic-mainnet.json` |
 | Ritmo | Un checkpoint por bloque, 3 bloques por debajo de la punta | `COSIGNED_SIGN_INTERVAL`, `COSIGNED_CONFIRMATIONS` |
+| Lo firmado | `"zoka-signed-checkpoint-v3-genesis" ‖ 0x1f ‖ chain_id ‖ 0x1f ‖ hash del bloque 1 ‖ 0x1f ‖ altura (u64 LE) ‖ 0x1f ‖ hash del bloque`. Lleva el génesis: una firma hecha sobre otro bloque 1 (un ensayo) no vale. El JSON es el de la versión 3, sin campos nuevos (decidido el 18/12) | `checkpoint_authority::signs_genesis`, `zoka_light::checkpoint` |
 | Variables de entorno de la autoridad | Valen solo antes del génesis (para el ensayo). Con el génesis fijo, la mainnet las ignora | `checkpoint_authority::authority_env_allowed` |
 
 El archivo de la autoridad es uno solo, y lo compilan el nodo y las billeteras
 livianas (teléfono y web). Una prueba (`zoka_light_equivalence`) comprueba que
 los dos lean las mismas claves. Sin claves, la mainnet no tiene autoridad y
 rige solo el trabajo.
+
+El hash del génesis que firman los checkpoints sale de
+`economics::QUANTIC_PQ_MAINNET_GENESIS` en el nodo y el teléfono, y de su copia
+`zoka_light::checkpoint::QUANTIC_PQ_MAINNET_GENESIS` en la billetera web.
+`scripts/mainnet-genesis.py` fija las dos, y la misma prueba comprueba que
+sean iguales. Antes del génesis, cada ensayo firma sobre su propio bloque 1
+([CHECKPOINTS-AUTORITATIVOS.md](CHECKPOINTS-AUTORITATIVOS.md), «Los
+checkpoints de la mainnet firman su génesis»).
 
 ## Archivos viejos
 
