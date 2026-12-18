@@ -98,8 +98,12 @@ La restauración desde una frase BIP-39 **de este esquema v2** se realiza así:
 ```
 
 El comando lee de stdin 24 palabras inglesas, equivalentes a 256 bits de
-entropía. Con `--password-stdin`, la primera línea contiene la contraseña y la
-segunda, la frase. No incluya la frase en argumentos ni en el historial.
+entropía. Con `--password-stdin`, la primera línea contiene la contraseña y
+las siguientes, la frase: en una línea o en varias, como se copia de una
+grilla de palabras (desde la versión que siga a la 5.4.1, que lee una sola
+línea; lee hasta juntar 24 palabras, una línea en blanco o el final).
+Mayúsculas y espacios de más no cambian nada. No incluya la frase en
+argumentos ni en el historial.
 
 Las wallets usan el esquema `zoka-quantic-stark-wallet-v2`; las identidades de
 nodo usan `zoka-quantic-stark-node-identity-v2`. Son archivos diferentes. Las
