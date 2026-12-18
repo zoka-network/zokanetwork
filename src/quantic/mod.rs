@@ -60,6 +60,8 @@ pub mod stark_node;
 #[cfg(feature = "quantic-pq")]
 pub mod stark_peers;
 #[cfg(feature = "quantic-pq")]
+pub mod stark_pool;
+#[cfg(feature = "quantic-pq")]
 pub mod stark_stratum;
 #[cfg(feature = "quantic-pq")]
 pub mod stark_treasury;
