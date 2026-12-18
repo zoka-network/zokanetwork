@@ -67,6 +67,12 @@ está en las etapas, más abajo.
   - va en el nodo, `zoka-light`, el WASM de la web y el motor del teléfono;
   - `scripts/mainnet-genesis.py` fija el hash también en `zoka-light`.
 
+  Resultado de las pruebas:
+  - la batería de la biblioteca (`--features quantic-pq`, release) pasa con
+    1174 pruebas, 0 fallas y 10 ignoradas a mano;
+  - `zoka-light` pasa 7;
+  - el WASM de la web pasa 8.
+
   Antes, la rama `guardia-claves-ensayo` ya no dejaba firmar con las claves
   de la ceremonia antes del génesis; esa traba sigue. El detalle está en
   [CHECKPOINTS-AUTORITATIVOS.md](CHECKPOINTS-AUTORITATIVOS.md), «Los
