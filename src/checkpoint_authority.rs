@@ -845,6 +845,25 @@ fn compiled_from_text(text: &str, chain_id: &str) -> Result<Option<CompiledAutho
     }))
 }
 
+/// Si una de las dos mitades (en hex) es de una clave del archivo compilado de
+/// la mainnet, en cualquiera de sus conjuntos. Antes del génesis esas claves
+/// no firman: un checkpoint de un ensayo lleva el mismo `chain_id` que la
+/// mainnet de verdad y valdría también en ella.
+pub fn compiled_mainnet_lists(ed25519: &str, mldsa65: &str) -> bool {
+    authority_file_lists(MAINNET_AUTHORITY_FILE, ed25519, mldsa65)
+}
+
+fn authority_file_lists(text: &str, ed25519: &str, mldsa65: &str) -> bool {
+    let Ok(Some(file)) = compiled_from_text(text, crate::economics::QUANTIC_PQ_MAINNET_CHAIN_ID) else {
+        return false;
+    };
+    let same = |listed: &str, wanted: &str| !wanted.trim().is_empty() && listed.eq_ignore_ascii_case(wanted.trim());
+    std::iter::once(&file.first)
+        .chain(&file.others)
+        .chain(file.rotations.iter().flat_map(|(_, _, keys)| keys))
+        .any(|(ed, ml)| same(ed, ed25519) || same(ml, mldsa65))
+}
+
 /// Si las variables de entorno de la autoridad valen para `chain_id`. Son para
 /// redes locales de prueba y para el ensayo de la mainnet antes de su génesis;
 /// con el génesis fijo en el binario, la mainnet solo cree en sus claves
@@ -1614,6 +1633,43 @@ mod tests {
     use super::*;
 
     const CHAIN: &str = "zoka-test-checkpoints";
+
+    /// A key of the mainnet's authority file is found in its first set, among
+    /// the others and in a rotation, by either half and in any case; a
+    /// rehearsal key, an empty half or a file for another chain is not.
+    #[test]
+    fn the_mainnet_file_lists_its_keys_in_every_set() {
+        let half = |byte: u8, len: usize| hex::encode(vec![byte; len]);
+        let file = serde_json::json!({
+            "schema": AUTHORITY_FILE_SCHEMA,
+            "chain_id": crate::economics::QUANTIC_PQ_MAINNET_CHAIN_ID,
+            "threshold": 2,
+            "keys": [
+                {"label": "a", "ed25519": half(1, 32), "mldsa65": half(2, 1952)},
+                {"label": "b", "ed25519": half(3, 32), "mldsa65": half(4, 1952)},
+            ],
+            "rotations": [{
+                "from_height": 100,
+                "threshold": 2,
+                "keys": [{"label": "c", "ed25519": half(5, 32), "mldsa65": half(6, 1952)}],
+            }],
+        })
+        .to_string();
+        for (ed, ml) in [(1, 0), (0, 2), (3, 0), (0, 4), (5, 0), (0, 6)] {
+            let ed = if ed == 0 { half(9, 32) } else { half(ed, 32) };
+            let ml = if ml == 0 { half(9, 1952) } else { half(ml, 1952) };
+            assert!(authority_file_lists(&file, &ed, &ml));
+            assert!(authority_file_lists(&file, &ed.to_uppercase(), &ml.to_uppercase()));
+        }
+        assert!(!authority_file_lists(&file, &half(9, 32), &half(9, 1952)));
+        assert!(!authority_file_lists(&file, "", ""));
+        let other_chain = file.replace(crate::economics::QUANTIC_PQ_MAINNET_CHAIN_ID, CHAIN);
+        assert!(!authority_file_lists(&other_chain, &half(1, 32), &half(2, 1952)));
+        // Until the ceremony the compiled file has no keys.
+        if !MAINNET_AUTHORITY_FILE.contains("\"label\"") {
+            assert!(!compiled_mainnet_lists(&half(1, 32), &half(2, 1952)));
+        }
+    }
 
     /// The authority variables are for local networks and the mainnet
     /// rehearsal: once the mainnet genesis is in the binary, they no longer

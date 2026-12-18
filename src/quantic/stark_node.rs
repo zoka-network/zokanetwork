@@ -1294,6 +1294,32 @@ fn load_authority(dir: &Path, keys: &AuthorityKeys) -> Result<CheckpointSigner, 
     Ok(signer)
 }
 
+/// Before the mainnet's genesis is in the binary, its chain id is already the
+/// real one: a checkpoint signed in a rehearsal would be valid on the real
+/// mainnet too, and a node keeps a checkpoint higher than its tip as the
+/// latest, so one from a rehearsal could stop the real chain at that height.
+/// A rehearsal signs with its own keys (`ZOKA_CHECKPOINT_AUTHORITY_FILE`); the
+/// keys compiled for the mainnet sign only once its genesis is fixed. Backing
+/// up, restoring and encrypting them (the ceremony) still works.
+fn refuse_mainnet_keys_before_genesis(profile: Profile, signer: &CheckpointSigner) -> Result<(), String> {
+    if !profile.is_pre_genesis_mainnet() {
+        return Ok(());
+    }
+    let ed25519 = hex::encode(signer.ed25519.verifying_key().to_bytes());
+    let mldsa = signer
+        .hybrid
+        .as_ref()
+        .map(|hybrid| hex::encode(hybrid.verifying_key().mldsa().to_bytes()))
+        .unwrap_or_default();
+    if checkpoint_authority::compiled_mainnet_lists(&ed25519, &mldsa) {
+        return Err("these are the mainnet's own authority keys and its genesis is not in this binary yet: \
+                    a rehearsal signs with rehearsal keys (ZOKA_CHECKPOINT_AUTHORITY_FILE), since its \
+                    checkpoints would also be valid on the real mainnet"
+            .into());
+    }
+    Ok(())
+}
+
 /// The block to sign now, if any, only while the network confirms the tip
 /// (`Peers::confirm_tip`) and the chain holds the latest checkpoint. One that
 /// corrects the branch (signed by hand) is not signed over again higher up:
@@ -1770,6 +1796,7 @@ async fn serve(options: Options) -> Result<(), String> {
                 tokio::task::spawn_blocking(move || {
                     // Validate the chain's public keys before changing storage.
                     let signer = load_authority(&dir, &keys)?;
+                    refuse_mainnet_keys_before_genesis(profile, &signer)?;
                     if protect_for_user {
                         checkpoint_authority::protection::protect(&dir)?;
                         return load_authority(&dir, &keys);
@@ -2125,6 +2152,7 @@ async fn checkpoint_sign(options: Options) -> Result<(), String> {
         .ok_or_else(|| format!("{} has no compiled checkpoint authority", profile.chain_id))?;
     let checkpoint = tokio::task::spawn_blocking(move || {
         let signer = load_authority(&dir, &keys)?;
+        refuse_mainnet_keys_before_genesis(profile, &signer)?;
         let checkpoint = signer
             .sign_all(&keys, profile.chain_id, height, &hash)
             .into_iter()
