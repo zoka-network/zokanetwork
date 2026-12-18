@@ -187,6 +187,5 @@ Precios leídos el 17/12/2026, sin impuestos salvo que se diga.
 - **API del pool**, por un túnel: tiene que ser un nombre de un solo nivel
   bajo la zona, como `pool-api.zoka.network` y `testnet-pool-api.zoka.network`.
   El certificado gratis de Cloudflare no cubre `api.pool.zoka.network`.
-- **Web de la testnet:** el diseño propone `testnet.pool.zoka.network`.
-  Como sitio de Pages debería andar, porque Pages saca su propio certificado,
-  pero hay que comprobarlo al crearlo.
+- **Web de la testnet:** `testnet-pool.zoka.network`, decidido por el usuario
+  el 18/12: un solo nivel bajo la zona, como la API.
