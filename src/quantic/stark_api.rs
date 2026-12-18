@@ -126,6 +126,8 @@ pub struct NodeState {
     pub peers: Arc<Peers>,
     /// Keys that sign this chain's checkpoints: the compiled ones, or the
     /// environment's on a local test network. None: only work decides.
+    /// Checkpoints are verified and signed with [`Self::checkpoint_keys`],
+    /// which adds the block 1 a mainnet rehearsal signs.
     pub authority: Option<AuthorityKeys>,
     /// Short-address lookups and relay; its locks are independent of `gate`.
     pub directory: Arc<Directory>,
@@ -191,16 +193,39 @@ impl NodeState {
     /// the newest. `state::chain` then enforces it. Hold `gate`.
     pub fn accept_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<Acceptance, String> {
         let keys = self
-            .authority
-            .as_ref()
+            .checkpoint_keys()?
             .ok_or_else(|| format!("{} has no checkpoint authority", self.profile.chain_id))?;
         checkpoint_authority::accept_signed_checkpoint(
             &self.storage,
             self.profile.chain_id,
             checkpoint,
-            keys,
+            &keys,
         )
         .map_err(|e| e.to_string())
+    }
+
+    /// [`Self::authority`] as checkpoints are signed and verified with it. The
+    /// mainnet's checkpoints sign its block 1
+    /// (`checkpoint_authority::signs_genesis`): the one fixed in the binary,
+    /// or, in a rehearsal before it is, this node's own block 1, so a
+    /// rehearsal's checkpoints hold nowhere else and nobody else's hold here.
+    /// Without a block 1 yet the keys come back without one, and they then
+    /// verify and sign nothing of that chain. Hold `gate`.
+    pub fn checkpoint_keys(&self) -> Result<Option<AuthorityKeys>, String> {
+        let Some(keys) = &self.authority else {
+            return Ok(None);
+        };
+        if keys.genesis.is_some() || !checkpoint_authority::signs_genesis(self.profile.chain_id) {
+            return Ok(Some(keys.clone()));
+        }
+        let own = self
+            .storage
+            .get_canonical_block_hash_at_height(1)
+            .map_err(|e| e.to_string())?;
+        Ok(Some(
+            own.and_then(|genesis| keys.clone().on_genesis(&genesis))
+                .unwrap_or_else(|| keys.clone()),
+        ))
     }
 
     /// Whether this node at `height` is in step with the network: some session
@@ -3395,5 +3420,65 @@ mod tests {
         assert!(summary["network_hashrate_hps"].as_u64().unwrap() > 0);
         // Regtest is not RandomX: no XMRig algorithm to name.
         assert_eq!(summary["xmrig_algo"], Value::Null);
+    }
+
+    /// A mainnet rehearsal (no genesis in the binary yet) keeps checkpoints
+    /// over its own block 1 only: before it has one it keeps none, and one
+    /// signed over another block 1, or as the testnet signs, never holds.
+    #[test]
+    fn a_rehearsal_node_binds_checkpoints_to_its_own_block_one() {
+        if Profile::MAINNET.genesis.is_some() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(RocksDbStorage::new(dir.path()).unwrap());
+        let chain = Profile::MAINNET.chain_id;
+        storage.put_raw(DB_MARKER, chain.as_bytes().to_vec()).unwrap();
+        let mut state = NodeState::new(storage).unwrap();
+        let key = crate::hybrid_signature::HybridSigningKey::from_parts(
+            ed25519_dalek::SigningKey::from_bytes(&[41; 32]),
+            &[42; 32],
+        )
+        .unwrap();
+        state.authority = Some(AuthorityKeys::cosigned(
+            checkpoint_authority::Cosigners::new(vec![key.verifying_key()], 1).unwrap(),
+        ));
+        let (own, other) = ("ab".repeat(32), "cd".repeat(32));
+        let over = |genesis: Option<&str>| {
+            SignedCheckpoint::cosign_on_genesis(&key, 0, chain, genesis, 5, &"ef".repeat(32))
+        };
+
+        assert_eq!(state.checkpoint_keys().unwrap().unwrap().genesis, None);
+        let refused = state.accept_checkpoint(&over(Some(&own))).unwrap_err();
+        assert!(refused.contains("genesis"), "{refused}");
+        assert_eq!(state.latest_checkpoint().unwrap(), None);
+
+        state.storage.set_block_hash_at_height(1, &own).unwrap();
+        let keys = state.checkpoint_keys().unwrap().unwrap();
+        assert_eq!(keys.genesis.as_deref(), Some(own.as_str()));
+        assert!(state.accept_checkpoint(&over(Some(&other))).is_err());
+        assert!(state.accept_checkpoint(&over(None)).is_err());
+        assert_eq!(state.accept_checkpoint(&over(Some(&own))), Ok(Acceptance::Accepted));
+        // The field itself stays as compiled: only its use adds the block 1.
+        assert_eq!(state.authority.as_ref().unwrap().genesis, None);
+    }
+
+    /// The testnet and regtest sign no genesis: their keys come back as they
+    /// are, whatever their block 1.
+    #[test]
+    fn other_chains_keep_their_keys_without_a_genesis() {
+        let (_dir, mut state) = test_state();
+        let key = crate::hybrid_signature::HybridSigningKey::from_parts(
+            ed25519_dalek::SigningKey::from_bytes(&[43; 32]),
+            &[44; 32],
+        )
+        .unwrap();
+        state.authority = Some(AuthorityKeys::cosigned(
+            checkpoint_authority::Cosigners::new(vec![key.verifying_key()], 1).unwrap(),
+        ));
+        state.storage.set_block_hash_at_height(1, &"ab".repeat(32)).unwrap();
+        assert_eq!(state.checkpoint_keys().unwrap().unwrap().genesis, None);
+        let checkpoint = SignedCheckpoint::cosign(&key, 0, CHAIN, 5, &"ef".repeat(32));
+        assert_eq!(state.accept_checkpoint(&checkpoint), Ok(Acceptance::Accepted));
     }
 }
