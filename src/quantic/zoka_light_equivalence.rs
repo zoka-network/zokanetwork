@@ -45,6 +45,7 @@ fn the_light_crate_has_the_mainnet_authority_the_node_compiles() {
     }
     let node = node.expect("node mainnet authority");
     let light = light.expect("light mainnet authority");
+    assert_eq!(node.genesis.as_deref(), light.genesis(), "the same genesis in the signatures");
     let cosigners = node.cosigners.as_ref().expect("the mainnet is k of n");
     assert!(light.is_cosigned());
     assert_eq!((cosigners.threshold(), light.threshold()), (threshold, threshold));
@@ -205,6 +206,111 @@ fn two_of_three_opens_to_four_of_six_and_neither_side_signs_alone() {
             .verify_with(&light),
         Err(zoka_light::checkpoint::CheckpointError::Incomplete { have: 3, need: 4 })
     );
+}
+
+/// The mainnet's genesis is fixed in two places, `economics` and
+/// `zoka-light` (`scripts/mainnet-genesis.py` sets both), and both agree on
+/// which chains sign theirs.
+#[test]
+fn the_light_crate_has_the_mainnet_genesis_the_node_compiles() {
+    use crate::economics::{QUANTIC_PQ_MAINNET_CHAIN_ID, QUANTIC_PQ_MAINNET_GENESIS, QUANTIC_PQ_REGTEST_CHAIN_ID};
+    assert_eq!(QUANTIC_PQ_MAINNET_GENESIS, zoka_light::checkpoint::QUANTIC_PQ_MAINNET_GENESIS);
+    for chain in [
+        QUANTIC_PQ_MAINNET_CHAIN_ID,
+        QUANTIC_PQ_TESTNET_CHAIN_ID,
+        QUANTIC_PQ_TESTNET_V2_CHAIN_ID,
+        QUANTIC_PQ_REGTEST_CHAIN_ID,
+    ] {
+        assert_eq!(
+            crate::checkpoint_authority::signs_genesis(chain),
+            zoka_light::checkpoint::signs_genesis(chain),
+            "{chain}"
+        );
+    }
+}
+
+/// A mainnet checkpoint signed by the node over one block 1: both accept it
+/// over that genesis and both refuse it over another, without one, or signed
+/// as the testnet signs. Version 3 (the mainnet's) and version 2 alike.
+#[test]
+fn a_checkpoint_over_a_genesis_means_the_same_in_both() {
+    use crate::checkpoint_authority::CheckpointError;
+    use crate::economics::QUANTIC_PQ_MAINNET_CHAIN_ID as CHAIN;
+    let signing: Vec<HybridSigningKey> = (0u8..3)
+        .map(|i| {
+            let ed25519 = ed25519_dalek::SigningKey::from_bytes(&[110 + i; 32]);
+            HybridSigningKey::from_parts(ed25519, &[120 + i; zoka_pq::ML_DSA_65_SEED_BYTES]).unwrap()
+        })
+        .collect();
+    let file = serde_json::json!({
+        "schema": "zoka-quantic-checkpoint-authority-v1",
+        "chain_id": CHAIN,
+        "threshold": 2,
+        "keys": signing.iter().enumerate().map(|(i, key)| {
+            let public = key.verifying_key();
+            serde_json::json!({
+                "label": format!("key {i}"),
+                "ed25519": hex::encode(public.ed25519().as_bytes()),
+                "mldsa65": hex::encode(public.mldsa().to_bytes()),
+            })
+        }).collect::<Vec<_>>(),
+    })
+    .to_string();
+    let node = crate::checkpoint_authority::authority_keys_from_file(&file, CHAIN).unwrap().unwrap();
+    let light = zoka_light::checkpoint::authority_from_file(&file, CHAIN).unwrap().unwrap();
+    let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+    let hash = "ef".repeat(32);
+
+    let pair = |genesis: Option<&str>| {
+        let mut cp = SignedCheckpoint::cosign_on_genesis(&signing[0], 0, CHAIN, genesis, 50, &hash);
+        assert!(cp.merge(&SignedCheckpoint::cosign_on_genesis(&signing[2], 2, CHAIN, genesis, 50, &hash)));
+        cp
+    };
+    // Both verify `cp` with the keys over `genesis` (none: as compiled before it).
+    let both = |cp: &SignedCheckpoint, genesis: Option<&str>| {
+        let (node, light) = match genesis {
+            Some(genesis) => (
+                node.clone().on_genesis(genesis).unwrap(),
+                light.clone().on_genesis(genesis).unwrap(),
+            ),
+            None => (node.clone(), light.clone()),
+        };
+        let in_light = zoka_light::checkpoint::SignedCheckpoint::from_json(&serde_json::to_string(cp).unwrap())
+            .unwrap()
+            .verify_with(&light);
+        let in_node = cp.verify(&node);
+        assert_eq!(in_node.is_ok(), in_light.is_ok(), "the node and zoka-light disagree: {in_node:?} {in_light:?}");
+        if matches!(in_node, Err(CheckpointError::NoGenesis(_))) {
+            assert!(matches!(in_light, Err(zoka_light::checkpoint::CheckpointError::NoGenesis(_))));
+        }
+        in_node
+    };
+    assert_eq!(both(&pair(Some(&a)), Some(&a)), Ok(()));
+    assert_eq!(both(&pair(Some(&a)), Some(&b)), Err(CheckpointError::BadSignature));
+    assert_eq!(both(&pair(Some(&a)), None), Err(CheckpointError::NoGenesis(CHAIN.into())));
+    assert_eq!(both(&pair(None), Some(&a)), Err(CheckpointError::BadSignature));
+    assert_eq!(both(&pair(Some(&b)), Some(&b)), Ok(()));
+
+    // Version 2: one hybrid key, as a single-key rehearsal would sign.
+    let key = &signing[1];
+    let public = key.verifying_key();
+    let node_single = AuthorityKeys::hybrid_key(*public.ed25519(), public.mldsa().clone());
+    let light_single = zoka_light::checkpoint::Authority::single(
+        zoka_light::checkpoint::AuthorityKey::from_hex(
+            &hex::encode(public.ed25519().as_bytes()),
+            &hex::encode(public.mldsa().to_bytes()),
+        )
+        .unwrap(),
+    );
+    for (signed_over, checked_over, holds) in [(&a, &a, true), (&a, &b, false)] {
+        let cp = SignedCheckpoint::sign_hybrid_on_genesis(key, CHAIN, Some(signed_over), 50, &hash);
+        let in_node = cp.verify(&node_single.clone().on_genesis(checked_over).unwrap()).is_ok();
+        let in_light = zoka_light::checkpoint::SignedCheckpoint::from_json(&serde_json::to_string(&cp).unwrap())
+            .unwrap()
+            .verify_with(&light_single.clone().on_genesis(checked_over).unwrap())
+            .is_ok();
+        assert_eq!((in_node, in_light), (holds, holds));
+    }
 }
 
 #[test]

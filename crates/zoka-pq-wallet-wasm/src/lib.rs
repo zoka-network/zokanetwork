@@ -372,11 +372,24 @@ impl WebWallet {
     /// lo leído contra él. `true` si esa altura ya se leyó.
     #[wasm_bindgen(js_name = confirmCheckpoint)]
     pub fn confirm_checkpoint(&mut self, json: &str) -> Result<bool, JsError> {
+        self.confirm_checkpoint_on(json, None)
+    }
+
+    /// [`WebWallet::confirm_checkpoint`] en un ensayo de la mainnet antes de su
+    /// génesis: sus checkpoints firman el hash de su bloque 1, que la página
+    /// pasa en `genesis` (el que lee de la cadena). Con el génesis compilado
+    /// vale ese y `genesis` no cambia nada; la testnet no lo usa.
+    #[wasm_bindgen(js_name = confirmCheckpointOnGenesis)]
+    pub fn confirm_checkpoint_on_genesis(&mut self, json: &str, genesis: &str) -> Result<bool, JsError> {
+        self.confirm_checkpoint_on(json, Some(genesis))
+    }
+
+    fn confirm_checkpoint_on(&mut self, json: &str, genesis: Option<&str>) -> Result<bool, JsError> {
         let checkpoint = SignedCheckpoint::from_json(json).map_err(js)?;
         if Some(checkpoint.chain_id.as_str()) != chain_id(self.network) {
             return Err(JsError::new("a checkpoint of another chain"));
         }
-        checkpoint.verify_for_declared_chain().map_err(js)?;
+        checkpoint.verify_for_declared_chain_on(genesis).map_err(js)?;
         let height = u32::try_from(checkpoint.height).map_err(js)?;
         self.wallet
             .confirm_checkpoint(height, &checkpoint.block_hash)
