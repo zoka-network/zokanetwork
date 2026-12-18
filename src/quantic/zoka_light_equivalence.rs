@@ -102,15 +102,28 @@ fn a_rotation_in_the_authority_file_means_the_same_in_both() {
         "rotations": [{"from_height": 100, "threshold": 2, "keys": [key(1), key(2), key(3)]}],
     })
     .to_string();
-    let node = crate::checkpoint_authority::authority_keys_from_file(&file, CHAIN).unwrap().unwrap();
-    let light = zoka_light::checkpoint::authority_from_file(&file, CHAIN).unwrap().unwrap();
+    // The mainnet signs its block 1: both sides carry the same one.
+    let genesis = "0e".repeat(32);
+    let node = crate::checkpoint_authority::authority_keys_from_file(&file, CHAIN)
+        .unwrap()
+        .unwrap()
+        .on_genesis(&genesis)
+        .unwrap();
+    let light = zoka_light::checkpoint::authority_from_file(&file, CHAIN)
+        .unwrap()
+        .unwrap()
+        .on_genesis(&genesis)
+        .unwrap();
     assert_eq!(light.rotations().len(), 1);
     assert!(zoka_light::checkpoint::authority_from_file(&file, "zoka-other").is_err());
 
     let hash = "ab".repeat(32);
+    let cosign = |i: usize, signer: u8, height: u64| {
+        SignedCheckpoint::cosign_on_genesis(&signing[i], signer, CHAIN, Some(&genesis), height, &hash)
+    };
     let pair = |a: (usize, u8), b: (usize, u8), height: u64| {
-        let mut cp = SignedCheckpoint::cosign(&signing[a.0], a.1, CHAIN, height, &hash);
-        assert!(cp.merge(&SignedCheckpoint::cosign(&signing[b.0], b.1, CHAIN, height, &hash)));
+        let mut cp = cosign(a.0, a.1, height);
+        assert!(cp.merge(&cosign(b.0, b.1, height)));
         cp
     };
     let both = |cp: &SignedCheckpoint| {
@@ -166,16 +179,29 @@ fn two_of_three_opens_to_four_of_six_and_neither_side_signs_alone() {
         }],
     })
     .to_string();
-    let node = crate::checkpoint_authority::authority_keys_from_file(&file, CHAIN).unwrap().unwrap();
-    let light = zoka_light::checkpoint::authority_from_file(&file, CHAIN).unwrap().unwrap();
+    // The mainnet signs its block 1: both sides carry the same one.
+    let genesis = "0f".repeat(32);
+    let node = crate::checkpoint_authority::authority_keys_from_file(&file, CHAIN)
+        .unwrap()
+        .unwrap()
+        .on_genesis(&genesis)
+        .unwrap();
+    let light = zoka_light::checkpoint::authority_from_file(&file, CHAIN)
+        .unwrap()
+        .unwrap()
+        .on_genesis(&genesis)
+        .unwrap();
     assert_eq!((light.at(99).threshold(), light.at(99).keys().len()), (2, 3));
     assert_eq!((light.at(100).threshold(), light.at(100).keys().len()), (4, 6));
 
     let hash = "cd".repeat(32);
+    let cosign = |i: usize, height: u64| {
+        SignedCheckpoint::cosign_on_genesis(&signing[i], i as u8, CHAIN, Some(&genesis), height, &hash)
+    };
     let signed = |who: &[usize], height: u64| {
-        let mut cp = SignedCheckpoint::cosign(&signing[who[0]], who[0] as u8, CHAIN, height, &hash);
+        let mut cp = cosign(who[0], height);
         for &i in &who[1..] {
-            assert!(cp.merge(&SignedCheckpoint::cosign(&signing[i], i as u8, CHAIN, height, &hash)));
+            assert!(cp.merge(&cosign(i, height)));
         }
         cp
     };
