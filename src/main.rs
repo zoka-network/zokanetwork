@@ -21270,6 +21270,7 @@ mod tests {
             ed25519,
             mldsa: Some(other_mldsa),
             cosigners: None,
+            genesis: None,
         };
         assert!(sign_manual_checkpoint(&key_path, chain, Some(wrong.clone()), 120, &hash).is_err());
 
@@ -21280,6 +21281,7 @@ mod tests {
             ed25519,
             mldsa: zoka::checkpoint_authority::parse_mldsa_public_key(&mldsa_public),
             cosigners: None,
+            genesis: None,
         };
         let checkpoints = sign_manual_checkpoint(&key_path, chain, Some(hybrid.clone()), 120, &hash)
             .expect("signs both halves");
