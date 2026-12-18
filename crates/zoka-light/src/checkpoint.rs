@@ -13,11 +13,21 @@ pub const SIGNED_CHECKPOINT_COSIGNED_VERSION: u8 = 3;
 pub const MAX_COSIGNERS: usize = 8;
 const SIGNING_DOMAIN_V2: &[u8] = b"zoka-signed-checkpoint-v2";
 const SIGNING_DOMAIN_V3: &[u8] = b"zoka-signed-checkpoint-v3";
+/// Los de una cadena que firma su génesis (la mainnet): el cuerpo lleva
+/// además el hash de su bloque 1.
+const SIGNING_DOMAIN_V2_GENESIS: &[u8] = b"zoka-signed-checkpoint-v2-genesis";
+const SIGNING_DOMAIN_V3_GENESIS: &[u8] = b"zoka-signed-checkpoint-v3-genesis";
 
 /// La cadena de la testnet v3.
 pub const QUANTIC_PQ_TESTNET_CHAIN_ID: &str = "zoka-quantic-testnet-v3";
 /// La cadena de la mainnet (`zoka-quantic-mainnet`, como en el nodo).
 pub const QUANTIC_PQ_MAINNET_CHAIN_ID: &str = "zoka-quantic-mainnet";
+/// El hash del bloque 1 de la mainnet, el mismo que fija el nodo en
+/// `economics::QUANTIC_PQ_MAINNET_GENESIS`: `scripts/mainnet-genesis.py` fija
+/// los dos. Sus checkpoints lo firman. Mientras sea `None`, una billetera
+/// liviana verifica los de un ensayo solo si quien la usa le da el bloque 1
+/// ([`SignedCheckpoint::verify_for_declared_chain_on`]).
+pub const QUANTIC_PQ_MAINNET_GENESIS: Option<&str> = None;
 /// Su autoridad: el mismo archivo que compila el nodo
 /// (`checkpoint_authority::MAINNET_AUTHORITY_FILE`). Sin claves todavía, la
 /// mainnet no tiene autoridad y una billetera liviana no la sigue.
@@ -82,6 +92,10 @@ pub enum CheckpointError {
     BadSignature,
     /// Una versión 3 válida, con menos firmas de las que hacen falta.
     Incomplete { have: usize, need: usize },
+    /// Los checkpoints de esta cadena firman su bloque 1 ([`signs_genesis`])
+    /// y la billetera no lo conoce: un ensayo antes del génesis, sin que
+    /// quien la usa se lo haya dado.
+    NoGenesis(String),
 }
 
 impl fmt::Display for CheckpointError {
@@ -91,6 +105,10 @@ impl fmt::Display for CheckpointError {
             Self::Version(v) => write!(f, "unsupported checkpoint version {v}"),
             Self::Malformed(what) => write!(f, "malformed checkpoint {what}"),
             Self::BadSignature => f.write_str("the checkpoint signature is not valid"),
+            Self::NoGenesis(chain) => write!(
+                f,
+                "checkpoints of {chain} sign its genesis block, which is not known here yet"
+            ),
             Self::Incomplete { have, need } => write!(
                 f,
                 "the checkpoint has {have} authority signatures, {need} are needed"
@@ -181,6 +199,18 @@ pub struct Authority {
     /// Los conjuntos que rigen desde cada altura, de menor a mayor. Cada uno
     /// es de k de n y no tiene rotaciones propias.
     rotations: Vec<(u64, Authority)>,
+    /// El hash del bloque 1 de la cadena que firman estas claves, en hex: va
+    /// dentro de cada firma ([`Self::on_genesis`]). Lo lleva la autoridad
+    /// entera, no cada conjunto.
+    genesis: Option<String>,
+}
+
+/// Si los checkpoints de `chain_id` firman el hash de su bloque 1: los de la
+/// mainnet, como en el nodo (`checkpoint_authority::signs_genesis`). Las
+/// firmas de un ensayo, con el mismo `chain_id` y otro bloque 1, no valen en
+/// la mainnet de verdad.
+pub fn signs_genesis(chain_id: &str) -> bool {
+    chain_id == QUANTIC_PQ_MAINNET_CHAIN_ID
 }
 
 impl Authority {
@@ -190,6 +220,7 @@ impl Authority {
             threshold: 1,
             cosigned: false,
             rotations: Vec::new(),
+            genesis: None,
         }
     }
 
@@ -205,7 +236,33 @@ impl Authority {
             threshold,
             cosigned: true,
             rotations: Vec::new(),
+            genesis: None,
         })
+    }
+
+    /// La misma autoridad, firmando para la cadena cuyo bloque 1 es `genesis`
+    /// (64 hex). `None` si no es un hash.
+    pub fn on_genesis(mut self, genesis: &str) -> Option<Self> {
+        let genesis = genesis.trim().to_ascii_lowercase();
+        is_block_hash(&genesis).then(|| {
+            self.genesis = Some(genesis);
+            self
+        })
+    }
+
+    /// El bloque 1 que firman estas claves, si lo tienen.
+    pub fn genesis(&self) -> Option<&str> {
+        self.genesis.as_deref()
+    }
+
+    /// El génesis que entra en las firmas de un checkpoint de `chain_id`. Una
+    /// cadena que firma el suyo no tiene firmas válidas sin él.
+    fn signed_genesis(&self, chain_id: &str) -> Result<Option<&str>, CheckpointError> {
+        match self.genesis.as_deref() {
+            Some(genesis) => Ok(Some(genesis)),
+            None if signs_genesis(chain_id) => Err(CheckpointError::NoGenesis(chain_id.to_string())),
+            None => Ok(None),
+        }
     }
 
     /// Desde el bloque `from_height` firman `keys`, `threshold` de ellas. Solo
@@ -235,11 +292,16 @@ impl Authority {
     }
 
     /// La compilada para `chain_id`: la testnet v2 con su clave, la v3 con su
-    /// conjunto de k de n.
+    /// conjunto de k de n. La de la mainnet firma sobre su génesis desde que
+    /// está fijo ([`QUANTIC_PQ_MAINNET_GENESIS`]); antes vuelve sin él.
     pub fn for_chain(chain_id: &str) -> Option<Self> {
         if chain_id == QUANTIC_PQ_MAINNET_CHAIN_ID {
             // Siempre de k de n (versión 3), como en el nodo.
-            return authority_from_file(QUANTIC_MAINNET_AUTHORITY_FILE, chain_id).ok().flatten();
+            let authority = authority_from_file(QUANTIC_MAINNET_AUTHORITY_FILE, chain_id).ok().flatten()?;
+            return match QUANTIC_PQ_MAINNET_GENESIS {
+                Some(genesis) => authority.on_genesis(genesis),
+                None => Some(authority),
+            };
         }
         let first =
             AuthorityKey::from_hex(QUANTIC_TESTNET_AUTHORITY, QUANTIC_TESTNET_AUTHORITY_MLDSA)?;
@@ -353,14 +415,36 @@ pub fn mainnet_authority_keys() -> Result<(Vec<AuthorityKey>, usize), String> {
     Ok((file_keys(&file.keys)?, file.threshold))
 }
 
-fn checkpoint_body(chain_id: &str, height: u64, block_hash: &str) -> Vec<u8> {
-    let mut body = Vec::with_capacity(chain_id.len() + block_hash.len() + 10);
+/// Cadena, génesis (si la cadena lo firma), altura y hash, como en el nodo.
+fn checkpoint_body(chain_id: &str, genesis: Option<&str>, height: u64, block_hash: &str) -> Vec<u8> {
+    let genesis_len = genesis.map_or(0, |genesis| genesis.len() + 1);
+    let mut body = Vec::with_capacity(chain_id.len() + genesis_len + block_hash.len() + 10);
     body.extend_from_slice(chain_id.as_bytes());
     body.push(0x1f);
+    if let Some(genesis) = genesis {
+        body.extend_from_slice(genesis.as_bytes());
+        body.push(0x1f);
+    }
     body.extend_from_slice(&height.to_le_bytes());
     body.push(0x1f);
     body.extend_from_slice(block_hash.as_bytes());
     body
+}
+
+fn domain_v2(genesis: Option<&str>) -> &'static [u8] {
+    if genesis.is_some() {
+        SIGNING_DOMAIN_V2_GENESIS
+    } else {
+        SIGNING_DOMAIN_V2
+    }
+}
+
+fn domain_v3(genesis: Option<&str>) -> &'static [u8] {
+    if genesis.is_some() {
+        SIGNING_DOMAIN_V3_GENESIS
+    } else {
+        SIGNING_DOMAIN_V3
+    }
 }
 
 fn is_block_hash(value: &str) -> bool {
@@ -426,15 +510,24 @@ impl SignedCheckpoint {
     }
 
     /// La versión 2 con una sola clave: Ed25519 estricta y ML-DSA-65 con el
-    /// dominio como contexto, sobre el mismo mensaje.
+    /// dominio como contexto, sobre el mismo mensaje. Sin génesis: una cadena
+    /// que lo firma se verifica con [`Self::verify_with`].
     pub fn verify(&self, authority: &AuthorityKey) -> Result<(), CheckpointError> {
+        if signs_genesis(&self.chain_id) {
+            self.validate_shape()?;
+            return Err(CheckpointError::NoGenesis(self.chain_id.clone()));
+        }
+        self.verify_v2(authority, None)
+    }
+
+    fn verify_v2(&self, authority: &AuthorityKey, genesis: Option<&str>) -> Result<(), CheckpointError> {
         self.validate_shape()?;
         if self.version != SIGNED_CHECKPOINT_HYBRID_VERSION {
             return Err(CheckpointError::Version(self.version));
         }
         authority.verify_parts(
-            SIGNING_DOMAIN_V2,
-            &checkpoint_body(&self.chain_id, self.height, &self.block_hash),
+            domain_v2(genesis),
+            &checkpoint_body(&self.chain_id, genesis, self.height, &self.block_hash),
             &self.signature,
             self.mldsa_signature.as_deref().unwrap_or_default(),
         )
@@ -443,23 +536,25 @@ impl SignedCheckpoint {
     /// Con la autoridad entera: la versión 2 si es de una clave; la 3 si es de
     /// k de n, donde cada firma tiene que ser de una de sus claves y valer, y
     /// tiene que haber al menos `threshold`. Las claves y el umbral son los del
-    /// conjunto que rige en la altura del checkpoint.
+    /// conjunto que rige en la altura del checkpoint; el génesis, si la cadena
+    /// lo firma, el de la autoridad.
     pub fn verify_with(&self, authority: &Authority) -> Result<(), CheckpointError> {
+        self.validate_shape()?;
+        let genesis = authority.signed_genesis(&self.chain_id)?;
         let authority = authority.at(self.height);
         if !authority.cosigned {
-            return self.verify(&authority.keys[0]);
+            return self.verify_v2(&authority.keys[0], genesis);
         }
-        self.validate_shape()?;
         if self.version != SIGNED_CHECKPOINT_COSIGNED_VERSION {
             return Err(CheckpointError::Version(self.version));
         }
-        let body = checkpoint_body(&self.chain_id, self.height, &self.block_hash);
+        let body = checkpoint_body(&self.chain_id, genesis, self.height, &self.block_hash);
         for cosignature in &self.cosignatures {
             let key = authority
                 .keys
                 .get(usize::from(cosignature.signer))
                 .ok_or(CheckpointError::Malformed("signer"))?;
-            key.verify_parts(SIGNING_DOMAIN_V3, &body, &cosignature.ed25519, &cosignature.mldsa)?;
+            key.verify_parts(domain_v3(genesis), &body, &cosignature.ed25519, &cosignature.mldsa)?;
         }
         let have = self.cosignatures.len();
         if have < authority.threshold {
@@ -473,9 +568,71 @@ impl SignedCheckpoint {
 
     /// Verifica contra la autoridad de la cadena que el checkpoint declara.
     /// Quien lo usa tiene que comprobar además que sea la cadena que sigue.
+    /// La mainnet, con el génesis compilado; antes de él, un ensayo necesita
+    /// [`Self::verify_for_declared_chain_on`].
     pub fn verify_for_declared_chain(&self) -> Result<(), CheckpointError> {
-        let authority = Authority::for_chain(&self.chain_id)
+        self.verify_for_declared_chain_on(None)
+    }
+
+    /// [`Self::verify_for_declared_chain`] con el bloque 1 de un ensayo de la
+    /// mainnet, el de la cadena que lee quien llama. Cuenta solo mientras el
+    /// génesis no está compilado, como las variables de la autoridad en el
+    /// nodo: después vale el compilado y `genesis` no cambia nada. Las
+    /// cadenas que no firman su génesis lo ignoran.
+    pub fn verify_for_declared_chain_on(&self, genesis: Option<&str>) -> Result<(), CheckpointError> {
+        let mut authority = Authority::for_chain(&self.chain_id)
             .ok_or_else(|| CheckpointError::NoAuthority(self.chain_id.clone()))?;
+        if let Some(genesis) = genesis {
+            if authority.genesis.is_none() && signs_genesis(&self.chain_id) {
+                authority = authority
+                    .on_genesis(genesis)
+                    .ok_or_else(|| CheckpointError::NoGenesis(self.chain_id.clone()))?;
+            }
+        }
         self.verify_with(&authority)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Los bytes firmados, fijos e iguales a los del nodo
+    /// (`checkpoint_authority::tests::the_signed_body_is_frozen_with_and_without_a_genesis`):
+    /// sin génesis, los de siempre; con él, su hash entre la cadena y la altura.
+    #[test]
+    fn the_signed_body_is_frozen_with_and_without_a_genesis() {
+        let block = "c".repeat(64);
+        let genesis = "a".repeat(64);
+        let mut testnet = b"zoka-quantic-testnet-v3\x1f".to_vec();
+        testnet.extend_from_slice(&[5, 0, 0, 0, 0, 0, 0, 0, 0x1f]);
+        testnet.extend_from_slice(block.as_bytes());
+        assert_eq!(checkpoint_body(QUANTIC_PQ_TESTNET_CHAIN_ID, None, 5, &block), testnet);
+        let mut mainnet = b"zoka-quantic-mainnet\x1f".to_vec();
+        mainnet.extend_from_slice(genesis.as_bytes());
+        mainnet.extend_from_slice(&[0x1f, 5, 0, 0, 0, 0, 0, 0, 0, 0x1f]);
+        mainnet.extend_from_slice(block.as_bytes());
+        assert_eq!(checkpoint_body(QUANTIC_PQ_MAINNET_CHAIN_ID, Some(&genesis), 5, &block), mainnet);
+        assert_eq!(domain_v2(None), b"zoka-signed-checkpoint-v2");
+        assert_eq!(domain_v3(None), b"zoka-signed-checkpoint-v3");
+        assert_eq!(domain_v2(Some(&genesis)), b"zoka-signed-checkpoint-v2-genesis");
+        assert_eq!(domain_v3(Some(&genesis)), b"zoka-signed-checkpoint-v3-genesis");
+    }
+
+    #[test]
+    fn only_the_mainnet_signs_its_genesis() {
+        assert!(signs_genesis(QUANTIC_PQ_MAINNET_CHAIN_ID));
+        assert!(!signs_genesis(QUANTIC_PQ_TESTNET_CHAIN_ID));
+        assert!(!signs_genesis(QUANTIC_PQ_TESTNET_V2_CHAIN_ID));
+        for chain in [QUANTIC_PQ_TESTNET_CHAIN_ID, QUANTIC_PQ_TESTNET_V2_CHAIN_ID] {
+            assert_eq!(Authority::for_chain(chain).unwrap().genesis(), None);
+        }
+        if let Some(mainnet) = Authority::for_chain(QUANTIC_PQ_MAINNET_CHAIN_ID) {
+            assert_eq!(mainnet.genesis(), QUANTIC_PQ_MAINNET_GENESIS);
+        }
+        let key = Authority::for_chain(QUANTIC_PQ_TESTNET_V2_CHAIN_ID).unwrap();
+        assert!(key.clone().on_genesis("abc").is_none());
+        let bound = key.on_genesis(&format!(" {} ", "AB".repeat(32))).unwrap();
+        assert_eq!(bound.genesis(), Some("ab".repeat(32).as_str()));
     }
 }
