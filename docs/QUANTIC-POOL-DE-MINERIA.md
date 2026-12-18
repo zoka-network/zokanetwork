@@ -227,6 +227,21 @@ así hasta que diga otra cosa:
   usuario.
 - **Nada se publica** (roadmap, web, release) sin pasar por la hoja.
 
+### Decisión (18/12/2026)
+
+El usuario respondió sobre las preguntas de arriba:
+
+- **Zoka opera el pool, primero en la testnet.** Esto reemplaza la decisión
+  del 27/11. `testnet-pool.zoka.network` se pone en línea cuando haya un
+  servidor. Si va también en la mainnet se decide después de ver cómo anda.
+- **Comisión:** 0 % en la testnet y 1 % en la mainnet, a una billetera del
+  equipo. Cuál de ellas se fija al ponerla en línea; la propuesta sigue
+  siendo Comunidad, que tiene la clave de vista publicada.
+- **Pago mínimo** de 1 ZOKA y **16 salidas** por bloque: la comisión y hasta
+  15 mineros.
+- **Servidor:** la consulta a Contabo queda en pausa por ahora, así que el
+  pool sigue sin fecha para salir en línea.
+
 ### Estado (17/12/2026): el modo pool está en el nodo
 
 En la rama local `pool-sin-custodia`, sin publicar ni subir. Guía para quien
