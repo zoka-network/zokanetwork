@@ -18,9 +18,11 @@ use super::{
     },
     stark_api::NodeState,
     stark_directory,
-    stratum::{looks_like_quantic_address, Backend},
+    stark_pool::Pool,
+    stratum::{looks_like_quantic_address, Backend, PoolMiner},
 };
 use crate::{storage::RocksDbStorage, types::Block};
+use std::sync::Arc;
 
 /// `ZQ` (mainnet), `zqtest2`, `zqregtest2`, or the `zq2` the mainnet had
 /// before its addresses were fixed: a v2 address of some network.
@@ -30,9 +32,30 @@ fn looks_like_v2_address(login: &str) -> bool {
         .any(|prefix| login.starts_with(prefix))
 }
 
+const POOL_OR_SHARES: &str =
+    "--pool and --share-to are two ways to pay a block: choose one";
+
+/// `text` can be paid by a coinbase: a full or short address of `profile`'s
+/// chain. A deposit address with a customer code cannot (a block reward
+/// carries no memo).
+fn payee(text: &str, flag: &str, profile: super::stark::Profile) -> Result<(), String> {
+    if Address::decode(text, profile.network).is_err()
+        && ShortAddress::decode(text, profile.network).is_err()
+    {
+        return Err(format!(
+            "{flag} {text} is not a full or short {} address (a deposit address \
+             with a customer code does not work: a block reward carries no memo)",
+            profile.name
+        ));
+    }
+    Ok(())
+}
+
 /// The payout key of every login when the node pays a fixed list
 /// (`--share-to`): one job for all its miners.
 const SHARED: &str = "share-to";
+/// The payout key of every login of a pool (`--pool`): one job for all.
+const POOL: &str = "pool";
 
 pub struct StarkBackend {
     state: NodeState,
@@ -42,6 +65,9 @@ pub struct StarkBackend {
     /// addresses (full, or short through the directory), split by weight,
     /// whatever the login. Empty: each login pays itself.
     shares: Vec<(String, u64)>,
+    /// `--pool`: every block pays the miners by their shares
+    /// (`stark_pool`), each login its own account.
+    pool: Option<Arc<Pool>>,
 }
 
 impl StarkBackend {
@@ -59,6 +85,7 @@ impl StarkBackend {
             state,
             default_address,
             shares: vec![],
+            pool: None,
         })
     }
 
@@ -76,18 +103,85 @@ impl StarkBackend {
             if *weight == 0 {
                 return Err(format!("--share-to {text}: a weight is at least 1"));
             }
-            if Address::decode(text, profile.network).is_err()
-                && ShortAddress::decode(text, profile.network).is_err()
-            {
-                return Err(format!(
-                    "--share-to {text} is not a full or short {} address (a deposit address \
-                     with a customer code does not work: a block reward carries no memo)",
-                    profile.name
-                ));
-            }
+            payee(text, "--share-to", profile)?;
+        }
+        if !shares.is_empty() && self.pool.is_some() {
+            return Err(POOL_OR_SHARES.into());
         }
         self.shares = shares;
         Ok(self)
+    }
+
+    /// A pool (`--pool`): each login is a miner with an account, and every
+    /// block pays them as the pool's account says. Not with `--share-to` or
+    /// `--mine-to`. A short fee address must be known to this node's
+    /// directory now: a template that cannot pay its fee is no template.
+    pub fn with_pool(mut self, pool: Arc<Pool>) -> Result<Self, String> {
+        if !self.shares.is_empty() {
+            return Err(POOL_OR_SHARES.into());
+        }
+        if self.default_address.is_some() {
+            return Err("--pool pays the address each miner logs in with: leave out --mine-to".into());
+        }
+        if let Some(fee_to) = &pool.config.fee_to {
+            payee(fee_to, "--pool-fee-to", self.state.profile)?;
+            self.resolve(fee_to)
+                .map_err(|error| format!("--pool-fee-to: {error}"))?;
+        }
+        self.pool = Some(pool);
+        Ok(self)
+    }
+
+    /// The pool's template: the plan of its account, then the coinbase that
+    /// pays it exactly (each weight is the atoms it gets, and they add up to
+    /// the reward).
+    fn pool_template(&self, pool: &Pool) -> Result<(Block, u64), String> {
+        let profile = self.state.profile;
+        let fee_to = pool
+            .config
+            .fee_to
+            .as_deref()
+            .map(|text| self.resolve(text))
+            .transpose()?;
+        let _permit = self.permit()?;
+        let (parent, transactions) = {
+            let _gate = self.state.gate.lock().map_err(|_| "node gate poisoned")?;
+            let transactions = self
+                .state
+                .mempool
+                .lock()
+                .map_err(|_| "mempool poisoned")?
+                .select();
+            (self.state.tip()?, transactions)
+        };
+        let fees = transactions
+            .iter()
+            .try_fold(0u64, |sum, tx| sum.checked_add(tx.statement.fee))
+            .ok_or("fee overflow")?;
+        let next = u32::try_from(parent.block_height.saturating_add(1)).map_err(|e| e.to_string())?;
+        if next < 2 {
+            return Err("the pool mines from block 2 on: block 1 pays the premine".into());
+        }
+        let reward = subsidy(next).checked_add(fees).ok_or("reward overflow")?;
+        let plan = pool.plan(reward, coinbase_outputs_allowed(profile.network, next), fee_to.is_some())?;
+        let mut pays = plan
+            .payments
+            .iter()
+            .map(|(key, atoms)| Ok((pool.address(key)?, *atoms)))
+            .collect::<Result<Vec<_>, String>>()?;
+        if let Some(to) = fee_to.filter(|_| plan.fee > 0) {
+            pays.push((to, plan.fee));
+        }
+        let block = stark::template_paying(
+            &self.state.storage,
+            profile,
+            &parent,
+            &pays,
+            transactions,
+            super::now_secs(),
+        )?;
+        pool.remember(&block.header.merkle_root, plan);
+        Ok((block, reward))
     }
 
     /// A full address, or the one this node's directory has for a short one.
@@ -128,6 +222,10 @@ impl Backend for StarkBackend {
         // a worker name or an address, mines the same shared block.
         if !self.shares.is_empty() {
             return Ok(SHARED.to_string());
+        }
+        // A pool: one job for every login (who it is, `pool_login` says).
+        if self.pool.is_some() {
+            return Ok(POOL.to_string());
         }
         let login = login.trim();
         let profile = self.state.profile;
@@ -174,6 +272,9 @@ impl Backend for StarkBackend {
     }
 
     fn template(&self, payout: &str) -> Result<(Block, u64), String> {
+        if let Some(pool) = self.pool.as_ref().filter(|_| payout == POOL) {
+            return self.pool_template(pool);
+        }
         let profile = self.state.profile;
         let mut pays = if payout == SHARED && !self.shares.is_empty() {
             self.shares
@@ -239,12 +340,90 @@ impl Backend for StarkBackend {
                     serde_json::json!({"stratum_block":block.header.hash,"height":block.header.block_height,
                         "reward_atoms":reward_atoms,"canonical":canonical})
                 );
+                // The pool records it, canonical or not (a side branch may
+                // win later), and reviews the chain at once.
+                if let Some(pool) = &self.pool {
+                    let header = &block.header;
+                    if pool.found(&header.merkle_root, header.block_height, &header.hash, header.timestamp) {
+                        self.tip_changed();
+                    }
+                }
                 canonical
             }
             Err(reason) => {
                 eprintln!("STARK stratum block rejected: {reason}");
                 false
             }
+        }
+    }
+
+    fn pool_mode(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    /// A pool's login is the address it pays: full, or short if this node's
+    /// directory knows it. A worker name alone, a deposit address or an
+    /// address of another chain is refused.
+    fn pool_login(&self, login: &str, worker: &str) -> Result<PoolMiner, String> {
+        let pool = self.pool.as_ref().ok_or("this node runs no pool")?;
+        let login = login.trim();
+        let profile = self.state.profile;
+        let address = if let Ok(address) = Address::decode(login, profile.network) {
+            address
+        } else if ShortAddress::decode(login, profile.network).is_ok() {
+            self.resolve(login)?
+        } else if IntegratedAddress::decode(login, profile.network).is_ok() {
+            return Err(format!(
+                "that is a deposit address with a customer code: the pool pays no code, so log \
+                 in with your own wallet's {} address",
+                profile.name
+            ));
+        } else if looks_like_v2_address(login) || looks_like_quantic_address(login) {
+            return Err(format!(
+                "log in with the full or short {} v2 address of your wallet ({})",
+                profile.name, profile.chain_id
+            ));
+        } else {
+            return Err(format!(
+                "this pool pays the address you log in with: put your wallet's {} address as \
+                 XMRig's user (-u) and a worker name as its password (-p) or --rig-id",
+                profile.name
+            ));
+        };
+        Ok(PoolMiner {
+            key: pool.register(&address)?,
+            worker: worker.to_string(),
+        })
+    }
+
+    fn pool_connection(&self, miner: &PoolMiner, open: bool) {
+        if let Some(pool) = &self.pool {
+            pool.connection(&miner.key, &miner.worker, open);
+        }
+    }
+
+    fn pool_share(&self, miner: &PoolMiner, difficulty: u64, network: u128) {
+        if let Some(pool) = &self.pool {
+            pool.share(&miner.key, &miner.worker, difficulty, network);
+        }
+    }
+
+    /// The pool's blocks against the canonical chain, read under the gate so
+    /// that a reorganization is never seen half done.
+    fn tip_changed(&self) {
+        let Some(pool) = &self.pool else { return };
+        let Ok(_gate) = self.state.gate.lock() else { return };
+        let storage = &self.state.storage;
+        let tip = storage.get_chain_height().unwrap_or(0);
+        pool.review(
+            &|height| storage.get_canonical_block_hash_at_height(height).ok().flatten(),
+            tip,
+        );
+    }
+
+    fn tick(&self) {
+        if let Some(pool) = &self.pool {
+            pool.tick();
         }
     }
 }
@@ -412,6 +591,218 @@ mod tests {
             }
         }
         unreachable!("a 32-bit nonce space always holds an easy share")
+    }
+
+    /// Sends `request` and reads up to its reply, keeping the latest job
+    /// notification that came first.
+    async fn request(
+        writer: &mut OwnedWriteHalf,
+        lines: &mut tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
+        request: Value,
+        latest: &mut Option<Value>,
+    ) -> Value {
+        let mut line = request.to_string();
+        line.push('\n');
+        writer.write_all(line.as_bytes()).await.unwrap();
+        loop {
+            let reply = tokio::time::timeout(Duration::from_secs(300), lines.next_line())
+                .await
+                .expect("stratum reply")
+                .unwrap()
+                .unwrap();
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            if reply["method"] == "job" {
+                *latest = Some(reply["params"].clone());
+                continue;
+            }
+            assert_eq!(reply["id"], request["id"], "{reply}");
+            return reply;
+        }
+    }
+
+    /// The job of `height` this connection was sent (or is sent next).
+    async fn job_at(
+        lines: &mut tokio::io::Lines<BufReader<tokio::net::tcp::OwnedReadHalf>>,
+        height: u64,
+        latest: &mut Option<Value>,
+    ) -> Value {
+        loop {
+            if let Some(job) = latest.as_ref().filter(|job| job["height"] == height) {
+                return job.clone();
+            }
+            let line = tokio::time::timeout(Duration::from_secs(300), lines.next_line())
+                .await
+                .expect("a job notification")
+                .unwrap()
+                .unwrap();
+            let notice: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(notice["method"], "job", "{notice}");
+            *latest = Some(notice["params"].clone());
+        }
+    }
+
+    /// `--pool` end to end over TCP on regtest: two fake miners log in, one
+    /// with its full address, the other with its short address and a rig id,
+    /// and take turns sending shares (on regtest every share is a block). The
+    /// pool's blocks pay both of them and the 1 % fee, each exactly as the
+    /// account says; the credits add up to zero and survive a restart.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pool_pays_its_two_miners_in_its_own_blocks() {
+        use crate::{
+            quantic::{
+                stark::protocol::ledger::{ATOMS, REGTEST_COINBASE_OUTPUTS_HEIGHT},
+                stark_pool::{Pool, PoolConfig},
+            },
+            state::chain::apply_block,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        let alice = Account::from_seed(&[81; 32], 3, 0).unwrap();
+        let bob = Account::from_seed(&[82; 32], 3, 0).unwrap();
+        let operator = Account::from_seed(&[83; 32], 3, 0).unwrap();
+        let solo = Account::from_seed(&[84; 32], 3, 0).unwrap();
+        // Blocks 1 to 5 mined solo: the pool starts at the coinbase upgrade.
+        let first = StarkBackend::new(state.clone(), None).unwrap();
+        let solo_full = solo.address().encode().unwrap();
+        while state.tip().unwrap().block_height + 1 < u64::from(REGTEST_COINBASE_OUTPUTS_HEIGHT) {
+            let (mut block, _) = first.template(&solo_full).unwrap();
+            let parent = state.tip().unwrap();
+            let target =
+                crate::quantic::compact_target_for_child(&state.storage, P.chain_id, &parent).unwrap();
+            crate::quantic::solve_pow(P.chain_id, &mut block, target).unwrap();
+            apply_block(&state.storage, P.chain_id, &block).unwrap();
+        }
+        let config = PoolConfig {
+            fee_basis_points: 100,
+            fee_to: Some(operator.address().encode().unwrap()),
+            stratum: "127.0.0.1:3333".into(),
+            ..PoolConfig::default()
+        };
+        let pool = Pool::open(state.storage.clone(), P, config.clone()).unwrap();
+        let alice_full = alice.address().encode().unwrap();
+        // A pool takes no --share-to and no --mine-to.
+        assert!(StarkBackend::new(state.clone(), None)
+            .and_then(|b| b.with_shares(vec![(alice_full.clone(), 1)]))
+            .and_then(|b| b.with_pool(Arc::clone(&pool)))
+            .is_err());
+        assert!(StarkBackend::new(state.clone(), Some(solo.address()))
+            .and_then(|b| b.with_pool(Arc::clone(&pool)))
+            .is_err());
+        let backend = Arc::new(
+            StarkBackend::new(state.clone(), None)
+                .unwrap()
+                .with_pool(Arc::clone(&pool))
+                .unwrap(),
+        );
+        // Bob logs in with his short address: this node's directory knows it.
+        let record = stark_directory::AddressRecord::new(&bob.address()).unwrap();
+        state.directory.store(&state.storage, 3, &record).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = listener.local_addr().unwrap();
+        tokio::spawn(crate::quantic::stratum::serve_listener(listener, backend));
+
+        // A worker name alone is no login in a pool, nor an unknown short address.
+        for login in ["rig-01".to_string(), operator.address().short().unwrap()] {
+            let (reader, mut writer) = TcpStream::connect(bind).await.unwrap().into_split();
+            let mut lines = BufReader::new(reader).lines();
+            let refused = call(&mut writer, &mut lines, json!({"id":1,"method":"login",
+                "params":{"login":login,"pass":"x"}})).await;
+            let message = refused["error"]["message"].as_str().unwrap();
+            assert!(message.contains("address"), "{message}");
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await,
+                Ok(Ok(None))
+            ));
+        }
+
+        let mut miners = Vec::new();
+        for (account, login, params) in [
+            (&alice, alice_full.clone(), json!({"pass":"x","agent":"XMRig/6.25.0"})),
+            (&bob, bob.address().short().unwrap(), json!({"pass":"x","rigid":"rig-b","agent":"XMRig/6.25.0"})),
+        ] {
+            let (reader, mut writer) = TcpStream::connect(bind).await.unwrap().into_split();
+            let mut lines = BufReader::new(reader).lines();
+            let mut params = params;
+            params["login"] = json!(login);
+            let mut latest = None;
+            let reply = request(&mut writer, &mut lines, json!({"id":2,"method":"login","params":params}), &mut latest).await;
+            assert!(reply["error"].is_null(), "{reply}");
+            let session = reply["result"]["id"].as_str().unwrap().to_string();
+            let job = reply["result"]["job"].clone();
+            assert_eq!(job["height"], u64::from(REGTEST_COINBASE_OUTPUTS_HEIGHT));
+            miners.push((account, writer, lines, session, Some(job)));
+        }
+        let keys: Vec<String> = [&alice, &bob].iter().map(|a| a.address().short().unwrap()).collect();
+
+        // Six blocks, the miners taking turns.
+        let start = u64::from(REGTEST_COINBASE_OUTPUTS_HEIGHT);
+        for round in 0..6u64 {
+            let height = start + round;
+            let (_, writer, lines, session, latest) = &mut miners[(round % 2) as usize];
+            let job = job_at(lines, height, latest).await;
+            let (nonce, result) = solve(&job);
+            let accepted = request(writer, lines, json!({"id":10 + round,"method":"submit",
+                "params":{"id":session,"job_id":job["job_id"],"nonce":nonce,"result":result}}), latest).await;
+            assert_eq!(accepted["result"]["status"], "OK", "{accepted}");
+            assert_eq!(state.storage.get_chain_height().unwrap(), height);
+        }
+
+        // Every pool block pays the fee to the operator and the rest to the
+        // two miners, as the pool recorded.
+        let mut received = [0u64; 2];
+        let mut both = 0;
+        for height in start..start + 6 {
+            let block = state.storage.get_canonical_block_by_height(height).unwrap().unwrap();
+            let cb = stark::decode(&block).unwrap().remove(0);
+            let mut fee = 0;
+            let mut paid = [0u64; 2];
+            for (i, commitment) in cb.statement.commitments.iter().enumerate() {
+                if let Ok((note, _)) = operator.receive(*commitment, &cb.envelopes[i]) {
+                    fee += note.value;
+                    continue;
+                }
+                let (owner, value) = [&alice, &bob]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(owner, account)| {
+                        account
+                            .receive(*commitment, &cb.envelopes[i])
+                            .ok()
+                            .map(|(note, _)| (owner, note.value))
+                    })
+                    .unwrap_or_else(|| panic!("block {height}: output {i} pays a stranger"));
+                paid[owner] += value;
+            }
+            assert_eq!(fee, 12 * ATOMS / 100, "block {height}: the 1 % fee");
+            assert_eq!(paid[0] + paid[1] + fee, 12 * ATOMS, "block {height}: the whole reward");
+            both += usize::from(paid[0] > 0 && paid[1] > 0);
+            received[0] += paid[0];
+            received[1] += paid[1];
+        }
+        assert!(received[0] > 0 && received[1] > 0, "{received:?}");
+        assert!(both >= 1, "some block pays both miners");
+        let tip = state.storage.get_chain_height().unwrap();
+        // The account: what each was paid, credits that add up to zero.
+        for (index, key) in keys.iter().enumerate() {
+            let miner = pool.miner(key, tip).unwrap().unwrap();
+            assert_eq!(miner["paid_atoms"], received[index], "{miner}");
+        }
+        assert_eq!(pool.credits().values().sum::<i64>(), 0);
+        let stats = pool.stats(tip, 256, 2.0).unwrap();
+        assert_eq!((stats["blocks_found"].as_u64(), stats["miners"].as_u64(), stats["workers"].as_u64()), (Some(6), Some(2), Some(2)));
+        let bob_miner = pool.miner(&keys[1], tip).unwrap().unwrap();
+        assert_eq!(bob_miner["workers"][0]["name"], "rig-b");
+        let blocks = pool.blocks(tip, 50, None).unwrap();
+        assert_eq!(blocks["blocks"].as_array().unwrap().len(), 6);
+        assert_eq!(blocks["blocks"][0]["height"], tip);
+
+        // A restart keeps the account.
+        pool.save().unwrap();
+        let credits = pool.credits();
+        drop(miners);
+        let again = Pool::open(state.storage.clone(), P, config).unwrap();
+        assert_eq!(again.credits(), credits);
+        assert_eq!(again.miner(&keys[0], tip).unwrap().unwrap()["paid_atoms"], received[0]);
     }
 
     // End to end over TCP on the regtest chain (CPU PoW, hence serve_listener
