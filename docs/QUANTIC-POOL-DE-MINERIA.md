@@ -225,6 +225,102 @@ así hasta que diga otra cosa:
   usuario.
 - **Nada se publica** (roadmap, web, release) sin pasar por la hoja.
 
+### Estado (17/12/2026): el modo pool está en el nodo
+
+En la rama local `pool-sin-custodia`, sin publicar ni subir. Guía para quien
+opere un pool, en inglés: [POOL-OPERATOR.md](POOL-OPERATOR.md).
+
+- **Código:**
+  - `src/quantic/stark_pool.rs`: la cuenta (ventana, crédito, plan de cada
+    plantilla, revisión de huérfanos) y las respuestas de la API;
+  - `src/quantic/stratum.rs`: el modo pool del Stratum (un trabajo para
+    todos, vardiff, ids de trabajo por conexión, tope por IP, corte por
+    aciertos inválidos);
+  - `src/quantic/stark_stratum.rs`: el login con dirección y la plantilla
+    que paga el plan;
+  - `src/quantic/stark_api.rs`: las tres rutas, en la API local y en la
+    pública;
+  - `src/quantic/stark_node.rs`: las opciones de `serve`.
+- **Opciones:** `--pool` (sola, o `yes`/`no`), `--pool-fee` (0 por defecto,
+  como mucho 10, con dos decimales), `--pool-fee-to`, `--pool-min-payout` (1),
+  `--pool-max-outputs` (16, de 1 a 64, al menos 2 con comisión),
+  `--pool-window` (2, de 1 a 16) y `--pool-stratum HOST:PORT`, lo que
+  `/pool/stats` muestra en `stratum` (sin ella, el `--stratum`). Necesita
+  `--stratum`; no va con `--share-to` ni con `--mine-to`.
+- **Decisiones tomadas al implementar:**
+  - **Dónde se guarda.** En la base del nodo, con claves propias
+    (`quantic:pool:ledger`, `quantic:pool:window` y una
+    `quantic:pool:address:…` por minero), y no en una familia de columnas
+    nueva: la base de hoy no tiene familias y un nodo de una versión
+    anterior no abriría una base con una familia que no conoce. La cuenta
+    se escribe en cada cambio (con el registro sincronizado); la ventana cada
+    10 s y al parar el nodo. Un corte de luz pierde a lo sumo esos segundos
+    de aciertos.
+  - **La comisión es una de las K salidas** (16 = 15 mineros más la
+    comisión). Se calcula sobre el subsidio más las comisiones de las
+    transacciones, redondeando para abajo. Un bloque de una sola salida
+    (antes de la actualización del coinbase) no paga comisión.
+  - **El primer bloque sin aciertos.** Si la ventana está vacía, el adelanto
+    va a los mineros conectados en partes iguales.
+  - **El pool mina desde el bloque 2:** el bloque 1 es el génesis y paga el
+    premine.
+  - **Vardiff:** empieza en 8.192, apunta a un acierto cada 15 s, mide al
+    menos 60 s o 16 aciertos, cambia como mucho 4 veces por vez, no se mueve
+    por menos del 30 % y baja a la mitad tras 60 s sin aciertos. El piso es
+    4.096 (el objetivo más fácil que admite la red) y el techo, la dificultad
+    de la red. Cada cambio llega como un trabajo con un id nuevo, propio de la
+    conexión, y cada acierto se juzga con el objetivo que se le mandó.
+  - **Protecciones:** 1.024 conexiones como mucho, 16 por IP (una /64 en
+    IPv6); se corta una conexión con 10 o más aciertos inválidos que sean más
+    de la mitad de los buenos (los de un trabajo viejo no cuentan).
+  - **Huérfanos:** en cada cambio de punta se revisan los bloques del pool
+    que no tienen 60 bloques encima (16 en regtest); los más hondos quedan
+    firmes.
+  - **Lo que se guarda en memoria y se pierde al reiniciar:** los hashrates
+    (aciertos por minuto de la última hora) y las conexiones.
+- **La API sale con el formato de arriba, sin cambios de nombres.** Lo que
+  el formato no decía:
+  - **Unidades** (lo que valida la web, `src/lib/parse.ts` de zokapool):
+    `pool_share_of_network` y `window_fraction` son fracciones de 0 a 1, no
+    porcentajes (la primera divide dos estimaciones y una hora de suerte la
+    pasaría de 1: el nodo la corta en 1, como la web); `fee_percent` va en
+    porcentaje (1 = 1 %).
+  - `max_outputs` cuenta también la salida de la comisión: con comisión, un
+    bloque les paga como mucho a `max_outputs − 1` mineros.
+  - `stratum` es lo que diga `--pool-stratum HOST:PORT` (el nombre lo fija
+    el operador); sin esa opción, el bind de `--stratum`.
+  - **CORS:** la web lee la API pública (`--public-api`), que en todas sus
+    respuestas, `/pool/*` incluidas, manda `Access-Control-Allow-Origin: *`,
+    como las del explorador; la web hace GET simples, sin preflight. No se
+    agregó una opción para un origen fijo: los datos son públicos, el resto
+    de la misma API ya responde a cualquier origen y CORS no frena a quien
+    no usa un navegador. La API local no manda CORS y rechaza los pedidos
+    de otro sitio a propósito (es la del operador).
+  - `network_hashrate` es el que pide la dificultad del próximo bloque para
+    uno cada 120 s; `pool_hashrate`, los aciertos de los últimos 10 minutos.
+  - `miners` son las direcciones con una conexión abierta y `workers`, las
+    conexiones.
+  - `window_difficulty` en `/pool/stats` es el trabajo que hay ahora en la
+    ventana; en `/pool/miner/…`, la parte de ese minero.
+  - `blocks_found` cuenta todos los bloques del pool, huérfanos incluidos;
+    `last_block` es el más nuevo que está en la cadena.
+  - `reward_atoms` es el coinbase entero; `paid_atoms`, lo que fue a los
+    mineros (`payments` salidas); `fee_atoms`, la comisión.
+  - `paid_atoms` del minero cuenta los bloques que están en la cadena,
+    pendientes o maduros.
+  - `/pool/blocks` lista como mucho 100 por página (50 por defecto); el pool
+    guarda sus últimos 1.000 bloques y un minero ve sus últimos 100 pagos.
+  - En la API pública cada respuesta se guarda 10 s
+    (`Cache-Control: public, max-age=10`) y entra en el cupo general de
+    lecturas (20 por segundo entre todos).
+  - Una dirección que nunca entró al pool da 404; algo que no es una
+    dirección de la red, 400; un nodo sin `--pool`, 404 en las tres rutas.
+- **Falta para ponerlo en línea:** el servidor (preguntar a Contabo o elegir
+  otro), un nodo de la testnet con `--pool` y `--public-api` detrás de un
+  túnel, el DNS (`stratum.pool.zoka.network` sin proxy de Cloudflare), la web
+  y una release del nodo. Lo que dice el roadmap y la decisión del 27/11
+  («Zoka no opera ningún pool») siguen esperando al usuario.
+
 ## 26/11/2026: diseño para la testnet v3 (para aprobar)
 
 ### Qué hay hoy
