@@ -221,11 +221,12 @@ pub trait Backend: Send + Sync + 'static {
     /// El bloque de `payout` sobre la punta, sin prueba de trabajo, y lo que
     /// cobra (subsidio y comisiones; el premine no cuenta).
     fn template(&self, payout: &str) -> Result<(Block, u64), String>;
-    /// Un bloque que alcanzó el objetivo de la red, con su prueba de trabajo.
-    /// Devuelve si cuenta como hallado: el backend STARK lo importa en el
-    /// momento y solo cuenta el que queda canónico (una segunda solución del
-    /// mismo trabajo queda como rama lateral).
-    fn found(&self, block: Block, reward_atoms: u64) -> bool;
+    /// Un bloque que alcanzó el objetivo de la red, con su prueba de trabajo
+    /// y la dificultad de la red de su trabajo (el pool mide con ella el
+    /// esfuerzo del bloque). Devuelve si cuenta como hallado: el backend
+    /// STARK lo importa en el momento y solo cuenta el que queda canónico
+    /// (una segunda solución del mismo trabajo queda como rama lateral).
+    fn found(&self, block: Block, reward_atoms: u64, network_difficulty: u128) -> bool;
     /// Si el nodo puede darle trabajo a un minero ahora. Un nodo que todavía
     /// baja la cadena lo haría minar sobre una punta vieja: trabajo tirado y
     /// ramas que nadie sigue. Con un error, el login lo rechaza con el motivo
@@ -257,6 +258,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Modo pool: un acierto aceptado de `difficulty`, con la red en
     /// `network`. Llega antes que el bloque que pueda completar.
     fn pool_share(&self, _miner: &PoolMiner, _difficulty: u64, _network: u128) {}
+    /// Modo pool: un acierto rechazado; `stale` si era de un trabajo que ya
+    /// no está (le pasa a cualquiera después de un bloque). Solo se cuenta.
+    fn pool_rejected(&self, _miner: &PoolMiner, _stale: bool) {}
     /// Modo pool: cambió la punta (y una vez al arrancar), antes de rehacer
     /// la plantilla sobre ella. El pool revisa ahí sus bloques.
     fn tip_changed(&self) {}
@@ -328,7 +332,7 @@ impl Backend for IronwoodBackend {
     }
 
     /// Lo importa el runtime después: se cuenta al encolarlo, como siempre.
-    fn found(&self, block: Block, reward_atoms: u64) -> bool {
+    fn found(&self, block: Block, reward_atoms: u64, _network_difficulty: u128) -> bool {
         push_found(FoundBlock { block, reward_atoms });
         true
     }
@@ -561,7 +565,7 @@ impl Hub {
         block.header.nonce = nonce;
         block.header.seal = Signature(hash);
         block.header.hash = block.compute_hash();
-        if self.backend.found(block, job.reward_atoms) {
+        if self.backend.found(block, job.reward_atoms, job.network_difficulty) {
             self.blocks.fetch_add(1, Ordering::Relaxed);
         }
         Ok(true)
@@ -988,6 +992,9 @@ async fn session_loop(
                             Err(error) => {
                                 hub.rejected.fetch_add(1, Ordering::Relaxed);
                                 tracing::debug!(target: "zoka.stratum", "share rejected: {error}");
+                                if let Some(session) = pool.as_ref() {
+                                    hub.backend.pool_rejected(&session.miner, error == STALE);
+                                }
                                 let reply = json!({"id": id, "jsonrpc": "2.0", "error": {"code": -1, "message": error}});
                                 if let Some(session) = pool.as_mut().filter(|_| error != STALE) {
                                     session.invalid = session.invalid.saturating_add(1);

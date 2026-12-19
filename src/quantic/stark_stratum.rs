@@ -328,7 +328,7 @@ impl Backend for StarkBackend {
         Ok((block, reward))
     }
 
-    fn found(&self, block: Block, reward_atoms: u64) -> bool {
+    fn found(&self, block: Block, reward_atoms: u64, network_difficulty: u128) -> bool {
         let imported = self.permit().and_then(|_permit| {
             let _gate = self.state.gate.lock().map_err(|_| "node gate poisoned")?;
             super::stark_node::import_mined_locked(&self.state, &block)
@@ -344,7 +344,13 @@ impl Backend for StarkBackend {
                 // win later), and reviews the chain at once.
                 if let Some(pool) = &self.pool {
                     let header = &block.header;
-                    if pool.found(&header.merkle_root, header.block_height, &header.hash, header.timestamp) {
+                    if pool.found(
+                        &header.merkle_root,
+                        header.block_height,
+                        &header.hash,
+                        header.timestamp,
+                        network_difficulty,
+                    ) {
                         self.tip_changed();
                     }
                 }
@@ -405,6 +411,12 @@ impl Backend for StarkBackend {
     fn pool_share(&self, miner: &PoolMiner, difficulty: u64, network: u128) {
         if let Some(pool) = &self.pool {
             pool.share(&miner.key, &miner.worker, difficulty, network);
+        }
+    }
+
+    fn pool_rejected(&self, miner: &PoolMiner, stale: bool) {
+        if let Some(pool) = &self.pool {
+            pool.rejected(&miner.key, &miner.worker, stale);
         }
     }
 
@@ -795,6 +807,37 @@ mod tests {
         let blocks = pool.blocks(tip, 50, None).unwrap();
         assert_eq!(blocks["blocks"].as_array().unwrap().len(), 6);
         assert_eq!(blocks["blocks"][0]["height"], tip);
+        // Each block was found by one share weighing the network's difficulty
+        // of its job (on regtest a share is a block): an effort of exactly 1.
+        for block in blocks["blocks"].as_array().unwrap() {
+            assert_eq!(block["effort"], 1.0, "{block}");
+        }
+        assert_eq!(stats["round_effort"], 0.0);
+
+        // Alice sends a share whose result is wrong and one of a job she was
+        // never sent: one invalid and one stale on her worker's line.
+        {
+            let (_, writer, lines, session, latest) = &mut miners[0];
+            let job = job_at(lines, start + 6, latest).await;
+            let (nonce, result) = solve(&job);
+            let mut wrong = hex::decode(&result).unwrap();
+            wrong[0] ^= 1;
+            let refused = request(writer, lines, json!({"id":30,"method":"submit",
+                "params":{"id":session,"job_id":job["job_id"],"nonce":nonce,"result":hex::encode(wrong)}}), latest).await;
+            assert!(refused["error"]["message"].as_str().unwrap().contains("does not match"), "{refused}");
+            let late = request(writer, lines, json!({"id":31,"method":"submit",
+                "params":{"id":session,"job_id":"gone","nonce":nonce,"result":result}}), latest).await;
+            assert!(late["error"]["message"].as_str().unwrap().contains("stale"), "{late}");
+        }
+        let alice_miner = pool.miner(&keys[0], tip).unwrap().unwrap();
+        let worker = &alice_miner["workers"][0];
+        assert_eq!(
+            (&worker["name"], &worker["accepted"], &worker["rejected"], &worker["stale"], &worker["online"]),
+            (&json!("default"), &json!(3), &json!(1), &json!(1), &json!(true)),
+            "{alice_miner}"
+        );
+        let bob_worker = &pool.miner(&keys[1], tip).unwrap().unwrap()["workers"][0];
+        assert_eq!((&bob_worker["accepted"], &bob_worker["rejected"], &bob_worker["stale"]), (&json!(3), &json!(0), &json!(0)));
 
         // A restart keeps the account.
         pool.save().unwrap();
