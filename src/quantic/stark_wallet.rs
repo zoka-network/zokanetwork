@@ -779,7 +779,7 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
                         std::env::var(variable).map_err(|_| format!("{variable} is not set"))?,
                     ),
                     (None, Some(phrase)) => Zeroizing::new(phrase.to_string()),
-                    (None, None) => stark_cli::secret_line("recovery phrase")?,
+                    (None, None) => stark_cli::secret_phrase()?,
                 };
                 seed_of(&phrase)?
             };
