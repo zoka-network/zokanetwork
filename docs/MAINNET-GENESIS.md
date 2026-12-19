@@ -25,6 +25,8 @@ En el repositorio van solo sus partes públicas.
 | La apertura en un ensayo | `ZOKA_MAINNET_OPENING=<segundos Unix>` en el entorno de cada nodo. Como las variables de la autoridad, solo cuenta mientras el binario no fije el génesis |
 | Un nodo de ensayo | `zoka quantic-pq-node serve --network mainnet --pre-genesis yes --seeds none …` |
 | ZSilent Mainnet en un ensayo (después de la 5.2.0) | abrirla con `ZOKA_PRE_GENESIS=yes` en el entorno: su nodo la hereda. Solo cuenta mientras el binario no fije el génesis; en otra cadena se ignora |
+| Un checkpoint firmado a mano en un ensayo | `zoka quantic-pq-node checkpoint-sign … --genesis <hash del bloque 1 del ensayo>`. Los checkpoints de la mainnet firman el génesis; `--genesis` solo se acepta antes de que el binario lo fije |
+| El génesis de un ensayo para una billetera liviana | `ZOKA_CHECKPOINT_GENESIS=<hash del bloque 1 del ensayo>` (motor del teléfono y verificadores del nodo que no tienen la cadena). La web lo pasa a `confirmCheckpointOnGenesis`. Solo cuenta antes del génesis |
 
 ## Antes del día L
 
@@ -114,6 +116,14 @@ zoka quantic-pq-node serve --db ensayo\db --identity ensayo\nodo.json --network 
   manifiesto.
 - Antes del génesis, la autoridad del ensayo se pasa con las variables
   `ZOKA_CHECKPOINT_AUTHORITY_*`. Con el génesis fijo, la mainnet las ignora.
+- Los checkpoints de la mainnet firman el hash del bloque 1 (desde el 18/12).
+  - Cada nodo del ensayo usa su propio bloque 1, sin configurar nada.
+  - Hasta que lo tiene, no acepta ni firma checkpoints.
+  - Las billeteras livianas reciben el bloque 1 del ensayo:
+    - la web, con `confirmCheckpointOnGenesis`;
+    - el teléfono, con `ZOKA_CHECKPOINT_GENESIS`.
+  - Así, nada de lo que firme el ensayo vale en la mainnet de verdad
+    ([CHECKPOINTS-AUTORITATIVOS.md](CHECKPOINTS-AUTORITATIVOS.md)).
 - Hay que medir el arranque de la dificultad: los bloques 1, 2 y 3 piden 16
   bits y después la ASERT cuenta desde la hora del bloque 2.
 - La apertura se ensaya con `ZOKA_MAINNET_OPENING` en todos los nodos: un
@@ -139,8 +149,11 @@ escribe el anuncio y se aprueba.
 2. **Génesis.** Mina el bloque 1 a 16 bits con RandomX, en todos los núcleos
    menos uno, con el premine a la dirección fría. Es cuestión de suerte: en
    la PC tardó 6 s el 8/12 y 5 minutos el 9/12 (se esperan unos 5 minutos). Después fija el hash en
-   `economics::QUANTIC_PQ_MAINNET_GENESIS` y la hora de apertura en
-   `economics::QUANTIC_PQ_MAINNET_OPENING`, y pasa el manifiesto a `active`:
+   `economics::QUANTIC_PQ_MAINNET_GENESIS` y en su copia de
+   `crates/zoka-light/src/checkpoint.rs` (la que usan la web y ZKAPriv para
+   verificar los checkpoints, que firman el génesis), fija la hora de
+   apertura en `economics::QUANTIC_PQ_MAINNET_OPENING`, y pasa el manifiesto
+   a `active`:
 
    ```text
    python scripts/mainnet-genesis.py --zoka target\release\zoka.exe --to ZQKEY… --opening "2027-02-15 18:00"
@@ -168,6 +181,8 @@ escribe el anuncio y se aprueba.
 
    La prueba del manifiesto exige `active` y semillas cuando el génesis está
    fijo. La del génesis comprueba que otro bloque 1 no entra.
+   `zoka_light_equivalence` comprueba que el nodo y `zoka-light` tengan el
+   mismo hash.
 
 4. **Comprobar el bloque con el binario nuevo**, en una base nueva:
 

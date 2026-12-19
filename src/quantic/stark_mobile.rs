@@ -365,16 +365,30 @@ pub async fn page(client: &mut Client, from: u32) -> Result<ScanPage2, String> {
 /// A checkpoint of `profile`'s chain whose signature holds: its height and
 /// block hash, to confirm what a light wallet read
 /// (`LightWallet::confirm_checkpoint`). On testnet v2 the signature has to be
-/// the hybrid one (Ed25519 and ML-DSA-65).
+/// the hybrid one (Ed25519 and ML-DSA-65). The mainnet's checkpoints also sign
+/// its block 1: the one in the binary or, in a rehearsal before it is fixed,
+/// the one in `ZOKA_CHECKPOINT_GENESIS` ([`verify_checkpoint_on`]).
 pub fn verify_checkpoint(
     checkpoint: &SignedCheckpoint,
     profile: Profile,
+) -> Result<(u32, String), String> {
+    verify_checkpoint_on(checkpoint, profile, None)
+}
+
+/// [`verify_checkpoint`] with a mainnet rehearsal's block 1 given by the
+/// caller (read from the chain it follows). Before the genesis is fixed it
+/// is the one the checkpoint must sign; once the binary has it, `genesis`
+/// changes nothing, and other chains ignore it.
+pub fn verify_checkpoint_on(
+    checkpoint: &SignedCheckpoint,
+    profile: Profile,
+    genesis: Option<&str>,
 ) -> Result<(u32, String), String> {
     if checkpoint.chain_id != profile.chain_id {
         return Err("a checkpoint of another chain".into());
     }
     checkpoint
-        .verify_for_declared_chain()
+        .verify_for_declared_chain_on(genesis)
         .map_err(|e| e.to_string())?;
     let height = u32::try_from(checkpoint.height).map_err(|e| e.to_string())?;
     Ok((height, checkpoint.block_hash.clone()))
@@ -605,6 +619,15 @@ mod tests {
         let mut relabeled = real.clone();
         relabeled.chain_id = Profile::TESTNET.chain_id.into();
         assert!(verify_checkpoint(&relabeled, Profile::TESTNET).is_err());
+        // The testnet signs no genesis: a block 1 given for a rehearsal is ignored.
+        assert_eq!(
+            verify_checkpoint_on(&real, v2, Some(&"ab".repeat(32))).unwrap(),
+            (3651, real.block_hash.clone())
+        );
+        // Relabeled for the mainnet, nothing holds: no keys yet, or another body.
+        let mut mainnet = real.clone();
+        mainnet.chain_id = Profile::MAINNET.chain_id.into();
+        assert!(verify_checkpoint_on(&mainnet, Profile::MAINNET, Some(&"ab".repeat(32))).is_err());
     }
 
     #[test]

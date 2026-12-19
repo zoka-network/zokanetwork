@@ -2,7 +2,9 @@
 """El génesis de Zoka Quantic Mainnet, el día del lanzamiento.
 
 Mina el bloque 1 (el premine a la dirección fría) con el binario de este
-árbol, fija su hash y la hora de apertura en src/economics.rs y pasa el
+árbol, fija su hash y la hora de apertura en src/economics.rs, el hash
+también en crates/zoka-light/src/checkpoint.rs (los checkpoints de la mainnet
+lo firman, y las billeteras livianas lo verifican con esa copia) y pasa el
 manifiesto de la red a «active». No compila, no firma, no publica y no hace
 commits: eso sigue a mano (docs/MAINNET-GENESIS.md).
 
@@ -73,6 +75,7 @@ def main():
     ECONOMICS = root / "src" / "economics.rs"
     MANIFEST = root / "docs" / "quantic-pq-mainnet-network.v1.json"
     AUTHORITY = root / "crates" / "zoka-light" / "authority" / "quantic-mainnet.json"
+    LIGHT = root / "crates" / "zoka-light" / "src" / "checkpoint.rs"
 
     economics = ECONOMICS.read_text(encoding="utf-8")
     if SET.search(economics):
@@ -83,6 +86,11 @@ def main():
         fail(f"src/economics.rs ya fija la apertura de la mainnet ({SET_OPENING.search(economics).group(1)})")
     if economics.count(UNSET_OPENING) != 1:
         fail("no encuentro la línea de QUANTIC_PQ_MAINNET_OPENING en src/economics.rs")
+    light = LIGHT.read_text(encoding="utf-8")
+    if SET.search(light):
+        fail(f"crates/zoka-light/src/checkpoint.rs ya fija el génesis de la mainnet ({SET.search(light).group(1)})")
+    if light.count(UNSET) != 1:
+        fail("no encuentro la línea de QUANTIC_PQ_MAINNET_GENESIS en crates/zoka-light/src/checkpoint.rs")
     if not args.to.startswith("ZQKEY") or len(args.to) < 1000:
         fail("--to tiene que ser la dirección completa ZQKEY... de la mainnet (no la ZQ... de 63 caracteres ni una de la testnet)")
     opening = opening_time(args.opening)
@@ -144,6 +152,11 @@ def main():
         encoding="utf-8",
         newline="\n",
     )
+    LIGHT.write_text(
+        light.replace(UNSET, f'pub const QUANTIC_PQ_MAINNET_GENESIS: Option<&str> = Some("{block_hash}");'),
+        encoding="utf-8",
+        newline="\n",
+    )
     manifest["status"] = "active"
     manifest["notes"] = [n for n in manifest.get("notes", []) if not n.startswith("Pre-genesis:")]
     manifest["notes"].insert(
@@ -158,7 +171,7 @@ def main():
 
     print(json.dumps({"hash": block_hash, "timestamp": genesis["timestamp"], "opening": opening, "block": str(block_file)}, indent=2))
     print(
-        "\nListo. Fijados el hash y la apertura en src/economics.rs; el manifiesto pasó a active. Sigue (docs/MAINNET-GENESIS.md):\n"
+        "\nListo. Fijados el hash y la apertura en src/economics.rs, el hash en crates/zoka-light/src/checkpoint.rs; el manifiesto pasó a active. Sigue (docs/MAINNET-GENESIS.md):\n"
         "  1. cargo build --release --features randomx,quantic-pq --bins\n"
         "  2. cargo test --release --features quantic-pq --lib -- --test-threads=1 quantic::\n"
         f"  3. zoka quantic-pq import-block --db <base nueva> --network mainnet --in {block_file}\n"

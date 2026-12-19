@@ -1294,6 +1294,32 @@ fn load_authority(dir: &Path, keys: &AuthorityKeys) -> Result<CheckpointSigner, 
     Ok(signer)
 }
 
+/// Before the mainnet's genesis is in the binary, its chain id is already the
+/// real one: a checkpoint signed in a rehearsal would be valid on the real
+/// mainnet too, and a node keeps a checkpoint higher than its tip as the
+/// latest, so one from a rehearsal could stop the real chain at that height.
+/// A rehearsal signs with its own keys (`ZOKA_CHECKPOINT_AUTHORITY_FILE`); the
+/// keys compiled for the mainnet sign only once its genesis is fixed. Backing
+/// up, restoring and encrypting them (the ceremony) still works.
+fn refuse_mainnet_keys_before_genesis(profile: Profile, signer: &CheckpointSigner) -> Result<(), String> {
+    if !profile.is_pre_genesis_mainnet() {
+        return Ok(());
+    }
+    let ed25519 = hex::encode(signer.ed25519.verifying_key().to_bytes());
+    let mldsa = signer
+        .hybrid
+        .as_ref()
+        .map(|hybrid| hex::encode(hybrid.verifying_key().mldsa().to_bytes()))
+        .unwrap_or_default();
+    if checkpoint_authority::compiled_mainnet_lists(&ed25519, &mldsa) {
+        return Err("these are the mainnet's own authority keys and its genesis is not in this binary yet: \
+                    a rehearsal signs with rehearsal keys (ZOKA_CHECKPOINT_AUTHORITY_FILE), since its \
+                    checkpoints would also be valid on the real mainnet"
+            .into());
+    }
+    Ok(())
+}
+
 /// The block to sign now, if any, only while the network confirms the tip
 /// (`Peers::confirm_tip`) and the chain holds the latest checkpoint. One that
 /// corrects the branch (signed by hand) is not signed over again higher up:
@@ -1316,7 +1342,8 @@ fn sign_due(
             return Ok(None);
         }
     }
-    let keys = state.authority.as_ref().ok_or("no checkpoint authority")?;
+    let keys = state.checkpoint_keys()?.ok_or("no checkpoint authority")?;
+    let keys = &keys;
     let latest_height = latest.as_ref().map(|cp| cp.height);
     let height = if keys.is_cosigned() {
         let own = checkpoint_authority::last_own_cosignature(&state.storage).map_err(err)?;
@@ -1770,6 +1797,7 @@ async fn serve(options: Options) -> Result<(), String> {
                 tokio::task::spawn_blocking(move || {
                     // Validate the chain's public keys before changing storage.
                     let signer = load_authority(&dir, &keys)?;
+                    refuse_mainnet_keys_before_genesis(profile, &signer)?;
                     if protect_for_user {
                         checkpoint_authority::protection::protect(&dir)?;
                         return load_authority(&dir, &keys);
@@ -2110,6 +2138,28 @@ async fn identity(options: Options) -> Result<(), String> {
     Ok(())
 }
 
+/// The keys `checkpoint-sign` signs with. The mainnet's checkpoints sign its
+/// block 1: the binary has it once it is launched; a rehearsal before that
+/// passes its own with `--genesis`, which nothing else takes.
+fn genesis_to_sign(
+    profile: Profile,
+    keys: AuthorityKeys,
+    genesis: Option<&str>,
+) -> Result<AuthorityKeys, String> {
+    let keys = match genesis {
+        None => keys,
+        Some(_) if !profile.is_pre_genesis_mainnet() => {
+            return Err("--genesis is only for a rehearsal of the mainnet before its genesis is fixed".into())
+        }
+        Some(genesis) => keys
+            .on_genesis(genesis)
+            .ok_or("--genesis must be the 64-hex hash of the rehearsal's block 1")?,
+    };
+    keys.signed_genesis(profile.chain_id)
+        .map_err(|e| format!("{e}: a rehearsal passes its block 1 with --genesis"))?;
+    Ok(keys)
+}
+
 /// Sign a checkpoint by hand, to move the network onto the right branch
 /// (docs/CHECKPOINTS-AUTORITATIVOS.md, "Corregir a mano"). Only with the
 /// compiled authority's keys; the result is verified before it is printed.
@@ -2123,8 +2173,10 @@ async fn checkpoint_sign(options: Options) -> Result<(), String> {
     let hash = options.required("--hash")?.trim().to_ascii_lowercase();
     let keys = checkpoint_authority::authority_keys_for_chain(profile.chain_id)
         .ok_or_else(|| format!("{} has no compiled checkpoint authority", profile.chain_id))?;
+    let keys = genesis_to_sign(profile, keys, options.get("--genesis"))?;
     let checkpoint = tokio::task::spawn_blocking(move || {
         let signer = load_authority(&dir, &keys)?;
+        refuse_mainnet_keys_before_genesis(profile, &signer)?;
         let checkpoint = signer
             .sign_all(&keys, profile.chain_id, height, &hash)
             .into_iter()
@@ -2398,7 +2450,7 @@ pub async fn run(args: &[String]) -> Result<(), String> {
         "checkpoint-sign" => {
             checkpoint_sign(Options::parse(
                 rest,
-                &["--authority", "--network", "--height", "--hash", "--out"],
+                &["--authority", "--network", "--height", "--hash", "--out", "--genesis"],
             )?)
             .await
         }
@@ -2462,7 +2514,8 @@ keeps its chain.\n\
         format. Since 5.4.1 blocks are stored binary and a running node converts older ones;\n\
         json before going back to a node up to 5.4.0)\n\
   checkpoint-sign --authority DIR --network NAME --height H --hash HASH [--out FILE]\n\
-        (signs by hand to correct the branch; POST the output to a node's /checkpoint)\n\
+        [--genesis HASH] (signs by hand to correct the branch; POST the output to a node's\n\
+        /checkpoint; --genesis: a mainnet rehearsal's block 1, only before the genesis is fixed)\n\
   authority-keygen --authority NEW_DIR --network NAME --label TEXT   (a new authority key, both\n\
         halves, for a key ceremony; prints only its public entry for the chain's authority file)\n\
   authority-encrypt --authority DIR   (encrypts the two key files in DIR with the password in\n\
@@ -3718,6 +3771,123 @@ mod tests {
         }
         for server in [a_server, b_server, c_server] {
             server.close().await;
+        }
+    }
+
+    /// Two chains with the same id and the same authority keys but another
+    /// block 1, as a mainnet rehearsal and the real mainnet would be. The
+    /// keys sign over the genesis of the chain they run on: a node of that
+    /// chain takes the checkpoint; a node whose keys carry the other block 1
+    /// takes none of it, partials included, even with the blocks in hand,
+    /// and follows by work alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn checkpoints_signed_over_one_genesis_never_hold_over_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let teams: Vec<PathBuf> = (0..3).map(|i| dir.path().join(format!("team{i}"))).collect();
+        let members = teams
+            .iter()
+            .map(|team| test_authority(team).hybrid().unwrap())
+            .collect();
+        let keys = AuthorityKeys::cosigned(checkpoint_authority::Cosigners::new(members, 2).unwrap());
+        let first = load_authority(&teams[0], &keys).unwrap();
+        let second = load_authority(&teams[1], &keys).unwrap();
+        let (shutdown, stop) = watch::channel(false);
+        let alice = Account::from_seed(&[103; 32], 3, 0).unwrap().address();
+        let bob = Account::from_seed(&[104; 32], 3, 0).unwrap().address();
+
+        // Chain X: the same 36 blocks on both signers.
+        let mut a_state = node_state(dir.path(), "a", None).await;
+        let mut b_state = node_state(dir.path(), "b", None).await;
+        for _ in 0..36 {
+            let (block, _) = mine_once(&a_state, alice.clone()).await.unwrap();
+            assert!(with_state(&b_state, move |state| import_mined_locked(state, &block))
+                .await
+                .unwrap());
+        }
+        let x = a_state.storage.get_canonical_block_hash_at_height(1).unwrap().unwrap();
+        // Chain Y: another block 1.
+        let mut d_state = node_state(dir.path(), "d", None).await;
+        let (y_block, _) = mine_once(&d_state, bob).await.unwrap();
+        let y = y_block.header.hash.clone();
+        assert_ne!(x, y);
+        let over = |genesis: &str| keys.clone().on_genesis(genesis).unwrap();
+        a_state.authority = Some(over(&x));
+        b_state.authority = Some(over(&x));
+        d_state.authority = Some(over(&y));
+
+        let (a, a_server, a_own, mut tasks) =
+            start_node(a_state, 141, vec![], &stop, Some(Arc::new(first))).await;
+        let (b, b_server, b_own, more) =
+            start_node(b_state, 142, vec![], &stop, Some(Arc::new(second))).await;
+        tasks.extend(more);
+        // C, on chain X, adds the two signers' partials up (they dial nobody).
+        let c_state = node_state(dir.path(), "c", Some(&over(&x))).await;
+        let (c, c_server, _, more) =
+            start_node_with(c_state, 143, vec![a_own.clone(), b_own.clone()], &stop, None, false).await;
+        tasks.extend(more);
+        // D dials both signers too, with keys bound to chain Y.
+        let (d, d_server, _, more) =
+            start_node_with(d_state, 144, vec![a_own, b_own], &stop, None, false).await;
+        tasks.extend(more);
+
+        for (name, node) in [("C", &c), ("A", &a), ("B", &b)] {
+            eventually(
+                &format!("{name} to hold the checkpoint of block 33"),
+                || {
+                    node.state
+                        .latest_checkpoint()
+                        .unwrap()
+                        .is_some_and(|cp| cp.height == 33)
+                },
+            )
+            .await;
+        }
+        let checkpoint = c.state.latest_checkpoint().unwrap().unwrap();
+        assert_eq!(checkpoint.signers().collect::<Vec<_>>(), vec![0, 1]);
+        checkpoint.verify(&over(&x)).unwrap();
+        assert_eq!(
+            checkpoint.verify(&over(&y)),
+            Err(checkpoint_authority::CheckpointError::BadSignature)
+        );
+        // Keys without a genesis check the plain body, which was never signed.
+        assert!(checkpoint.verify(&keys).is_err());
+
+        eventually("D to follow chain X by work", || {
+            d.state.storage.get_last_block_hash().unwrap()
+                == a.state.storage.get_last_block_hash().unwrap()
+        })
+        .await;
+        tokio::time::sleep(AUTHORITY_TICK + Duration::from_secs(2)).await;
+        assert!(d.state.latest_checkpoint().unwrap().is_none());
+        assert!(d.state.partial_checkpoints().unwrap().is_empty());
+
+        let _ = shutdown.send(true);
+        for task in tasks {
+            task.await.unwrap();
+        }
+        for server in [a_server, b_server, c_server, d_server] {
+            server.close().await;
+        }
+    }
+
+    /// `checkpoint-sign` takes a block 1 only for a mainnet rehearsal, and a
+    /// rehearsal cannot sign without one.
+    #[test]
+    fn checkpoint_sign_takes_a_genesis_only_for_a_rehearsal() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = test_authority(dir.path());
+        let genesis = "AB".repeat(32);
+        assert_eq!(genesis_to_sign(P, keys.clone(), None).unwrap().genesis, None);
+        let refused = genesis_to_sign(P, keys.clone(), Some(&genesis)).unwrap_err();
+        assert!(refused.contains("only for a rehearsal"), "{refused}");
+        if Profile::MAINNET.genesis.is_none() {
+            let refused = genesis_to_sign(Profile::MAINNET, keys.clone(), None).unwrap_err();
+            assert!(refused.contains("--genesis"), "{refused}");
+            assert!(genesis_to_sign(Profile::MAINNET, keys.clone(), Some("xyz")).is_err());
+            let bound = genesis_to_sign(Profile::MAINNET, keys, Some(&genesis)).unwrap();
+            assert_eq!(bound.genesis, Some("ab".repeat(32)));
+        } else {
+            assert!(genesis_to_sign(Profile::MAINNET, keys, Some(&genesis)).is_err());
         }
     }
 
