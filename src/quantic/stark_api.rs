@@ -135,6 +135,9 @@ pub struct NodeState {
     /// circulating supply (`serve --treasury`). None: the premine is left
     /// out whole.
     pub treasury: Option<Arc<super::stark_treasury::TreasuryCell>>,
+    /// The pool this node runs (`serve --pool`): `/pool/*` answers for it.
+    /// None: those routes say 404.
+    pub pool: Option<Arc<super::stark_pool::Pool>>,
     /// Bumped when a payment enters the mempool: wakes the outbound sessions.
     arrivals: Arc<watch::Sender<u64>>,
 }
@@ -168,6 +171,7 @@ impl NodeState {
             authority: checkpoint_authority::authority_keys_for_chain(profile.chain_id),
             directory: Arc::new(Directory::default()),
             treasury: None,
+            pool: None,
             arrivals: Arc::new(watch::Sender::new(0)),
         })
     }
@@ -393,7 +397,8 @@ fn light_local_request(request: &Request) -> bool {
     let path = request.uri().path();
     matches!(path, "/status" | "/peers" | "/checkpoint" | "/supply"
         | "/supply/total" | "/supply/circulating" | "/supply/max"
-        | "/mining" | "/network/history")
+        | "/mining" | "/network/history" | "/pool/stats" | "/pool/blocks" | "/pool/history")
+        || path.starts_with("/pool/miner/")
     // Transaction lookups may decode 720 blocks; address resolution may wait
     // on peers. They queue with the heavy requests, never with health reads.
 }
@@ -554,6 +559,10 @@ fn router_with_local_gate(state: NodeState, gate: LocalGate) -> Router {
         )
         .route("/address/:short", get(address_of))
         .route("/peers", get(peer_list))
+        .route("/pool/stats", get(pool_stats))
+        .route("/pool/blocks", get(pool_blocks))
+        .route("/pool/history", get(pool_history))
+        .route("/pool/miner/:address", get(pool_miner))
         .layer(middleware::from_fn_with_state(gate, admit))
         .with_state(state)
 }
@@ -887,6 +896,10 @@ fn public_router_with(state: NodeState, gate: PublicGate) -> Router {
         .route("/mining", get(mining_summary))
         .route("/network/history", get(network_history))
         .route("/address/:short", get(public_address_of))
+        .route("/pool/stats", get(pool_stats))
+        .route("/pool/blocks", get(pool_blocks))
+        .route("/pool/history", get(pool_history))
+        .route("/pool/miner/:address", get(pool_miner))
         .route("/checkpoint", get(latest_checkpoint))
         .route("/transactions/:txid", get(transaction_status))
         .route(
@@ -1379,7 +1392,11 @@ async fn public_index(State(state): State<NodeState>) -> ApiResult<Response> {
             "/checkpoint":"the latest checkpoint signed by the network's authority",
             "/transactions/{txid}":"whether a payment waits in this node's mempool or in which block it is",
             "POST /transactions":"relay a proven payment (postcard, application/octet-stream) to this node's mempool and its peers",
-            "POST /address":"publish a full address and its work stamp ({\"address\",\"stamp\"}), so its short form resolves"
+            "POST /address":"publish a full address and its work stamp ({\"address\",\"stamp\"}), so its short form resolves",
+            "/pool/stats":"this node's pool without custody (serve --pool): hashrate, miners, fee, window, blocks, effort (404 without one)",
+            "/pool/blocks?limit=N&before=H":"the pool's blocks, newest first: reward, fee, how many payments and their total, effort",
+            "/pool/history?range=24h|7d":"the pool's chart: its hashrate, the network's and who was connected, every 5 minutes for 24 hours or every hour for 7 days",
+            "/pool/miner/{address}":"one miner of the pool by its full or short address: hashrate and its chart, workers and their shares, window, credit and payments"
         }
     }))?;
     Ok(cached(response, "public, max-age=300"))
@@ -1449,6 +1466,133 @@ async fn mining_summary(
             "coinbase_maturity_blocks":maturity(state.profile.network),
         });
         Ok(cached(json_response(StatusCode::OK, &body)?, "public, max-age=60"))
+    })
+    .await
+}
+
+/// The pool this node runs, or 404.
+fn pool_of(state: &NodeState) -> ApiResult<Arc<super::stark_pool::Pool>> {
+    state
+        .pool
+        .clone()
+        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "this node runs no pool"))
+}
+
+/// The canonical tip's height, under the gate.
+fn tip_height(state: &NodeState) -> ApiResult<u64> {
+    let _gate = state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"))?;
+    state.storage.get_chain_height().map_err(ApiError::internal)
+}
+
+/// `GET /pool/stats`: the pool against the network (the format is in
+/// `docs/QUANTIC-POOL-DE-MINERIA.md`, 17/12/2026).
+async fn pool_stats(
+    State(state): State<NodeState>,
+    Extension(permit): Extension<WorkPermit>,
+) -> ApiResult<Response> {
+    let pool = pool_of(&state)?;
+    blocking(permit, move || {
+        let (height, next) = {
+            let _gate = state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"))?;
+            let tip = current_tip(state.profile, &state.storage)?;
+            (tip.block_height, child_target(&state, &tip)?)
+        };
+        let body = pool
+            .stats(
+                height,
+                difficulty::work_for_target(&next),
+                difficulty::network_hashrate_for_target(&next) as f64,
+            )
+            .map_err(ApiError::internal)?;
+        Ok(cached(json_response(StatusCode::OK, &body)?, "public, max-age=10"))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct PoolBlocksQuery {
+    limit: Option<usize>,
+    before: Option<u64>,
+}
+
+/// `GET /pool/blocks?limit=50&before=H`: the pool's blocks, newest first,
+/// with how many payments each made and their total, not to whom.
+async fn pool_blocks(
+    State(state): State<NodeState>,
+    Query(query): Query<PoolBlocksQuery>,
+    Extension(permit): Extension<WorkPermit>,
+) -> ApiResult<Response> {
+    let pool = pool_of(&state)?;
+    blocking(permit, move || {
+        let tip = tip_height(&state)?;
+        let limit = query.limit.unwrap_or(super::stark_pool::DEFAULT_BLOCKS_PAGE);
+        let body = pool.blocks(tip, limit, query.before).map_err(ApiError::internal)?;
+        Ok(cached(json_response(StatusCode::OK, &body)?, "public, max-age=10"))
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+struct PoolHistoryQuery {
+    range: Option<String>,
+}
+
+/// `GET /pool/history?range=24h|7d`: the pool's chart, oldest first (24h
+/// without `range`; any other value, 400). From memory: no storage read.
+async fn pool_history(
+    State(state): State<NodeState>,
+    Query(query): Query<PoolHistoryQuery>,
+    Extension(permit): Extension<WorkPermit>,
+) -> ApiResult<Response> {
+    let pool = pool_of(&state)?;
+    let range = super::stark_pool::HistoryRange::parse(query.range.as_deref())
+        .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error))?;
+    blocking(permit, move || {
+        let body = pool.history_json(range).map_err(ApiError::internal)?;
+        Ok(cached(json_response(StatusCode::OK, &body)?, "public, max-age=60"))
+    })
+    .await
+}
+
+/// One point of the pool's chart (`serve --pool` takes one at every multiple
+/// of [`super::stark_pool::HISTORY_STEP_SECS`]): the work the next block
+/// needs, read under the gate, and the pool's figures. Returns whether it was
+/// taken (one per step; none without a pool).
+pub fn record_pool_sample(state: &NodeState) -> Result<bool, String> {
+    let Some(pool) = state.pool.clone() else {
+        return Ok(false);
+    };
+    let next = {
+        let _gate = state.gate.lock().map_err(|_| "node gate poisoned")?;
+        let tip = current_tip(state.profile, &state.storage).map_err(|e| e.message)?;
+        child_target(state, &tip).map_err(|e| e.message)?
+    };
+    pool.sample(
+        difficulty::work_for_target(&next),
+        difficulty::network_hashrate_for_target(&next) as f64,
+    )
+}
+
+/// `GET /pool/miner/ADDRESS`, full or short: one miner's work, credit and
+/// payments. 404 for an address that never mined here.
+async fn pool_miner(
+    State(state): State<NodeState>,
+    Path(address): Path<String>,
+    Extension(permit): Extension<WorkPermit>,
+) -> ApiResult<Response> {
+    let pool = pool_of(&state)?;
+    let key = pool
+        .key_of(&address)
+        .map_err(|error| ApiError::new(StatusCode::BAD_REQUEST, error))?;
+    blocking(permit, move || {
+        let tip = tip_height(&state)?;
+        match pool.miner(&key, tip).map_err(ApiError::internal)? {
+            Some(body) => Ok(cached(json_response(StatusCode::OK, &body)?, "public, max-age=10")),
+            None => Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "this pool has no miner with that address",
+            )),
+        }
     })
     .await
 }
@@ -2758,6 +2902,206 @@ mod tests {
             )
             .await
             .unwrap()
+    }
+
+    /// `value` is an object with exactly these fields, of these kinds: `u64`,
+    /// `i64`, `f64` (any number), `decimal` (a string of digits), `string`,
+    /// `status` (pending, mature or orphaned), `array`, `block?` (null or an
+    /// object).
+    fn assert_shape(value: &Value, fields: &[(&str, &str)]) {
+        let object = value.as_object().unwrap_or_else(|| panic!("not an object: {value}"));
+        let mut names: Vec<&str> = object.keys().map(String::as_str).collect();
+        let mut wanted: Vec<&str> = fields.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        wanted.sort_unstable();
+        assert_eq!(names, wanted, "{value}");
+        for (name, kind) in fields {
+            let field = &object[*name];
+            let ok = match *kind {
+                "u64" => field.is_u64(),
+                "i64" => field.is_i64(),
+                "f64" => field.is_number(),
+                "f64?" => field.is_null() || field.is_number(),
+                "bool" => field.is_boolean(),
+                "decimal" => field.as_str().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())),
+                "string" => field.is_string(),
+                "status" => matches!(field.as_str(), Some("pending" | "mature" | "orphaned")),
+                "array" => field.is_array(),
+                "block?" => field.is_null() || field.is_object(),
+                other => panic!("unknown kind {other}"),
+            };
+            assert!(ok, "{name} is not {kind}: {value}");
+        }
+    }
+
+    /// The pool's routes answer, on the local API and the public one, in
+    /// the format the pool's web is built against (`docs/
+    /// QUANTIC-POOL-DE-MINERIA.md`, 17/12/2026). Without a pool, 404; an
+    /// address that never mined here, 404; something else, 400.
+    #[tokio::test]
+    async fn the_pool_routes_answer_in_the_documented_shape() {
+        use crate::quantic::stark_pool::{Pool, PoolConfig};
+        let (_dir, mut state) = test_state();
+        for path in ["/pool/stats", "/pool/blocks", "/pool/miner/x", "/pool/history", "/pool/history?range=nope"] {
+            assert_eq!(get(&router(state.clone()), path).await.status(), StatusCode::NOT_FOUND);
+            assert_eq!(get_from(&public_router(state.clone()), path, "GET").await.status(), StatusCode::NOT_FOUND);
+        }
+        // A 1 % fee: `fee_percent` is a percentage, the fractions are 0 to 1.
+        let config = PoolConfig {
+            fee_basis_points: 100,
+            fee_to: Some("operator".into()),
+            stratum: "stratum.pool.zoka.network:3333".into(),
+            ..PoolConfig::default()
+        };
+        let pool = Pool::open(state.storage.clone(), Profile::REGTEST, config).unwrap();
+        state.pool = Some(pool.clone());
+        let alice = Account::from_seed(&[91; 32], 3, 0).unwrap().address();
+        let bob = Account::from_seed(&[92; 32], 3, 0).unwrap().address();
+        let stranger = Account::from_seed(&[93; 32], 3, 0).unwrap().address();
+        let a = pool.register(&alice).unwrap();
+        let b = pool.register(&bob).unwrap();
+        pool.connection(&a, "rig-a", true);
+        pool.share(&a, "rig-a", 300, 1_000);
+        pool.share(&b, "default", 100, 1_000);
+        let plan = pool.plan(12 * ATOMS, 64, false).unwrap();
+        pool.remember("root", plan);
+        let hash = "ab".repeat(32);
+        assert!(pool.found("root", 1, &hash, 1_700_000_000, 1_000));
+        // Thirteen points of the chart from two hours ago: the first hour's
+        // twelve are averaged into one.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let base = now - now % 3_600 - 2 * 3_600;
+        for k in 1..=13u64 {
+            assert!(pool.sample_at(base + 300 * k, 1_000, 8.0).unwrap());
+        }
+
+        let local = router(state.clone());
+        let public = public_router(state.clone());
+        for public_api in [false, true] {
+            let read = |path: String| {
+                let (local, public) = (local.clone(), public.clone());
+                async move {
+                    let response = if public_api {
+                        get_from(&public, &path, "GET").await
+                    } else {
+                        get(&local, &path).await
+                    };
+                    (response.status(), json(response).await)
+                }
+            };
+            let (status, stats) = read("/pool/stats".into()).await;
+            assert_eq!(status, StatusCode::OK, "{stats}");
+            assert_shape(&stats, &[
+                ("network", "string"), ("coin", "string"), ("atoms_per_coin", "u64"), ("height", "u64"),
+                ("network_difficulty", "decimal"), ("network_hashrate", "f64"),
+                ("pool_hashrate", "f64"), ("pool_share_of_network", "f64"),
+                ("miners", "u64"), ("workers", "u64"),
+                ("fee_percent", "f64"), ("min_payout_atoms", "u64"), ("max_outputs", "u64"),
+                ("window_difficulty", "decimal"), ("blocks_found", "u64"),
+                ("last_block", "block?"), ("stratum", "string"), ("updated", "u64"),
+                ("round_effort", "f64"), ("blocks_24h", "u64"), ("pool_hashrate_24h", "f64"),
+                ("history_step_secs", "u64"),
+            ]);
+            // The block ended the round; it is not on this chain.
+            assert_eq!((&stats["round_effort"], &stats["blocks_24h"], &stats["history_step_secs"]), (&serde_json::json!(0.0), &serde_json::json!(0), &serde_json::json!(300)));
+            assert_eq!((&stats["network"], &stats["coin"], &stats["atoms_per_coin"]), (&serde_json::json!("regtest"), &serde_json::json!(Profile::REGTEST.ticker()), &serde_json::json!(ATOMS)));
+            assert_eq!((&stats["miners"], &stats["workers"], &stats["blocks_found"]), (&serde_json::json!(1), &serde_json::json!(1), &serde_json::json!(1)));
+            assert_eq!((&stats["window_difficulty"], &stats["max_outputs"], &stats["stratum"]), (&serde_json::json!("400"), &serde_json::json!(16), &serde_json::json!("stratum.pool.zoka.network:3333")));
+            assert_eq!(stats["fee_percent"], 1.0);
+            let share = stats["pool_share_of_network"].as_f64().unwrap();
+            assert!((0.0..=1.0).contains(&share), "{share}");
+            // Its one block is not on this (empty) chain.
+            assert!(stats["last_block"].is_null());
+
+            let (status, blocks) = read("/pool/blocks?limit=10".into()).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_shape(&blocks, &[("blocks", "array")]);
+            let list = blocks["blocks"].as_array().unwrap();
+            assert_eq!(list.len(), 1);
+            assert_shape(&list[0], &[
+                ("height", "u64"), ("hash", "string"), ("time", "u64"), ("reward_atoms", "u64"),
+                ("fee_atoms", "u64"), ("payments", "u64"), ("paid_atoms", "u64"),
+                ("confirmations", "u64"), ("status", "status"), ("effort", "f64?"),
+            ]);
+            assert_eq!((&list[0]["payments"], &list[0]["paid_atoms"], &list[0]["status"]), (&serde_json::json!(2), &serde_json::json!(12 * ATOMS), &serde_json::json!("orphaned")));
+            // 400 of shares on a job whose network asked 1,000.
+            assert_eq!(list[0]["effort"], 0.4);
+            assert_eq!(list[0]["hash"], hash);
+            let (_, older) = read("/pool/blocks?before=1".into()).await;
+            assert!(older["blocks"].as_array().unwrap().is_empty());
+
+            for address in [a.clone(), alice.encode().unwrap()] {
+                let (status, miner) = read(format!("/pool/miner/{address}")).await;
+                assert_eq!(status, StatusCode::OK, "{miner}");
+                assert_shape(&miner, &[
+                    ("address", "string"), ("hashrate", "f64"), ("hashrate_1h", "f64"), ("workers", "array"),
+                    ("window_difficulty", "decimal"), ("window_fraction", "f64"),
+                    ("credit_atoms", "i64"), ("paid_atoms", "u64"), ("payments", "array"),
+                    ("shares_since", "u64"), ("history", "array"),
+                    ("maturing_atoms", "u64"), ("mature_atoms", "u64"),
+                ]);
+                assert_eq!(miner["address"], a);
+                assert_eq!(miner["window_difficulty"], "300");
+                assert_eq!(miner["window_fraction"], 0.75);
+                assert_shape(&miner["workers"][0], &[
+                    ("name", "string"), ("hashrate", "f64"), ("last_share", "u64"),
+                    ("accepted", "u64"), ("rejected", "u64"), ("stale", "u64"), ("online", "bool"),
+                ]);
+                assert_eq!(miner["workers"][0]["name"], "rig-a");
+                assert_eq!((&miner["workers"][0]["accepted"], &miner["workers"][0]["online"]), (&serde_json::json!(1), &serde_json::json!(true)));
+                // Its one payment is in an orphan: neither maturing nor mature.
+                assert_eq!((&miner["maturing_atoms"], &miner["mature_atoms"]), (&serde_json::json!(0), &serde_json::json!(0)));
+                // A point of the miner's chart at every ten minutes sampled.
+                assert_eq!(miner["history"].as_array().unwrap().len(), 6);
+                for point in miner["history"].as_array().unwrap() {
+                    assert_shape(point, &[("time", "u64"), ("hashrate", "f64")]);
+                }
+                assert_shape(&miner["payments"][0], &[("height", "u64"), ("hash", "string"), ("atoms", "u64"), ("status", "status")]);
+            }
+            let (status, _) = read(format!("/pool/miner/{}", stranger.short().unwrap())).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            let (status, _) = read("/pool/miner/not-an-address".into()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+
+            for path in ["/pool/history", "/pool/history?range=24h"] {
+                let (status, history) = read(path.into()).await;
+                assert_eq!(status, StatusCode::OK, "{history}");
+                assert_shape(&history, &[("range", "string"), ("step_secs", "u64"), ("points", "array")]);
+                assert_eq!((&history["range"], &history["step_secs"]), (&serde_json::json!("24h"), &serde_json::json!(300)));
+                let points = history["points"].as_array().unwrap();
+                assert_eq!(points.len(), 13);
+                assert_shape(&points[0], &[
+                    ("time", "u64"), ("pool_hashrate", "f64"), ("network_hashrate", "f64"),
+                    ("network_difficulty", "decimal"), ("miners", "u64"), ("workers", "u64"),
+                ]);
+                assert_eq!((&points[0]["time"], &points[12]["time"]), (&serde_json::json!(base + 300), &serde_json::json!(base + 3_900)));
+            }
+            let (status, week) = read("/pool/history?range=7d".into()).await;
+            assert_eq!(status, StatusCode::OK, "{week}");
+            assert_eq!((&week["range"], &week["step_secs"]), (&serde_json::json!("7d"), &serde_json::json!(3_600)));
+            assert_eq!(week["points"].as_array().unwrap().len(), 1);
+            assert_eq!((&week["points"][0]["time"], &week["points"][0]["network_difficulty"]), (&serde_json::json!(base + 3_600), &serde_json::json!("1000")));
+            for bad in ["/pool/history?range=1h", "/pool/history?range="] {
+                let (status, _) = read(bad.into()).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+            }
+        }
+        // The pool's web reads the public API from its own domain with plain
+        // GETs: every answer there carries the CORS header, as the explorer's.
+        for path in ["/pool/stats", "/pool/blocks", &format!("/pool/miner/{a}")] {
+            let response = get_from(&public, path, "GET").await;
+            assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*", "{path}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "public, max-age=10", "{path}");
+        }
+        // The chart changes every five minutes: a minute of cache.
+        for path in ["/pool/history", "/pool/history?range=7d"] {
+            let response = get_from(&public, path, "GET").await;
+            assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*", "{path}");
+            assert_eq!(response.headers()[header::CACHE_CONTROL], "public, max-age=60", "{path}");
+        }
     }
 
     #[tokio::test]
