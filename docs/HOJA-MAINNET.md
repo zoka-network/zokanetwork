@@ -532,6 +532,20 @@ compilaciones: los tiempos son de una máquina cargada.
 - [ ] Un nodo de la mainnet en cada VPS de hoy, al lado del de la testnet,
       con servicio, puertos y carpeta propios. Antes se mide la memoria y el
       disco.
+  - [x] Medido el 17/12, solo leyendo: los dos VPS están casi ociosos (CPU
+        del 2 al 3,5 %, 1 a 1,3 GB de 7,75 en uso, 90 y 74 GB libres, sin
+        swap). La mainnet entra al lado de la testnet; el límite es el disco
+        con bloques llenos ([MAINNET-VPS.md](MAINNET-VPS.md)).
+  - [x] Kit escrito sin correr (17/12, rama local `fase4-vps`):
+        `scripts/vps/mainnet-vps.sh` y `scripts/vps-mainnet-instalar.ps1`.
+        Incluye el servicio `zoka-mainnet` con usuario, binario, carpetas y
+        puertos propios (P2P 4434/udp, API 9240 y 9241), ufw, la clave
+        cifrada, el túnel aparte y los límites de memoria.
+  - [ ] Correrlo: `preparar` antes de la ceremonia, `clave` en ella y
+        `encender` el día L.
+  - [ ] El servidor del pool: la consulta a Contabo y las alternativas están
+        en [POOL-SERVIDOR.md](POOL-SERVIDOR.md). La consulta la manda el
+        usuario.
 - [ ] Ceremonia de 2 de 3 (PC + VPS 1 + VPS 2) con claves nuevas, y la
       billetera del premine creada sin conexión.
 - [ ] **Las tres billeteras de la tesorería** (D10 y D11), creadas sin
@@ -575,17 +589,17 @@ compilaciones: los tiempos son de una máquina cargada.
 
 ### Fase 5 (20 al 31/1): apps, textos y ensayo 3 en los VPS
 
-- [ ] Ensayo 3 sobre los VPS con las claves de la ceremonia.
-  - Hoy el nodo no firma con esas claves antes del génesis (traba de
-    `guardia-claves-ensayo`). Para usarlas en el ensayo, el usuario tiene
-    que decidir si se afloja la traba, ahora que la firma lleva el génesis
-    (1e). Eso vale solo si el bloque 1 del ensayo es distinto del real.
+- [ ] Ensayo 3 sobre los VPS con claves descartables de ensayo.
+  - **Decidido por el usuario el 18/12:** se conserva la traba que impide
+    usar las claves reales de la mainnet antes del génesis. La ceremonia
+    y sus claves quedan reservadas para el lanzamiento.
   - En el ensayo, las billeteras livianas tienen que verificar sobre el
     bloque 1 del ensayo:
     - la web, con `confirmCheckpointOnGenesis`;
     - ZKAPriv, con `stark_mobile::verify_checkpoint_on` o la variable
       `ZOKA_CHECKPOINT_GENESIS`.
-- [ ] Apps de la mainnet con esas claves. El APK se prueba en el teléfono de
+- [ ] Apps de ensayo con las claves públicas de ensayo. Las finales llevan
+      las claves de la ceremonia y el génesis definitivo. El APK se prueba en el teléfono de
       32 bits.
 - [ ] Textos [publica]: sin la condición de la revisión externa en
       `SECURITY.md`, `EXTERNAL-REVIEW.md`, la hoja de ruta de zoka.network
