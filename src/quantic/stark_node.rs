@@ -1434,6 +1434,26 @@ async fn history_loop(state: NodeState, mut stop: watch::Receiver<bool>) {
     }
 }
 
+/// The pool's charts (`serve --pool`): a point at every multiple of
+/// [`stark_pool::HISTORY_STEP_SECS`] of the clock, from a timer and not from
+/// the shares. It reads two headers under the gate and takes no API worker.
+async fn pool_history_loop(state: NodeState, mut stop: watch::Receiver<bool>) {
+    loop {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let wait = stark_pool::until_next_sample(now);
+        tokio::select! { _ = stopped(&mut stop) => return, _ = tokio::time::sleep(wait) => {} }
+        let sampling = state.clone();
+        match tokio::task::spawn_blocking(move || stark_api::record_pool_sample(&sampling)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(reason)) => eprintln!("STARK pool history: {reason}"),
+            Err(reason) => eprintln!("STARK pool history: {reason}"),
+        }
+    }
+}
+
 /// How often the published treasury is read on, once it is up to date.
 const TREASURY_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -2027,6 +2047,9 @@ async fn serve(options: Options) -> Result<(), String> {
     }
     if state.treasury.is_some() {
         workers.push(tokio::spawn(treasury_loop(state.clone(), stop.clone())));
+    }
+    if state.pool.is_some() {
+        workers.push(tokio::spawn(pool_history_loop(state.clone(), stop.clone())));
     }
     if tx_index {
         workers.push(tokio::spawn(tx_index_loop(state.clone(), stop.clone())));
