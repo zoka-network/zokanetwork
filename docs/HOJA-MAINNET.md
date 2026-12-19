@@ -131,7 +131,103 @@ compilaciones: los tiempos son de una máquina cargada.
     confirmó en el 362.
   - Las 30 billeteras repetidas gastaron después 56 pagos de 8 entradas
     hechos solo con salidas del coinbase.
-- [ ] La misma frase da la misma `ZQ…` en ZSilent, la web, la CLI y el RPC.
+- [x] La misma frase da la misma `ZQ…` en ZSilent, la web, la CLI y el RPC
+      (17/12, perfil de la mainnet antes del génesis, todo en carpetas
+      temporales; rama local `fase3-direcciones` en el nodo, ZSilent y la
+      web):
+  - **Qué se probó:** los tres vectores de
+    [MAINNET-VECTORES.md](MAINNET-VECTORES.md) (frases BIP-39 de prueba
+    00/80/ff). Cada frase va tal cual y en estas variantes:
+    - primera palabra en mayúscula y TODO EN MAYÚSCULAS;
+    - dobles espacios y espacios al principio y al final;
+    - saltos de línea (`\n`, y `\r\n` de a tres palabras) y tabs;
+    - una mezcla de todo;
+    - además, espacio duro (U+00A0), común al copiar de una web o un PDF.
+
+    Y cinco que se tienen que rechazar: checksum malo (última palabra
+    cambiada, dos palabras cambiadas de lugar, y en mayúsculas), 23 palabras
+    y una palabra fuera de la lista. Se comprobó por fuera, con la lista
+    BIP-39, que esas frases tienen el checksum malo.
+  - **Qué se comparó:**
+    - la `ZQ…` (código 0) y el SHA-256 de la `ZQKEY…`;
+    - las direcciones de depósito con los códigos 1, 2⁵³+1, 2⁶³ y 2⁶⁴−1;
+    - el Zoka ID de cada una.
+
+  | App (versión probada) | Camino de la frase | v1 00 | v2 80 | v3 ff | Variantes | Malas |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | CLI, binario publicado 5.4.1 (`514e5079…`) | `quantic-pq-wallet restore --phrase-env` y `--phrase` | ✓ | ✓ | ✓ | las 10 | rechazadas |
+  | CLI 5.4.1 | frase por stdin (`restore` sin `--phrase…`, y `quantic-pq wallet-restore --phrase-stdin`) | ✓ | ✓ | ✓ | las de una línea; **con saltos de línea, «invalid recovery phrase»** (ver abajo) | rechazadas |
+  | CLI 5.4.1 | `integrated-address --tag` (4 códigos) y `parse-address` (Zoka ID) | ✓ | ✓ | ✓ | — | letra cambiada: no valida |
+  | RPC del kit, 5.4.1 (`quantic-pq-wallet-rpc`) | una billetera restaurada por variante (`--phrase-env`, como en la guía) y un servidor sobre cada una | ✓ | ✓ | ✓ | las 9 | — |
+  | RPC de solo lectura (clave de vista de entrada) | la misma billetera | ✓ | ✓ | ✓ | — | — |
+  | Billetera web, `mainnet-apps` con WASM nueva | `WalletCore.create` de una build de la mainnet, y la WASM sola | ✓ | ✓ | ✓ | las 10 | rechazadas |
+  | ZSilent Mainnet (`mainnet-apps` f4bb58b) con el nodo 5.4.1 | la limpieza del onboarding + `importFromSeed`, y la frase cruda directo al servicio | ✓ | ✓ | ✓ | las 9 | rechazadas |
+  | ZKAPriv (`mainnet-apps` 82ec4c3) | sin correr; leído el código (ver abajo) | — | — | — | — | — |
+
+  - **CLI (201 comprobaciones):** con `--phrase-env` y `--phrase`, las 10
+    variantes dan la `ZQ…` y la `ZQKEY…` de la tabla en los tres vectores.
+    `integrated-address` da los cuatro depósitos. `parse-address` los
+    reconoce con su código, la `ZQKEY…` da la misma `ZQ…`, y su
+    `zoka_id_input` da los Zoka ID de la tabla.
+  - **RPC (330 comprobaciones, 0 fallas):** probado con `get_address`,
+    `make_integrated_address` y `validate_address`.
+    - Los cuatro códigos van como texto. 2⁵³+1 mandado como número de JSON
+      también sale exacto, y el código 0 se rechaza.
+    - `validate_address` reconoce la billetera y los depósitos con su
+      código, también con espacios alrededor. Una letra cambiada o la
+      dirección en minúsculas no valen.
+    - El servidor de solo lectura da las mismas direcciones.
+  - **Billetera web:** la WASM se rearmó desde `1eb601d6` (nodo 5.4.1) y
+    ahora usa `normalize_phrase`. Es el pendiente del 12/12. Está en la rama
+    local `fase3-direcciones` de `zokawallet`: commit `166fb39`, sha
+    `f1b584f2…`, sin desplegar.
+    - Con la WASM nueva y con la anterior (`99c479ee`, que limpiaba la frase
+      a su manera) pasan los mismos vectores: no cambia ninguna dirección.
+    - La prueba es `src/core/mainnet-vectors.test.ts` (commit `df9ee2a`).
+    - Las 49 pruebas de la web pasan con la WASM nueva (1 salteada, que ya
+      estaba así).
+  - **ZSilent:** la prueba es `MainnetVectorsE2ETest` en la rama local
+    `fase3-direcciones` de `zsilent-core`, commit `00e5130`. Corre con
+    `ZSILENT_ZOKA_BIN` y hace 54 restauraciones y 12 rechazos, con los Zoka
+    ID de la billetera y de los depósitos.
+    - El onboarding limpia la frase en Kotlin (`trim`, minúsculas, `\s+`) y
+      la pasa por `--phrase-env` a `quantic-pq-wallet restore`, que la
+      vuelve a limpiar con `normalize_phrase`. Con o sin la limpieza de
+      Kotlin da lo mismo.
+    - Diferencia menor: el `\s` de Kotlin no corta en un espacio duro
+      (U+00A0). Una frase pegada con espacios duros queda con 23 «palabras»
+      y el botón no deja seguir. No da otra dirección: no se arregló.
+  - **ZKAPriv:** no se corrió. El motor (`native/`) depende del nodo del
+    checkout principal con Arti, y compilarlo en la PC es largo. Leyendo el
+    código:
+    - la pantalla de restaurar (`PhraseEntry`) pasa todo a minúsculas y corta
+      en cualquier cosa que no sea letra (también «1.», comas y espacios
+      duros);
+    - el motor (`seed_of`) usa la misma `normalize_phrase` y
+      `Account::from_seed(semilla, red, 0)` de `zoka-pq-pool` que el nodo.
+
+    Sigue en pie la prueba en el teléfono de T−7.
+  - **Lo que no coincidía, y se arregló:** la CLI 5.4.1 lee la frase por
+    stdin en **una sola línea**. Una frase pegada en varias líneas daba
+    «invalid recovery phrase».
+    - Nunca daba otra dirección, pero no cumplía «saltos de línea iguales».
+    - Ahora (`stark_cli::secret_phrase`) lee líneas hasta juntar 24
+      palabras, hasta una línea en blanco o hasta el final, con el mismo tope
+      de 4096 bytes. No lee más allá de la frase.
+    - Sirve para `quantic-pq-wallet restore` y para
+      `quantic-pq wallet-restore --phrase-stdin`. No toca la derivación.
+    - Prueba: `the_phrase_on_stdin_may_come_on_several_lines` (commit
+      `14133865`). Con un binario de esta rama, la misma batería de la CLI da
+      201 comprobaciones y 0 fallas, también por stdin. Sale con la próxima
+      versión del nodo, y está anotado en
+      [QUANTIC-STARK-USO.md](QUANTIC-STARK-USO.md).
+  - **Visto de paso, sin tocar:** con su nodo caído (puerto cerrado), el RPC
+    tarda unos **17 s en cada llamada**, también en `get_address` y
+    `validate_address`. Arrancar le lleva 33 s. Lo más probable es que la
+    sincronización tenga tomada la billetera mientras intenta conectarse.
+    Con un nodo que contesta (aunque sea un error 503), cada llamada tarda
+    0,1 s. Para la guía de exchanges o el ensayo en
+    Bitnex: el nodo tiene que estar arriba antes que el RPC.
 - [ ] Bitnex como ensayo de listado (en una rama local de Bitnex).
 - [x] Fallas (15/12), con autoridad de 2 de 3 y una semilla
       (`scripts/escenario.py`):

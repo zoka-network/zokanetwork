@@ -113,6 +113,43 @@ pub(crate) fn secret_line(label: &str) -> Result<Zeroizing<String>, String> {
     }
     Ok(line)
 }
+
+/// The recovery phrase on stdin, after the password if that comes first. Its
+/// words may come on one line or on several, as copied from a grid of words:
+/// lines are read until there are 24 words, a blank line after some words,
+/// or the end of stdin. `normalize_phrase` joins them afterwards.
+pub(crate) fn secret_phrase() -> Result<Zeroizing<String>, String> {
+    read_phrase(&mut std::io::stdin().lock())
+}
+
+const PHRASE_WORDS: usize = 24;
+const PHRASE_MAX_BYTES: usize = 4096;
+
+fn read_phrase(input: &mut impl BufRead) -> Result<Zeroizing<String>, String> {
+    // Sized once: growing the string would leave copies of the words behind.
+    let mut phrase = Zeroizing::new(String::with_capacity(PHRASE_MAX_BYTES + 1));
+    loop {
+        let start = phrase.len();
+        let room = (PHRASE_MAX_BYTES + 1 - start) as u64;
+        let read = input
+            .by_ref()
+            .take(room)
+            .read_line(&mut phrase)
+            .map_err(error)?;
+        if phrase.len() > PHRASE_MAX_BYTES {
+            return Err("recovery phrase is too long".into());
+        }
+        let words = phrase.split_whitespace().count();
+        let blank = phrase[start..].trim().is_empty();
+        if read == 0 || words >= PHRASE_WORDS || (blank && words > 0) {
+            break;
+        }
+    }
+    if phrase.trim().is_empty() {
+        return Err("recovery phrase cannot be empty".into());
+    }
+    Ok(phrase)
+}
 fn password(args: &[String]) -> Result<Zeroizing<String>, String> {
     if flag(args, "--password-stdin") {
         return secret_line("password");
@@ -690,7 +727,8 @@ import-block --db DIR --in FILE | export-block --db DIR --height N --out FILE\n\
 status --db DIR\n\
 A new --db takes --network (regtest if omitted); an existing one keeps its chain.\n\
 Passwords come from ZOKA_PQ_PASSWORD unless --password-stdin is set.\n\
-Restore reads 24 English BIP-39 words from stdin after the password, if requested.\n\
+Restore reads 24 English BIP-39 words from stdin after the password, if requested,\n\
+  on one line or several.\n\
 Wallet creation never prints the seed: back up the encrypted wallet file.\n\
 One atom = 0.000001 ZKA. No public chain or wallet path is selected automatically."
             );
@@ -707,7 +745,7 @@ One atom = 0.000001 ZKA. No public chain or wallet path is selected automaticall
                 if !flag(args, "--phrase-stdin") {
                     return Err("restore requires --phrase-stdin".into());
                 }
-                let phrase = super::stark::protocol::wallet::normalize_phrase(&secret_line("recovery phrase")?);
+                let phrase = super::stark::protocol::wallet::normalize_phrase(&secret_phrase()?);
                 let mnemonic = Mnemonic::parse_in_normalized(Language::English, &phrase)
                     .map_err(|_| "invalid recovery phrase".to_string())?;
                 let entropy = Zeroizing::new(mnemonic.to_entropy());
@@ -908,6 +946,51 @@ mod tests {
 
     const P: Profile = Profile::REGTEST;
     const CHAIN: &str = P.chain_id;
+
+    /// The phrase on stdin restores the same wallet on one line or on
+    /// several, as pasted from a grid of words (docs/MAINNET-VECTORES.md),
+    /// and reads no further than the phrase.
+    #[test]
+    fn the_phrase_on_stdin_may_come_on_several_lines() {
+        use super::super::stark::protocol::{vectors::MAINNET, wallet::normalize_phrase};
+        use std::io::Cursor;
+        let read = |text: &str| read_phrase(&mut Cursor::new(text.as_bytes().to_vec()));
+        for vector in &MAINNET {
+            let words: Vec<&str> = vector.phrase.split(' ').collect();
+            let rows: Vec<String> = words.chunks(3).map(|row| row.join(" ")).collect();
+            for typed in [
+                format!("{}\n", vector.phrase),
+                vector.phrase.to_string(),
+                format!("{}\n", words.join("\n")),
+                format!("{}\r\n", rows.join("\r\n").to_uppercase()),
+                format!("\n\n  {}\t\n", words.join("\t ")),
+            ] {
+                let phrase = read(&typed).unwrap();
+                assert_eq!(*normalize_phrase(&phrase), vector.phrase, "{typed:?}");
+                let mnemonic = Mnemonic::parse_in_normalized(Language::English, &normalize_phrase(&phrase)).unwrap();
+                assert_eq!(mnemonic.to_entropy(), vector.entropy, "{typed:?}");
+            }
+            // After the password, and nothing read past the 24th word.
+            let mut input = Cursor::new(format!("a password\n{}\nnext line\n", rows.join("\n")).into_bytes());
+            let mut password = String::new();
+            input.read_line(&mut password).unwrap();
+            assert_eq!(*normalize_phrase(&read_phrase(&mut input).unwrap()), vector.phrase);
+            let mut rest = String::new();
+            input.read_to_string(&mut rest).unwrap();
+            assert_eq!(rest, "next line\n");
+        }
+        // A short phrase ends at a blank line; it is refused afterwards, as before.
+        let mut input = Cursor::new(b"abandon abandon\nabandon\n\nnext\n".to_vec());
+        assert_eq!(*normalize_phrase(&read_phrase(&mut input).unwrap()), "abandon abandon abandon");
+        let mut rest = String::new();
+        input.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "next\n");
+        assert_eq!(read("").unwrap_err(), "recovery phrase cannot be empty");
+        assert_eq!(read("\n \n\t\n").unwrap_err(), "recovery phrase cannot be empty");
+        assert_eq!(read(&format!("{}\n", "a".repeat(5000))).unwrap_err(), "recovery phrase is too long");
+        assert_eq!(read(&format!("{}\n", "\n".repeat(5000))).unwrap_err(), "recovery phrase is too long");
+        assert_eq!(read(&"a ".repeat(3000)).unwrap_err(), "recovery phrase is too long");
+    }
 
     #[test]
     fn wallet_sidecar_lock_allows_decryption_and_excludes_other_writers() {
