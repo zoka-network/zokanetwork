@@ -135,8 +135,9 @@ xmrig -o stratum.pool.example.org:3333 -a rx/0 -u ADDRESS -p WORKER
 The pool answers on the node's local API and on its public API
 (`--public-api`, for a tunnel). The public one has the same limits as the
 explorer's reads (20 requests a second for everybody together, 40 at once) and
-caches each answer for 10 seconds. Amounts are atoms (1 coin = 1,000,000) as
-integers, large difficulties are decimal strings, times are Unix seconds.
+caches each answer for 10 seconds (`/pool/history` for 60). Amounts are atoms
+(1 coin = 1,000,000) as integers, large difficulties are decimal strings,
+times are Unix seconds, fractions go from 0 to 1.
 
 ```text
 GET /pool/stats
@@ -148,26 +149,76 @@ GET /pool/stats
   "fee_percent": f64, "min_payout_atoms": u64, "max_outputs": u32,
   "window_difficulty": "…", "blocks_found": u64,
   "last_block": { "height": u64, "hash": "…", "time": u64 } | null,
-  "stratum": "stratum.pool.example.org:3333", "updated": u64 }
+  "stratum": "stratum.pool.example.org:3333", "updated": u64,
+  "round_effort": f64, "blocks_24h": u32,
+  "pool_hashrate_24h": f64, "history_step_secs": u32 }
 
 GET /pool/blocks?limit=50&before=<height>
 { "blocks": [ { "height": u64, "hash": "…", "time": u64,
     "reward_atoms": u64, "fee_atoms": u64, "payments": u32,
     "paid_atoms": u64, "confirmations": u64,
-    "status": "pending" | "mature" | "orphaned" } ] }
+    "status": "pending" | "mature" | "orphaned",
+    "effort": f64 | null } ] }
+
+GET /pool/history?range=24h|7d
+{ "range": "24h" | "7d", "step_secs": 300 | 3600,
+  "points": [ { "time": u64, "pool_hashrate": f64,
+    "network_hashrate": f64, "network_difficulty": "…",
+    "miners": u32, "workers": u32 } ] }
 
 GET /pool/miner/<full or short address>
 { "address": "ZQ…", "hashrate": f64, "hashrate_1h": f64,
-  "workers": [ { "name": "…", "hashrate": f64, "last_share": u64 } ],
+  "workers": [ { "name": "…", "hashrate": f64, "last_share": u64,
+    "accepted": u64, "rejected": u64, "stale": u64, "online": bool } ],
   "window_difficulty": "…", "window_fraction": f64,
   "credit_atoms": i64, "paid_atoms": u64,
   "payments": [ { "height": u64, "hash": "…", "atoms": u64,
-    "status": "pending" | "mature" | "orphaned" } ] }
+    "status": "pending" | "mature" | "orphaned" } ],
+  "shares_since": u64,
+  "history": [ { "time": u64, "hashrate": f64 } ],
+  "maturing_atoms": u64, "mature_atoms": u64 }
 ```
 
 - Units: `pool_share_of_network` and `window_fraction` are fractions from 0
   to 1 (not percentages; the first divides two estimates, so the node caps
   it at 1); `fee_percent` is a percentage (1 = 1 %).
+- **Effort.** `round_effort` is the work of the accepted shares since the
+  pool's last block (orphans included: a found block ends a round) over the
+  network's difficulty now: 1.0 is one block of work, 0 without shares. A
+  block's `effort` is the work between the pool's block before it and this
+  one over the network's difficulty of its job. It is `null` for the blocks
+  found by a release that did not count rounds, and for the first block after
+  upgrading if the window did not reach back to the block before (then
+  `round_effort` is a lower bound until that block).
+- `blocks_24h` counts the pool's blocks on the canonical chain whose time is
+  in the last 24 hours (orphans do not count, unlike `blocks_found`).
+- `pool_hashrate_24h` is the average of the chart's points of the last 24
+  hours (of those there are, if the node ran less or was down for a while);
+  before the first point, the pool's shares over the last hour.
+- **The chart** (`/pool/history`). Without `range`, `24h`; any other value
+  answers 400. `24h`: a point at every multiple of 300 seconds of the clock,
+  up to 288; `pool_hashrate` is the pool's shares over the 300 seconds before
+  `time`, `network_hashrate` and `network_difficulty` what the next block
+  needed at `time`, `miners` and `workers` who was connected. `7d`: the
+  average of every complete hour, up to 168, at the end of the hour (`time`
+  T averages the points in (T − 3600, T]; the counts are rounded). Oldest
+  first. A timer takes the points, not the shares; while the node is down
+  there are none (a gap, not zeros).
+- **Workers.** `accepted`, `rejected` (invalid: low difficulty, a result that
+  does not match, a repeated share) and `stale` (a job a new block had
+  replaced, not the miner's fault) count since `shares_since`, when the node
+  started. `online` is a share in the last 10 minutes. A worker stays listed
+  for 24 hours after its last share; one without a single accepted share,
+  only while it is connected. A worker forgotten that way starts its
+  counters from zero if it comes back.
+- **A miner's chart** (`history`): its hashrate at every multiple of 600
+  seconds of the clock for the last 24 hours, up to 144 points (its shares
+  over the 600 seconds before `time`, two decimals). It lives in memory: a
+  restart empties it. At most 4,096 miners have one at a time; one more waits
+  until a miner idle for 24 hours makes room.
+- `maturing_atoms` and `mature_atoms` add up the miner's payments by status
+  (`pending` and `mature`; orphans count for neither) over every block the
+  pool keeps, not only the 100 listed.
 - `max_outputs` counts the fee's output too: with a fee, a block pays at most
   `max_outputs − 1` miners.
 - `stratum` is what `--pool-stratum` says, or the `--stratum` bind without it.
@@ -190,7 +241,8 @@ GET /pool/miner/<full or short address>
   1,000 blocks.
 - `/pool/miner/` answers 404 for an address that never logged in to this
   pool, 400 for something that is not an address of the chain, and every
-  route answers 404 on a node without `--pool`.
+  route answers 404 on a node without `--pool` (`/pool/history` too, whatever
+  its `range`).
 - **A web page reads the public API.** Every answer of the public API carries
   `Access-Control-Allow-Origin: *`, like the explorer's routes, so a pool page
   on any domain reads `/pool/*` with plain GETs (no preflight): for instance
@@ -207,6 +259,21 @@ GET /pool/miner/<full or short address>
   `quantic:pool:address:…` per miner). Credits, payments and blocks are
   written at every change; the window every 10 seconds and when the node
   stops. A crash loses at most those seconds of shares.
+- The measures for the web have keys apart: `quantic:pool:round` (the work
+  since the last block, written with the window), `quantic:pool:efforts` (the
+  effort of each listed block, written when one is found) and
+  `quantic:pool:history` (the chart: 288 points and 168 hours at most, some
+  20 KB, written every 5 minutes). One that cannot be read starts again
+  instead of stopping the pool. What lives in memory only, and a restart
+  empties: the hashrates, the connections, the workers' share counters and
+  each miner's chart.
+- **Cost.** A share adds two counters to what it already did (its work to the
+  round, one to its worker); a refused share, one counter. The chart is a
+  timer: every 5 minutes a point (two headers read under the node's gate),
+  and every 10 a point per miner. In memory: at most 16,384 worker lines
+  (past it, a new worker is not listed until the idle ones are swept; its
+  shares still count) and 4,096 miner charts of 144 points (8 bytes each,
+  some 5 MB at most).
 - A restart keeps everything, a crash too (tested by killing the node while
   two XMRig mined: the account, the blocks and the window were there when it
   came back, and XMRig reconnected by itself). Back up the database as usual:
@@ -214,7 +281,9 @@ GET /pool/miner/<full or short address>
 - With `--descriptor-out`, move the old file away before restarting: the node
   never overwrites it and does not start.
 - A node of a release without the pool opens the same database and ignores
-  those keys.
+  those keys. The format of the ledger and the window did not change with the
+  measures: a node of the release before them still opens the pool and
+  ignores the three new keys.
 
 ## 7. Before going public
 
