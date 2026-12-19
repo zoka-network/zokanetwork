@@ -363,6 +363,93 @@ opere un pool, en inglés: [POOL-OPERATOR.md](POOL-OPERATOR.md).
   y una release del nodo. Lo que dice el roadmap y la decisión del 27/11
   («Zoka no opera ningún pool») siguen esperando al usuario.
 
+### Estado (18/12/2026): lo que la web necesita del minero y del pool
+
+El pool de la testnet está en línea desde el 18/12/2026
+(`testnet-pool.zoka.network`, API en `testnet-pool-api.zoka.network`). Para
+que al minero no le falte nada en la web (panel del minero completo y
+estadísticas del pool con gráficos), la API suma campos sin cambiar el
+nombre ni el tipo de los que ya estaban, y una ruta nueva. En la rama
+`pool-sin-custodia`, sin publicar. El formato entero está en la sección 5 de
+[POOL-OPERATOR.md](POOL-OPERATOR.md).
+
+- **`/pool/stats`** suma `round_effort` (el trabajo de los aciertos desde el
+  último bloque del pool sobre la dificultad de la red de ahora: 1,0 es un
+  bloque de trabajo), `blocks_24h` (los bloques del pool en la cadena de las
+  últimas 24 h; los huérfanos no cuentan, a diferencia de `blocks_found`),
+  `pool_hashrate_24h` (el promedio de los puntos del gráfico de las últimas
+  24 h, o de los que haya) y `history_step_secs` (300).
+- **`/pool/history?range=24h|7d`** (nueva): sin `range`, 24 h; otro valor,
+  400. 24 h: un punto en cada múltiplo de 300 s del reloj, hasta 288; 7 d: el
+  promedio de cada hora completa, hasta 168, con la hora del final (el punto
+  T promedia los de (T − 3600, T]). Del más viejo al más nuevo, con
+  `Cache-Control: public, max-age=60`.
+- **`/pool/blocks`**: cada bloque suma `effort`, el trabajo entre el bloque
+  anterior del pool y este sobre la dificultad de red del trabajo de ese
+  bloque; `null` para los de antes de esta versión.
+- **`/pool/miner/<dirección>`**: cada trabajador suma `accepted`, `rejected`
+  (inválidos), `stale` (de un trabajo que un bloque ya había reemplazado) y
+  `online` (un acierto en los últimos 10 minutos); el minero suma
+  `shares_since` (desde cuándo cuentan: el arranque del nodo), `history` (su
+  hashrate cada 600 s de las últimas 24 h, hasta 144 puntos) y
+  `maturing_atoms` / `mature_atoms` (sus pagos pendientes y maduros; los
+  huérfanos no cuentan).
+- **Decisiones tomadas al implementar:**
+  - **Qué se guarda y qué no.** En la base, con claves propias: la ronda
+    (`quantic:pool:round`, con la ventana), el esfuerzo de cada bloque
+    (`quantic:pool:efforts`, al encontrar uno) y el gráfico del pool
+    (`quantic:pool:history`, unos 20 KB cada 5 minutos). No son campos
+    nuevos del registro: el formato del registro y de la ventana no cambió,
+    así que un nodo de la versión anterior sigue abriendo el pool (y no ve
+    las claves nuevas). Una clave nueva que no se puede leer empieza de nuevo
+    en vez de frenar el pool. Solo en memoria, y se pierden al reiniciar: los
+    contadores de aciertos de cada trabajador y el gráfico de cada minero.
+  - **Sin trabajo por acierto.** Un acierto suma dos contadores a lo que ya
+    hacía (su trabajo a la ronda y uno a su trabajador); uno rechazado, un
+    contador. Los gráficos los toma un temporizador alineado al reloj (medio
+    segundo después de cada múltiplo de 5 minutos), que lee dos encabezados
+    bajo el candado del nodo; cada 10 minutos toma también un punto por
+    minero. Mientras el nodo está apagado no hay puntos: el gráfico muestra
+    un hueco, no ceros.
+  - **Topes de memoria.** Hasta 16.384 líneas de trabajador entre todos los
+    mineros (16 por cada una de las 1.024 conexiones); pasado el tope, un
+    trabajador nuevo no aparece hasta que se barren los inactivos (sus
+    aciertos igual cuentan para la cuenta). Hasta 4.096 mineros con gráfico,
+    144 puntos de 8 bytes cada uno: unos 5 MB como mucho. Un trabajador queda
+    en la lista 24 h después de su último acierto (antes era 1 h); uno sin
+    ningún acierto aceptado, solo mientras está conectado. Si un trabajador
+    olvidado así vuelve, sus contadores empiezan de cero.
+  - **La primera vez con esta versión.** Si el pool ya había encontrado
+    bloques, la ronda se arma con los aciertos de la ventana posteriores al
+    último bloque. Si la ventana llega hasta ese bloque, la ronda es exacta;
+    si no, `round_effort` es una cota inferior y el bloque siguiente sale con
+    `effort` en `null`. Los bloques anteriores no tienen esfuerzo (`null`).
+  - **El esfuerzo de un bloque** usa la dificultad de la red de su trabajo,
+    que el Stratum ahora le pasa al pool al encontrarlo. Un bloque que queda
+    huérfano igual termina la ronda.
+  - **`maturing_atoms` y `mature_atoms`** suman sobre todos los bloques que
+    guarda el pool (los últimos 1.000), no solo los 100 pagos que lista.
+- **Pruebas (18/12/2026):**
+  - 8 pruebas nuevas, todas bien: los contadores de cada trabajador y
+    `online` (y que se olvidan en 24 h o al reiniciar), el tope de líneas de
+    trabajador, `maturing_atoms` / `mature_atoms` y `blocks_24h`, el esfuerzo
+    de la ronda y de cada bloque (con reinicio y con la primera vez después
+    de actualizar, con y sin ventana que llegue al último bloque), el
+    gráfico del pool (un punto por paso, las horas, un reinicio que se
+    perdió el final de una hora, que sobrevive al reinicio), los topes de
+    288 puntos y 168 horas, el temporizador alineado al reloj y el gráfico
+    de cada minero (en memoria, 144 puntos, el tope de 4.096).
+  - Dos pruebas extendidas: la forma del JSON de las rutas del pool (con
+    `/pool/history`, 400 para otro `range`, 404 sin pool, CORS y
+    `max-age=60` en la API pública) y la de punta a punta en regtest con dos
+    mineros, que ahora manda un acierto inválido y uno viejo y comprueba los
+    contadores y que cada bloque tiene esfuerzo 1,0 (en regtest un acierto
+    es un bloque).
+  - La suite entera de la biblioteca: 1.183 pruebas, todas bien (10
+    ignoradas, como antes).
+  - **Falta:** probarlo con XMRig de verdad contra un nodo con esta versión y
+    ponerlo en el VPS del pool (lo hace la sesión principal).
+
 ## 26/11/2026: diseño para la testnet v3 (para aprobar)
 
 ### Qué hay hoy
