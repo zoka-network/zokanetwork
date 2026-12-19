@@ -485,12 +485,103 @@ compromete una, o si se muda un servidor.
   del mismo formato. Con él, el nodo ignora las demás variables de la
   autoridad. Como esas variables, vale solo en redes locales y en la mainnet
   antes de su génesis.
+- **Las claves de la ceremonia no firman en un ensayo:**
+  - mientras el génesis no está en el binario, el nodo con `--authority` y
+    `checkpoint-sign` rechazan una clave del archivo compilado de la mainnet;
+  - el motivo: un checkpoint del ensayo lleva el mismo `chain_id` que la
+    mainnet de verdad y valdría en ella. Un nodo guarda como último un
+    checkpoint más alto que su punta, así que uno del ensayo podría frenar la
+    cadena real en esa altura;
+  - el ensayo firma con claves de ensayo;
+  - respaldar, restaurar y cifrar las claves reales sigue andando, porque la
+    ceremonia lo necesita;
+  - desde el 18/12 además la firma de la mainnet lleva el hash de su bloque 1
+    (sección siguiente). Un ensayo firma sobre su propio bloque 1, así que
+    sus checkpoints no verifican en la mainnet de verdad aunque alguna vez
+    se firmen con las claves reales. La traba queda igual, como segunda
+    capa.
 - **Probado:**
   - `checkpoint_authority`: quién firma a cada lado de la altura, qué se
     acepta y qué no, el firmador que espera y el que se retira, y los archivos
     mal hechos;
   - `zoka_light_equivalence`: el nodo y `zoka-light` leen el mismo archivo y
     aceptan y rechazan lo mismo a cada lado de la altura.
+
+## Los checkpoints de la mainnet firman su génesis (rama checkpoint-genesis, 18/12/2026)
+
+Decidido por el usuario el 18/12. Solo la mainnet (`zoka-quantic-mainnet`);
+la testnet firma exactamente lo mismo que antes.
+
+- **El problema:** el cuerpo firmado era `chain_id ‖ altura ‖ hash`. Un
+  ensayo antes del génesis usa el mismo `chain_id` que la mainnet de verdad,
+  y un nodo guarda como vigente un checkpoint más alto aunque no tenga ese
+  bloque. Si un ensayo firmara alguna vez con las claves reales, sus
+  checkpoints valdrían en la mainnet real y podrían frenarla en esa altura.
+- **Lo firmado en la mainnet:**
+
+  ```text
+  "zoka-signed-checkpoint-v3-genesis" ‖ 0x1f ‖ chain_id ‖ 0x1f ‖ génesis ‖ 0x1f ‖
+  altura (u64 little-endian) ‖ 0x1f ‖ block_hash
+  ```
+
+  - `génesis` es el hash del bloque 1 (el del premine) en hex, 64
+    caracteres en minúscula, como `block_hash`;
+  - ML-DSA usa el dominio como contexto, como siempre;
+  - una autoridad de una sola clave (la versión 2, que solo puede aparecer
+    en un ensayo armado con las variables sueltas) firma lo mismo con
+    `"zoka-signed-checkpoint-v2-genesis"`;
+  - la versión 1 (solo Ed25519) nunca lleva génesis, y una cadena que lo
+    firma no la acepta.
+- **Por qué un dominio nuevo y no solo un campo más en el cuerpo:**
+  - el dominio aparte deja sin discusión que ninguna firma de antes (sin
+    génesis, con cualquier `chain_id`) pueda leerse como una de ahora;
+  - los cuerpos con y sin génesis además tienen largos distintos.
+- **El JSON no cambia:** sigue siendo la versión 3, con los mismos campos.
+  - El génesis no viaja: cada uno verifica con el suyo y nunca con uno que
+    traiga el mensaje.
+  - Así no cambian la API, el P2P, los pares viejos ni los exchanges.
+  - Como la mainnet no salió, no hay firmas viejas que cuidar.
+- **De dónde sale el génesis:**
+
+  | Quién | Con el génesis en el binario | En un ensayo, antes |
+  | --- | --- | --- |
+  | Nodo (`NodeState::checkpoint_keys`) | `economics::QUANTIC_PQ_MAINNET_GENESIS` | Su propio bloque 1. Mientras no lo tiene, no acepta ni firma checkpoints de la mainnet («…sign its genesis block, which is not known here yet») |
+  | `checkpoint-sign` a mano | El compilado | `--genesis HASH`, que solo se acepta en la mainnet antes del génesis |
+  | Teléfono (`stark_mobile::verify_checkpoint`) | El compilado | `verify_checkpoint_on(…, Some(génesis))`, o la variable `ZOKA_CHECKPOINT_GENESIS` |
+  | Billetera web (`zoka-light`, WASM) | `zoka_light::checkpoint::QUANTIC_PQ_MAINNET_GENESIS` | `confirmCheckpointOnGenesis(json, génesis)` (`confirmCheckpoint` queda igual) |
+
+  - Lo que da el ensayo vale solo mientras el binario no fija el génesis,
+    como las variables de la autoridad (`authority_env_allowed`). Después
+    manda el compilado, y lo que se pase no cambia nada.
+  - En la testnet, un génesis que se pase se ignora.
+- **Las dos copias del génesis:** `scripts/mainnet-genesis.py` fija el hash
+  en `src/economics.rs` y en `crates/zoka-light/src/checkpoint.rs`. Una
+  prueba de `zoka_light_equivalence` exige que sean iguales.
+- **Probado:**
+  - `checkpoint_authority`:
+    - los bytes firmados, fijos, con génesis y sin él;
+    - una firma sobre el génesis A no vale con el B, ni sin génesis, ni
+      firmada como la testnet, en la versión 3 y en la 2;
+    - el firmador no firma nada de la mainnet sin génesis;
+    - un nodo no guarda nada de la mainnet sin génesis;
+  - `stark_api`: un nodo de ensayo ata los checkpoints a su propio bloque 1.
+    Antes de tenerlo no guarda ninguno, y la testnet sigue sin génesis;
+  - `stark_node`:
+    - `checkpoints_signed_over_one_genesis_never_hold_over_another`: dos
+      cadenas con el mismo id y las mismas claves, de dos de tres, y otro
+      bloque 1. El nodo de la cadena firmada junta el checkpoint; el de la
+      otra no se queda con nada, ni con las parciales, y sigue por trabajo;
+    - `checkpoint-sign --genesis` solo en un ensayo;
+  - `zoka-light`, por su cuenta: el mismo vector de bytes, y el génesis A
+    contra el B con claves y firmas armadas aparte del código de la crate;
+  - `zoka_light_equivalence`: el nodo firma y los dos aceptan y rechazan lo
+    mismo, y tienen el mismo génesis compilado;
+  - los checkpoints reales de la testnet (`checkpoint-testnet-v2-4384.json`
+    y `checkpoint-v2-3651.json`) verifican igual que antes.
+- **Lo que no cubre:** un ensayo hecho sobre el mismo bloque 1 que la
+  mainnet de verdad (por ejemplo, si se probara la red con el génesis real
+  antes de publicar) comparte sus checkpoints con ella. Para eso sigue la
+  traba de las claves de la ceremonia.
 
 ## Pendiente
 
