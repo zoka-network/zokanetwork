@@ -1,5 +1,57 @@
 # Zoka Quantic: hoja de ruta para continuar con Claude
 
+## 11 al 22/12: de la 5.3.0 a la 5.5.0, el pool en línea y la fase 3 completa
+
+Detalle de la mainnet en [docs/HOJA-MAINNET.md](docs/HOJA-MAINNET.md) (fases
+2 y 3 cerradas, la 4 preparada). El registro vivo para el próximo agente es
+[docs/TRASPASO.md](docs/TRASPASO.md).
+
+- **Releases de la testnet**, todas firmadas, en GitHub y GitLab, los VPS,
+  la PC, ZSilent, Bitnex y zoka.network, con aviso en Discord:
+  - **5.3.0** (12/12): coinbase de hasta 64 salidas desde el 25.000;
+  - **5.3.1** (14/12): los arreglos de la prueba de carga (32 de 32 pagos a
+    la vez);
+  - **5.4.0** (15/12): `main` pasa a ser la línea de la mainnet entera;
+  - **5.4.1** (15/12): bloques en binario con zstd y mempool en disco (una
+    semilla, de 2,2 a 0,9 GB);
+  - **5.5.0** (22/12): el pool sin custodia (`serve --pool`), los
+    checkpoints de la mainnet atados al génesis, la traba de las claves
+    reales antes del génesis, la frase por stdin en varias líneas y el kit
+    de los VPS. Ver [docs/RELEASE-NODO-5.5.0.md](docs/RELEASE-NODO-5.5.0.md).
+- **Coinbase compartido probado** (16/12): el bloque 25.002 les pagó a la PC
+  y a ZKAPriv, y una salida se gastó en el 25.076.
+- **ZKAPriv** 4.2.0 a 4.2.3 (14 al 17/12): motor 2,5 veces más rápido,
+  lectura bajo el saldo y el «Use PIN» del envío.
+- **Fase 3 de la mainnet** (14 al 18/12): ensayo en la PC, una hora de
+  bloques llenos, el teléfono de 32 bits y Bitnex como ensayo de listado.
+- **Pool oficial de la testnet** (18/12, VPS 2):
+  - web testnet-pool.zoka.network y Stratum
+    `stratum.testnet.pool.zoka.network:3333`;
+  - 0 % en la testnet; en la mainnet, 1 % a una billetera propia del pool
+    con su clave de vista publicada, que se crea en la ceremonia;
+  - Conectar, Mi minero, Estadísticas con gráficos y calculadora, en
+    castellano y en inglés;
+  - el binario anterior queda en `/usr/local/bin/zoka-pool.4dbb31e2` y
+    `zoka-pool.8668075a`.
+- **Sitios** (19 al 22/12):
+  - los cinco con el estilo de zoka.network;
+  - menú «Ecosystem» en zoka.network con todos los sitios y herramientas;
+  - tesorería 50/30/20 y papers 2.10 publicados;
+  - la hoja de ruta dice «Q1 2027», con cada paso en su fecha original y
+    «hecho y adelantado» al lado de lo que salió antes.
+- **Mantenimiento** (19 al 22/12):
+  - swap de 2 GB en los dos VPS (`vm.swappiness=10`);
+  - 25 GB liberados en la PC con `cargo clean`;
+  - limpieza de archivos sueltos en /root de los VPS. Las carpetas de
+    compilación del VPS 2 quedan para el usuario.
+- **Codex** siguió el trabajo el 19 y el 20/12, sin créditos de Claude;
+  todo quedó integrado en la 5.5.0 y en los sitios.
+- **Pendiente:**
+  - ZKAPriv y la billetera web llamando a la verificación sobre el génesis,
+    en ramas, para la fase 5;
+  - el choque de puertos del VPS 2 (4434/udp) antes de la mainnet;
+  - las fases 4 a 7 de la hoja de la mainnet.
+
 ## 10/12: ensayo de la mainnet, nodo 5.2.0 PUBLICADO y alertas ACTIVAS
 
 - **Ensayo general (etapa 2), hecho en la PC:** informe en

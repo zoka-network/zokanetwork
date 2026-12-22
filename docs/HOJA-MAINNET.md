@@ -8,16 +8,18 @@ tacha al terminarlo, con su commit.
 sea crear el génesis, publicar y encender. Eso abarca el código, las apps, los
 servidores, las claves, el kit para exchanges y la documentación.
 
-**La fecha:** la mainnet sale en **febrero de 2027** (decidido el 12/12). La
+**La fecha:** la mainnet sale en el **primer trimestre de 2027**: puede ser
+enero, febrero o marzo (el usuario, 18/12; el 12/12 había dicho febrero, y
+las fechas de las fases siguen siendo el plan). La
 revisión la hacen el equipo y los usuarios: pruebas propias, la testnet
 abierta, el código público y el programa de recompensas. El camino está en
-[el mapa](#mapa-al-lanzamiento-febrero-de-2027). Los textos dicen lo que la
+[el mapa](#mapa-al-lanzamiento-primer-trimestre-de-2027). Los textos dicen lo que la
 red hace, sin cifras de bits de seguridad ni niveles del NIST.
 
 Las claves privadas y las frases **nunca** van a este repositorio ni a ningún
 documento: solo sus partes públicas.
 
-## Mapa al lanzamiento (febrero de 2027)
+## Mapa al lanzamiento (primer trimestre de 2027)
 
 Aprobado el 12/12. Va en la rama `mainnet-febrero`, con un commit por paso.
 Lo que sale para afuera (releases, `main`, servidores, sitios) se marca
@@ -88,9 +90,11 @@ está en las etapas, más abajo.
 - [x] Firmada y publicada como la 5.2.0, en los VPS, el explorador, la PC,
       ZSilent Testnet y el nodo de Bitnex (12/12, ver
       [RELEASE-NODO-5.3.0.md](RELEASE-NODO-5.3.0.md)).
-- [ ] Después del 25.000, con los VPS, el explorador y Bitnex en la 5.3.0,
-      el primer coinbase compartido, minado desde la PC con `--share-to`.
-      Después la testnet anda al menos 4 semanas antes del génesis.
+- [x] Después del 25.000, con los VPS, el explorador y Bitnex en la 5.3.0,
+      el primer coinbase compartido, minado desde la PC con `--share-to`
+      (16/12): el bloque 25.002 les pagó a dos direcciones (la PC y
+      ZKAPriv) y una de esas salidas se gastó en el 25.076. Después la
+      testnet anda al menos 4 semanas antes del génesis.
 
 ### Fase 3 (27/12 al 9/1): ensayo general 2 en la PC
 
@@ -545,7 +549,12 @@ compilaciones: los tiempos son de una máquina cargada.
         `encender` el día L.
   - [ ] El servidor del pool: la consulta a Contabo y las alternativas están
         en [POOL-SERVIDOR.md](POOL-SERVIDOR.md). La consulta la manda el
-        usuario.
+        usuario. El de la testnet ya corre en el VPS 2 desde el 18/12
+        (testnet-pool.zoka.network, `serve --pool`, 0 %; con la 5.5.0 desde
+        el 22/12).
+  - [ ] **Choque de puertos en el VPS 2** (visto el 22/12): el kit usa P2P
+        4434/udp para la mainnet, y el pool de la testnet ya escucha ahí
+        (`--bind 0.0.0.0:4434`). Mover uno de los dos antes de `preparar`.
 - [ ] Ceremonia de 2 de 3 (PC + VPS 1 + VPS 2) con claves nuevas, y la
       billetera del premine creada sin conexión.
 - [ ] **Las tres billeteras de la tesorería** (D10 y D11), creadas sin
@@ -593,6 +602,10 @@ compilaciones: los tiempos son de una máquina cargada.
   - **Decidido por el usuario el 18/12:** se conserva la traba que impide
     usar las claves reales de la mainnet antes del génesis. La ceremonia
     y sus claves quedan reservadas para el lanzamiento.
+  - El código ya está publicado en la 5.5.0 (22/12): el nodo, `zoka-light`,
+    el WASM y el motor del teléfono verifican checkpoints atados al génesis.
+    Falta que ZKAPriv y la billetera web lo llamen (ramas, sin publicar
+    hasta esta fase).
   - En el ensayo, las billeteras livianas tienen que verificar sobre el
     bloque 1 del ensayo:
     - la web, con `confirmCheckpointOnGenesis`;
@@ -603,8 +616,12 @@ compilaciones: los tiempos son de una máquina cargada.
       32 bits.
 - [ ] Textos [publica]: sin la condición de la revisión externa en
       `SECURITY.md`, `EXTERNAL-REVIEW.md`, la hoja de ruta de zoka.network
-      (pasa a febrero de 2027), los papers y el anuncio.
+      (pasa al primer trimestre de 2027), los papers y el anuncio.
   - [x] La hoja de ruta de la web y los papers 2.9 (12/12, publicados).
+  - [x] «Q1 2027» en la hoja de ruta de la web, con cada paso en su fecha
+        original y «hecho y adelantado» al lado de lo que salió antes
+        (22/12, zokaweb 766f940); «first quarter of 2027» en README,
+        EXCHANGE-INTEGRATION, EXTERNAL-REVIEW y LISTADO-DATOS (e84dc8a8).
   - [x] `SECURITY.md` y `EXTERNAL-REVIEW.md` (13/12, rama `api-mejoras`,
         1cf82532): el programa de recompensas ya no espera una revisión de
         afuera y paga desde la billetera Comunidad; la sección 8 dice cómo
@@ -641,7 +658,7 @@ compilaciones: los tiempos son de una máquina cargada.
   autoridad. Quedó corregido en el manual de operación (caso 2), en
   MAINNET-GENESIS.md y en el texto que imprime `authority-keygen`.
 
-### Fase 6 (T−7, primera semana de febrero)
+### Fase 6 (T−7, la semana antes del día L)
 
 - [ ] Código congelado; binarios, MSI y APK probados contra el ensayo 3.
 - [ ] Anuncio escrito y aprobado; aviso a SafeTrade y a Blockspot (lo manda
@@ -709,6 +726,26 @@ ZOKA. Está en `zoka-pq-pool` (de ahí lo toman el nodo, el teléfono y el WASM)
 con vectores fijos en `integrated.rs` y en [ZOKA-ID.md](ZOKA-ID.md). El API dice
 el símbolo de su red (`ticker`). Las apps lo muestran en la etapa 3.
 
+**Avance del 12 al 22/12 (publicado en la testnet):**
+
+- **5.3.0** (12/12) y el coinbase compartido desde el 25.000, probado el
+  16/12. **5.3.1** (14/12): los arreglos de la prueba de carga. **5.4.0**
+  (15/12): `main` pasa a ser la línea de la mainnet entera. **5.4.1**
+  (15/12): bloques en binario y mempool en disco.
+- **Fase 3 completa** (14 al 18/12): ensayo en la PC, bloques llenos, el
+  teléfono de 32 bits y Bitnex como ensayo de listado.
+- **Pool sin custodia en línea** (18/12, VPS 2): testnet-pool.zoka.network,
+  Stratum `stratum.testnet.pool.zoka.network:3333`, 0 % en la testnet y 1 %
+  en la mainnet a una billetera propia del pool, con su clave de vista
+  publicada (se crea en la ceremonia). Web con Conectar, Mi minero,
+  Estadísticas y castellano/inglés.
+- **5.5.0** (22/12, [RELEASE-NODO-5.5.0.md](RELEASE-NODO-5.5.0.md)): el pool
+  (`serve --pool`), los checkpoints de la mainnet atados al génesis, la
+  traba de las claves reales antes del génesis y el kit de los VPS. En los
+  VPS, el pool, la PC, ZSilent, Bitnex y las descargas; aviso en Discord.
+- **Sitios** (19 al 22/12): los cinco con el estilo de zoka.network; menú
+  «Ecosystem» en zoka.network; tesorería 50/30/20 y papers 2.10 publicados.
+
 **Avance del 10/12 (mismas ramas, solo locales):** con las respuestas del
 usuario de ese día:
 
@@ -770,7 +807,8 @@ Cada una dice qué etapa frena. La recomendación va primero.
 
 **Respuestas del usuario del 12/12:**
 
-- **Fecha:** la mainnet sale en febrero de 2027, con el mapa de arriba.
+- **Fecha:** la mainnet sale en febrero de 2027, con el mapa de arriba. El
+  18/12 el usuario pidió decir en público «primer trimestre de 2027».
 - **Revisión:** la hacen el equipo y los usuarios. Se saca la condición de
   la revisión externa de los planes y de los textos, junto con los avisos
   que la mencionan. Los textos dicen lo que la red hace.
@@ -825,7 +863,7 @@ preguntar.
 | D5 | **Custodia de las claves:** autoridad de 2 de 3 (PC + 2 VPS, como en la testnet) y billetera del premine | Mismo esquema de 2 de 3 con claves nuevas, y una billetera del premine creada sin conexión, con la frase solo en papel; al génesis le alcanza su dirección | 4 |
 | D6 | **Revisión y recompensas** | **Decidida el 12/12:** la revisión es del equipo y de los usuarios. Quedan los montos del programa de recompensas de `SECURITY.md`, que se deciden en enero | 5 |
 | D7 | **Asesoramiento legal y fiscal** del premine y del listado | Hacerlo en paralelo; no frena lo técnico | 7 |
-| D8 | **Día de lanzamiento** | En febrero de 2027. El usuario elige el día cuando el ensayo 3 (fase 5) sale sin fallas | 7 |
+| D8 | **Día de lanzamiento** | En el primer trimestre de 2027. El usuario elige el día cuando el ensayo 3 (fase 5) sale sin fallas | 7 |
 | D10 | **Reparto del premine** | **Decidido el 13/12:** Desarrollo 50 %, Liquidez 30 %, Comunidad 20 % | 5 |
 | D11 | **Qué se demuestra del premine** | **Decidido el 13/12:** claves de vista públicas; Desarrollo libera el 20 % al génesis y el resto en 24 meses | 4 |
 | D12 | **Autoridades independientes** | **Decidido el 13/12:** 4 de 6 dentro de los 6 meses del lanzamiento | — |
@@ -1300,4 +1338,4 @@ En todas, para la mainnet (decidido el 9/12):
 
 ## Orden
 
-El de [el mapa](#mapa-al-lanzamiento-febrero-de-2027), con sus fechas.
+El de [el mapa](#mapa-al-lanzamiento-primer-trimestre-de-2027), con sus fechas.
