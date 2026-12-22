@@ -28,7 +28,7 @@ TUNNEL_UNIT=/etc/systemd/system/zoka-mainnet-tunnel.service
 # Puertos propios (la testnet usa 4433/udp, 9180, 9181, 9190 y 9444).
 API=127.0.0.1:9240
 PUBLIC_API=127.0.0.1:9241
-P2P_PORT=4434
+P2P_PORT=4435   # 4433 = semilla de la testnet; 4434 = pool de la testnet en el VPS 2
 # Límites de memoria: medido el 17/12, la semilla de la testnet usa 0,8-1 GB
 # de RSS y su cgroup llegó a 2,5-2,7 GB (con la caché de archivos) al
 # convertir la base a la 5.4.1. El kernel libera primero la caché.
