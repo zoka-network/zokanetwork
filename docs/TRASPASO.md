@@ -6,35 +6,36 @@ punto exacto está. Lo histórico está en [HOJA-DE-RUTA-CLAUDE.md](../HOJA-DE-R
 
 ## En curso al 19/12/2026: cerrar la 5.5.0 y actualizar los sitios
 
-Codex retoma la sesi?n de Claude del 18/12 a las 22:32. La entrada del 13/12
-que sigue abajo es hist?rica; **no hay que repetir aquella prueba de carga**.
+Codex retoma la sesión de Claude del 18/12 a las 22:32. La entrada del 13/12
+que sigue abajo es histórica; **no hay que repetir aquella prueba de carga**.
 
-Autorizaciones del usuario recuperadas de esa sesi?n: publicar la 5.5.0
+Autorizaciones del usuario recuperadas de esa sesión: publicar la 5.5.0
 completa (GitHub, GitLab, seeds, pool, ZSilent, descargas y Bitnex); publicar
-los sitios, tesorer?a 50/30/20 y papers 2.10; enviar los anuncios de pool y
+los sitios, tesorería 50/30/20 y papers 2.10; enviar los anuncios de pool y
 Ecosystem; mantener las fechas originales del roadmap y marcar lo adelantado;
-cambiar la meta de mainnet a **primer trimestre de 2027**. El g?nesis sigue
+cambiar la meta de mainnet a **primer trimestre de 2027**. El génesis sigue
 pendiente de su OK de lanzamiento. Ensayo 3: solamente claves descartables.
 
 Trabajo activo en `C:/tmp/zoka-wt/nodo-5.5.0`, rama `nodo-5.5.0`. Integradas
 `checkpoint-genesis`, `fase3-direcciones`, `fase3-llenos-bitnex`,
-`pool-sin-custodia` y `fase4-vps`; HEAD de integraci?n `e314c05`. Se conservaron
-los ensayos completos de direcciones, carga y Bitnex. Versi?n elevada a 5.5.0;
-**todav?a sin compilar, verificar ni publicar esta versi?n**. Compilaci?n
+`pool-sin-custodia` y `fase4-vps`; HEAD de integración `e314c05`. Se conservaron
+los ensayos completos de direcciones, carga y Bitnex. Versión elevada a 5.5.0;
+compilación y pruebas en curso, **todavía sin publicar esta versión**. Compilación
 Windows en el `target` propio de este worktree, para no reutilizar binarios
-obsoletos de otro ?rbol. No actualizar servicios hasta verificar artefactos.
+obsoletos de otro árbol. No actualizar servicios hasta verificar artefactos.
 
-Web oficial: `C:/tmp/zokaweb-1812`, rama `web-1812`, incluye tesorer?a y papers.
-Faltan textos Docs/Technology/roadmap, descargas y revisi?n visual del conjunto
-de sitios. El pool ya funciona en testnet.
+Web oficial: `C:/tmp/zokaweb-1812`, rama `web-1812`, incluye tesorería y papers.
+Textos Docs/Technology/roadmap corregidos; 19 pruebas OK, PDFs regenerados.
+Revisión visual en curso en `C:/tmp/estilo-1912/{wallet,explorer,faucet,pool}`.
+El pool ya funciona en testnet. Swap de 2 GB habilitado en ambos VPS y fstab.
 
-Tambi?n autorizados: swap de 2 GB por VPS y limpieza acotada de artefactos
+También autorizados: swap de 2 GB por VPS y limpieza acotada de artefactos
 antiguos, conservando binarios de rollback; API futura `api.zoka.network`;
-comisi?n mainnet del pool 1% en billetera separada. Integraci?n del g?nesis en
-wallet web y ZKAPriv **en ramas, publicaci?n reci?n en fase 5**. No leer claves
-ni billeteras. Los env?os los hace el usuario.
+comisión mainnet del pool 1% en billetera separada. Integración del génesis en
+wallet web y ZKAPriv **en ramas, publicación recién en fase 5**. No leer claves
+ni billeteras. Los envíos los hace el usuario.
 
-Pr?ximo paso: compilar y probar el nodo, revisar ZSilent 5.5.0 y preparar los
+Próximo paso: compilar y probar el nodo, revisar ZSilent 5.5.0 y preparar los
 paquetes firmados; actualizar este registro al terminar cada bloque.
 
 ## En curso al 13/12/2026: corregir saturación de la API y repetir carga
