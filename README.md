@@ -11,7 +11,7 @@ It is written in Rust and mined with RandomX through XMRig.
 - **Zoka Quantic Testnet** (`zoka-quantic-testnet-v3`) is live, with test
   coins of no value. It changes through network upgrades at an announced
   height and is never restarted: payments carry proof v4 since block 10,000.
-- **Zoka Quantic Mainnet** launches in February 2027 with the complete
+- **Zoka Quantic Mainnet** launches in the first quarter of 2027 with the complete
   protocol. Testnet coins never become mainnet coins.
 - Zenith and testnets v1 and v2 are retired. Nothing from them carries over.
 

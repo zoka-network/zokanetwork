@@ -7,8 +7,8 @@ properties must hold, and which questions matter most. Every statement points
 to code. When this document and the code disagree, the code is what runs, and
 the disagreement is a finding.
 
-Zoka Quantic runs as a **testnet** today. The mainnet launches in February
-2027 from a new genesis with the same software; the team and its users review
+Zoka Quantic runs as a **testnet** today. The mainnet launches in the first
+quarter of 2027 from a new genesis with the same software; the team and its users review
 it, and findings go to the contact in [SECURITY.md](../SECURITY.md). Testnet coins have no value. The mainnet is already in the code as
 a separate profile (section 2a), so the review covers what will launch.
 
