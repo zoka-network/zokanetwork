@@ -4,6 +4,31 @@ Registro vivo para que otro agente (Codex, Claude) siga donde quedó este. Cada
 paso se marca al terminarlo, con su commit; lo que queda a medias dice en qué
 punto exacto está. Lo histórico está en [HOJA-DE-RUTA-CLAUDE.md](../HOJA-DE-RUTA-CLAUDE.md).
 
+## En curso al 22/12/2026: Claude publica la 5.5.0
+
+Claude retoma el 22/12 lo que Codex dejó el 20/12 (ver abajo). Hecho hasta
+ahora en `nodo-5.5.0`:
+
+- `01be68be` este registro con los acentos de vuelta; `e84dc8a8` los textos
+  públicos dicen «first quarter of 2027» (README, EXCHANGE-INTEGRATION,
+  EXTERNAL-REVIEW, LISTADO-DATOS); `37d1b96f` la comisión del pool de la
+  mainnet va a una billetera propia del pool.
+- El binario de Linux que armó Codex (en el VPS 2, chroot Debian 11
+  `/srv/zoka-bullseye`, desde un `git archive` de `743248a`) es
+  `9a797080…e8c0`: la fuente es idéntica a la de git, pide glibc 2.30 y
+  sincronizó la testnet en WSL (1.512 bloques en 5 min, el bloque 1000 igual
+  al de la red, aceptó los checkpoints firmados por las semillas 5.4.1).
+- La batería entera del nodo corre otra vez con `--features
+  randomx,quantic-pq` en el `target` propio (registros en
+  `C:\tmp\zoka-550-logs\tests-2212.*`), más `zoka-light` y el WASM.
+- Sin publicar todavía. Orden: pruebas → binarios firmados → GitHub y
+  GitLab → VPS 1 y 2 → pool del VPS 2 → ZSilent 5.5.0 (worktree
+  `C:\tmp\zoka-wt\zsilent-550`, rama `release-5.5.0`) → PC → Bitnex
+  (worktree `C:\tmp\bitnex-550`, rama `node-550`) → descargas de
+  zoka.network (worktree `C:\tmp\zokaweb-descargas-550`, rama
+  `descargas-5.5.0` sobre `main` 8be7db1). Sin Discord: lo manda la sesión
+  principal.
+
 ## En curso al 19/12/2026: cerrar la 5.5.0 y actualizar los sitios
 
 Codex retoma la sesión de Claude del 18/12 a las 22:32. La entrada del 13/12
