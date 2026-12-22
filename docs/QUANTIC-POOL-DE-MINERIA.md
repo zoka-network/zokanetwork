@@ -237,6 +237,10 @@ El usuario respondió sobre las preguntas de arriba:
 - **Comisión:** 0 % en la testnet y 1 % en la mainnet, a una billetera del
   equipo. Cuál de ellas se fija al ponerla en línea; la propuesta sigue
   siendo Comunidad, que tiene la clave de vista publicada.
+- **Billetera de la comisión (decidido por el usuario el 18/12/2026, más
+  tarde):** en la mainnet el 1 % va a **una billetera propia del pool**,
+  aparte de las de la tesorería y no a Comunidad, con su clave de vista
+  publicada (`--pool-fee-to`). La testnet sigue en 0 %.
 - **Pago mínimo** de 1 ZOKA y **16 salidas** por bloque: la comisión y hasta
   15 mineros.
 - **Servidor:** la consulta a Contabo queda en pausa por ahora, así que el
