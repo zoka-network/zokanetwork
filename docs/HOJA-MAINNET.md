@@ -543,7 +543,7 @@ compilaciones: los tiempos son de una máquina cargada.
   - [x] Kit escrito sin correr (17/12, rama local `fase4-vps`):
         `scripts/vps/mainnet-vps.sh` y `scripts/vps-mainnet-instalar.ps1`.
         Incluye el servicio `zoka-mainnet` con usuario, binario, carpetas y
-        puertos propios (P2P 4434/udp, API 9240 y 9241), ufw, la clave
+        puertos propios (P2P 4435/udp, API 9240 y 9241), ufw, la clave
         cifrada, el túnel aparte y los límites de memoria.
   - [ ] Correrlo: `preparar` antes de la ceremonia, `clave` en ella y
         `encender` el día L.
@@ -552,9 +552,11 @@ compilaciones: los tiempos son de una máquina cargada.
         usuario. El de la testnet ya corre en el VPS 2 desde el 18/12
         (testnet-pool.zoka.network, `serve --pool`, 0 %; con la 5.5.0 desde
         el 22/12).
-  - [ ] **Choque de puertos en el VPS 2** (visto el 22/12): el kit usa P2P
-        4434/udp para la mainnet, y el pool de la testnet ya escucha ahí
-        (`--bind 0.0.0.0:4434`). Mover uno de los dos antes de `preparar`.
+  - [x] **Choque de puertos en el VPS 2** (visto y resuelto el 22/12): el
+        kit usaba P2P 4434/udp para la mainnet, y el pool de la testnet ya
+        escucha ahí (`--bind 0.0.0.0:4434`). El kit pasó al **4435/udp**,
+        libre en los dos VPS; el pool no se tocó. `preparar` igual corta si
+        el puerto está ocupado.
 - [ ] Ceremonia de 2 de 3 (PC + VPS 1 + VPS 2) con claves nuevas, y la
       billetera del premine creada sin conexión.
 - [ ] **Las tres billeteras de la tesorería** (D10 y D11), creadas sin

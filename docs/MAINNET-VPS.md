@@ -127,7 +127,7 @@ autoridad. Está todo en [POOL-SERVIDOR.md](POOL-SERVIDOR.md). En resumen:
 | Identidad P2P | `/var/lib/zoka-seed/node.identity` | `/var/lib/zoka-mainnet/node.identity`, nueva |
 | Clave de autoridad | `/var/lib/zoka-authority/.zoka/quantic-testnet` | `/var/lib/zoka-mainnet-authority` |
 | Contraseñas (solo root, las lee systemd) | `/etc/zoka-seed.env`, `/root/zoka-authority.env` | `/etc/zoka-mainnet/node.env`, `/etc/zoka-mainnet/authority.env` |
-| P2P (UDP, abierto en ufw) | 4433 | **4434** |
+| P2P (UDP, abierto en ufw) | 4433 (el pool de la testnet, en el VPS 2: 4434) | **4435** |
 | API local | 9190 (VPS 1), 9180 (VPS 2) | **9240** (el puerto por defecto de la mainnet) |
 | API pública, para el túnel (VPS 1) | 9181 | **9241** |
 | Túnel (VPS 1) | `zokascan-tunnel`: api.zokascan.cc | `zoka-mainnet-tunnel`: un nombre nuevo, aparte |
@@ -153,7 +153,7 @@ contraseñas, y nunca muestra un secreto.
 
 | Paso | Cuándo | Qué cambia en cada VPS |
 | --- | --- | --- |
-| `preparar -Binary <zoka de Linux>` | fase 4, antes de la ceremonia (sirve la 5.4.1) | Crea el usuario y las carpetas, instala el binario propio, genera la contraseña y la identidad, abre 4434/udp en ufw y escribe el servicio **sin habilitarlo ni encenderlo**. Deja en `scripts\mainnet-semillas-publicas.json` las dos entradas para el manifiesto. |
+| `preparar -Binary <zoka de Linux>` | fase 4, antes de la ceremonia (sirve la 5.4.1) | Crea el usuario y las carpetas, instala el binario propio, genera la contraseña y la identidad, abre 4435/udp en ufw y escribe el servicio **sin habilitarlo ni encenderlo**. Deja en `scripts\mainnet-semillas-publicas.json` las dos entradas para el manifiesto. |
 | `clave` | ceremonia | Crea la clave de autoridad del VPS (`authority-keygen`), la cifra con una contraseña al azar (`authority-encrypt`), borra con `shred` la copia en claro y suma `--authority` al servicio. Deja las entradas públicas en `scripts\autoridad-mainnet-publicas.json`. |
 | `respaldo -Destino <carpeta> -DestinoClave <carpeta>` | ceremonia | Ninguno: copia a la PC los dos archivos cifrados de cada VPS en una carpeta y su contraseña en otra, que tienen que estar en medios distintos. |
 | `tesoreria -Treasury <archivo>` | cuando estén las tres claves de vista | VPS 1: valida el archivo (esquema, red, tres billeteras) y lo suma con `--treasury`. |

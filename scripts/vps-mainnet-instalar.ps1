@@ -5,7 +5,7 @@
 #
 #   -Paso preparar  -Binary <zoka de Linux>
 #         usuario zoka-mainnet, carpetas, binario /usr/local/bin/zoka-mainnet,
-#         identidad P2P nueva, ufw 4434/udp y el servicio zoka-mainnet escrito
+#         identidad P2P nueva, ufw 4435/udp y el servicio zoka-mainnet escrito
 #         SIN encender. Deja en scripts\mainnet-semillas-publicas.json las dos
 #         entradas para el manifiesto (solo datos publicos).
 #   -Paso clave
