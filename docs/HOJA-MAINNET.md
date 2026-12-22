@@ -606,6 +606,39 @@ compilaciones: los tiempos son de una máquina cargada.
     el WASM y el motor del teléfono verifican checkpoints atados al génesis.
     Falta que ZKAPriv y la billetera web lo llamen (ramas, sin publicar
     hasta esta fase).
+    - **Hecho en ramas el 22/12** (en GitHub y GitLab, sin publicar ni unir
+      a `main`):
+      - ZKAPriv, `checkpoint-genesis-app` (desde `main` 479b36a, la 4.2.3):
+        - `0d59e57`: el motor sigue al nodo 5.5.0 (en `native/Cargo.lock`
+          solo cambia `zoka`);
+        - `a24c145`: los dos caminos del checkpoint (`starkSync` por P2P y
+          `confirmCheckpoint` por HTTPS) pasan por una sola función. En la
+          testnet, `verify_checkpoint` como siempre. En la mainnet,
+          `verify_checkpoint_on` con el génesis compilado o, en un ensayo,
+          el de `ZOKA_CHECKPOINT_GENESIS` (la app de ensayo la pone con
+          `Os.setenv` antes de llamar al motor). Sin génesis no vale ningún
+          checkpoint de la mainnet;
+        - 7 pruebas del motor en la PC: un checkpoint real de la testnet v3
+          (el 29.505) verifica igual que antes; uno de la mainnet firmado
+          sobre el génesis A no vale sobre el B, ni sin génesis;
+        - falta recompilar los `.so` (armeabi-v7a y arm64-v8a: los de la
+          rama son de la 5.3.1) y unir con `mainnet-apps`, que tiene la
+          build de mainnet (choca en `app/build.gradle.kts`,
+          `native/Cargo.lock`, `Dashboard.kt` y `Send.kt`).
+      - Billetera web, `checkpoint-genesis-web` (desde `main` e36ab13):
+        - `0e985e5`: une `fase3-direcciones` (la build de mainnet de
+          `mainnet-apps` y los vectores del lanzamiento). El pool y el
+          faucet de la testnet quedan solo en la build de testnet;
+        - `17850c1`: el WASM del nodo 5.5.0, con
+          `confirmCheckpointOnGenesis`;
+        - `975e3a6`: la build de mainnet pide
+          `VITE_ZOKA_CHECKPOINT_GENESIS` y confirma cada checkpoint sobre
+          ese bloque 1. La de testnet sigue con `confirmCheckpoint`;
+        - vitest: 54 aprobadas (1 salteada, como antes); builds de testnet y
+          de mainnet. Sin la variable, la de mainnet no se arma.
+      - En las dos, el génesis sale de la build o del entorno, nunca del
+        servidor: uno que sirviera otra cadena podría dar también su
+        bloque 1.
   - En el ensayo, las billeteras livianas tienen que verificar sobre el
     bloque 1 del ensayo:
     - la web, con `confirmCheckpointOnGenesis`;

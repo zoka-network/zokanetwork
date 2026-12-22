@@ -4,6 +4,22 @@ Registro vivo para que otro agente (Codex, Claude) siga donde quedó este. Cada
 paso se marca al terminarlo, con su commit; lo que queda a medias dice en qué
 punto exacto está. Lo histórico está en [HOJA-DE-RUTA-CLAUDE.md](../HOJA-DE-RUTA-CLAUDE.md).
 
+## Hecho el 22/12/2026: el génesis de los checkpoints en ZKAPriv y la web (ramas)
+
+Con la autorización del 18/12 («Hacerlo ya, publicar con la fase 5»): solo
+ramas, nada publicado ni unido a `main`. El detalle está en la fase 5 de
+[HOJA-MAINNET.md](HOJA-MAINNET.md).
+
+- ZKAPriv `checkpoint-genesis-app` (`a24c145`). Worktree
+  `C:\tmp\zoka-wt\fase5-genesis-apps\zkapriv`, anidado en el del nodo para
+  que `../..` sea la 5.5.0, con su propio `native\target`.
+- Billetera web `checkpoint-genesis-web` (`975e3a6`). Worktree
+  `C:\tmp\zoka-wt\zokawallet-genesis`.
+- Esta nota y la de la hoja, en la rama `fase5-genesis-apps` del nodo
+  (worktree `C:\tmp\zoka-wt\fase5-genesis-apps`).
+- Sigue: recompilar los `.so` del teléfono, unir con `mainnet-apps` y armar
+  las apps de ensayo (claves y bloque 1 del ensayo) para el ensayo 3.
+
 ## Hecho el 22/12/2026: la 5.5.0 publicada
 
 Claude retomó el 22/12 lo que Codex dejó el 20/12 (ver abajo) y **publicó
