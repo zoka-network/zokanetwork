@@ -4,10 +4,26 @@ Registro vivo para que otro agente (Codex, Claude) siga donde quedó este. Cada
 paso se marca al terminarlo, con su commit; lo que queda a medias dice en qué
 punto exacto está. Lo histórico está en [HOJA-DE-RUTA-CLAUDE.md](../HOJA-DE-RUTA-CLAUDE.md).
 
-## En curso al 22/12/2026: Claude publica la 5.5.0
+## Hecho el 22/12/2026: la 5.5.0 publicada
 
-Claude retoma el 22/12 lo que Codex dejó el 20/12 (ver abajo). Hecho hasta
-ahora en `nodo-5.5.0`:
+Claude retomó el 22/12 lo que Codex dejó el 20/12 (ver abajo) y **publicó
+la 5.5.0 completa**. Detalle, hashes y verificación en
+[RELEASE-NODO-5.5.0.md](RELEASE-NODO-5.5.0.md). En resumen:
+
+- Pruebas: biblioteca 1.196 (10 ignoradas), binario 105, fuzz 5, demás 5;
+  `zoka-light` 7; WASM 8; ZSilent 114 (Tor de punta a punta en 83 s).
+- Etiqueta `v5.5.0` en `a28b046f` (GitHub y GitLab, Latest, firmada);
+  `zoka.exe` `2020877b…`, Linux `9a797080…`.
+- VPS 1 y 2 en la 5.5.0 como autoridad (anterior en
+  `/usr/local/bin/zoka-5.4.1`); el pool del VPS 2 con el binario de la
+  release (anterior en `zoka-pool.4dbb31e2`).
+- ZSilent `v5.5.0` (zsilent-core `main` `6f0b186`, etiqueta en `9137627`),
+  MSI `533e42ea…`, instalada en la PC.
+- Bitnex `classic-catalog` `24ce96f` con `bin-5.5.0`; zoka.network `main`
+  `6db9903` desplegado (bundle `index-COIRpzPU.js`).
+- Falta: el aviso de Discord (sesión principal).
+
+Lo que sigue es cómo se llegó, paso a paso:
 
 - `01be68be` este registro con los acentos de vuelta; `e84dc8a8` los textos
   públicos dicen «first quarter of 2027» (README, EXCHANGE-INTEGRATION,
@@ -21,7 +37,7 @@ ahora en `nodo-5.5.0`:
 - La batería entera del nodo corre otra vez con `--features
   randomx,quantic-pq` en el `target` propio (registros en
   `C:\tmp\zoka-550-logs\tests-2212.*`), más `zoka-light` y el WASM.
-- Sin publicar todavía. Orden: pruebas → binarios firmados → GitHub y
+- Orden que se siguió: pruebas → binarios firmados → GitHub y
   GitLab → VPS 1 y 2 → pool del VPS 2 → ZSilent 5.5.0 (worktree
   `C:\tmp\zoka-wt\zsilent-550`, rama `release-5.5.0`) → PC → Bitnex
   (worktree `C:\tmp\bitnex-550`, rama `node-550`) → descargas de
