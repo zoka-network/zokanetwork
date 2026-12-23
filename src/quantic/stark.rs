@@ -1650,12 +1650,11 @@ mod revision_final {
     }
 
     /// R1. A heavier branch that forks below the latest checkpoint and stays
-    /// under its height reorganizes the node below the checkpoint. ASERT lets
-    /// a miner with more hashrate than the rest build such a branch (blocks
-    /// dated close together are harder); here the forced difficulty that the
-    /// tests use stands in for that.
+    /// under its height used to reorganize the node below the checkpoint.
+    /// ASERT lets a miner with more hashrate than the rest build such a
+    /// branch (blocks dated close together are harder); here the forced
+    /// difficulty that the tests use stands in for that. It is refused now.
     #[test]
-    #[ignore = "R1: hoy el nodo se reorganiza por debajo del checkpoint"]
     fn a_heavier_branch_below_the_checkpoint_does_not_reorganize_the_node() {
         // On the mainnet's ASERT, 20 blocks dated a second apart carry more
         // work than 24 on schedule: the honest tip with its checkpoint 3
@@ -1694,15 +1693,16 @@ mod revision_final {
         super::super::solve_pow(CHAIN, &mut b3, harder).unwrap();
         let applied = apply_block_with_expected_difficulty(&db, CHAIN, &b3, harder);
 
-        // Today: the node takes it, its tip is block 3 of Mallory's branch,
-        // block 5 (the checkpoint) is no longer canonical, and the history
-        // check sees nothing wrong because the chain is under its height.
+        // Before the fix the node took it: its tip was block 3 of Mallory's
+        // branch, block 5 (the checkpoint) was no longer canonical, and the
+        // history check saw nothing wrong because the chain was under its
+        // height. Now it is refused, unvalidated and unstored.
         let tip = db.get_last_block_hash().unwrap();
         let height = db.get_chain_height().unwrap();
         let history = validate_mainnet_checkpoint_history(&db, CHAIN);
-        // And then: miners extend Mallory's branch up to block 4, and the
-        // template for block 5 contradicts the checkpoint, so every node that
-        // took the branch pauses mining with nothing heavier to go back to.
+        // And then: miners extended Mallory's branch up to block 4, and the
+        // template for block 5 contradicted the checkpoint, so every node that
+        // took the branch paused mining with nothing heavier to go back to.
         let halted = if tip == b3.header.hash {
             let b4 = mine(&db, P, &b3, &alice, vec![], b3.header.timestamp + 1).unwrap();
             apply_block(&db, CHAIN, &b4).unwrap();
@@ -1715,14 +1715,23 @@ mod revision_final {
             "reorganized below the checkpoint at 5: {applied:?}, tip height {height}, \
              history check {history:?}, then block 5: {halted:?}"
         );
+        assert!(
+            matches!(
+                applied,
+                Err(ChainError::ForkBelowCheckpoint { height: 3, checkpoint_height: 5, .. })
+            ),
+            "{applied:?}"
+        );
+        assert!(!db.block_exists(&b3.header.hash).unwrap());
+        history.unwrap();
     }
 
-    /// R2. A lighter side block that forks below the latest checkpoint is
-    /// validated and stored, though no node will ever follow it: at the
-    /// minimum difficulty (12 bits on the mainnet) anyone fills a node's disk
-    /// with them, and each one walks its branch down to the fork.
+    /// R2. A lighter side block that forks below the latest checkpoint used
+    /// to be validated and stored, though no node will ever follow it: at the
+    /// minimum difficulty (12 bits on the mainnet) anyone filled a node's
+    /// disk with them, and each one walked its branch down to the fork. It is
+    /// refused now before validation, and not stored.
     #[test]
-    #[ignore = "R2: hoy se guarda una rama lateral por debajo del checkpoint"]
     fn a_side_block_below_the_checkpoint_is_refused_without_storing_it() {
         let dir = tempfile::tempdir().unwrap();
         let db = RocksDbStorage::new(dir.path()).unwrap();
@@ -1737,6 +1746,23 @@ mod revision_final {
             !stored && !matches!(applied, Err(ChainError::SideBranchNotHeavier { .. })),
             "stored a side block under the checkpoint: {applied:?}"
         );
+        assert!(matches!(applied, Err(ChainError::ForkBelowCheckpoint { .. })), "{applied:?}");
+
+        // Above the checkpoint nothing changes: a lighter side block on the
+        // signed branch is still validated and kept, as before.
+        let side = mine(&db, P, &a[5], &mallory, vec![], a[5].header.timestamp + 1).unwrap();
+        let kept = apply_block(&db, CHAIN, &side);
+        assert!(matches!(kept, Err(ChainError::SideBranchNotHeavier { .. })), "{kept:?}");
+        assert!(db.block_exists(&side.header.hash).unwrap());
+        // And so is a lighter block below a checkpoint the node has not
+        // reached yet (an initial sync): the rule waits for the checkpoint.
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh = RocksDbStorage::new(fresh_dir.path()).unwrap();
+        let early = chain(&fresh, 4, &alice);
+        checkpoint_at(&fresh, &a[4]);
+        let below = mine(&fresh, P, &early[1], &mallory, vec![], early[1].header.timestamp + 1).unwrap();
+        let waiting = apply_block(&fresh, CHAIN, &below);
+        assert!(matches!(waiting, Err(ChainError::SideBranchNotHeavier { .. })), "{waiting:?}");
     }
 
     /// R3. Extending the tip writes the block, its canonical index, its
@@ -1770,10 +1796,10 @@ mod revision_final {
 
     /// R4. A node that held a heavier branch before the checkpoint ruled it
     /// out goes to the signed branch with the next block of it, as it should;
-    /// but when someone sends it the tip of the old branch again, the known
-    /// block is promoted by work alone, without looking at the checkpoint.
+    /// when someone sent it the tip of the old branch again, the known block
+    /// used to be promoted by work alone, without looking at the checkpoint.
+    /// The promotion is refused now.
     #[test]
-    #[ignore = "R4: hoy un bloque ya guardado vuelve a promoverse contra el checkpoint"]
     fn a_known_branch_that_contradicts_the_checkpoint_is_not_promoted_again() {
         let dir = tempfile::tempdir().unwrap();
         let db = RocksDbStorage::new(dir.path()).unwrap();
@@ -1816,5 +1842,10 @@ mod revision_final {
             tip == six.header.hash,
             "back on the branch the checkpoint rules out: {again:?}, history check {history:?}"
         );
+        assert!(
+            matches!(again, Err(ChainError::ForkBelowCheckpoint { height: 7, checkpoint_height: 4, .. })),
+            "{again:?}"
+        );
+        history.unwrap();
     }
 }
