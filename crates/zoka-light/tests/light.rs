@@ -193,3 +193,147 @@ fn the_testnet_ignores_a_genesis() {
     checkpoint.verify_for_declared_chain_on(Some(&"a".repeat(64))).unwrap();
     checkpoint.verify_for_declared_chain_on(None).unwrap();
 }
+
+/// El archivo de autoridad de un ensayo, como lo arma el nodo
+/// (`crates/zoka-light/authority/quantic-mainnet.json`): las claves que
+/// firman desde el bloque 1 y, si viene, una rotación.
+fn authority_file(keys: &[TestKey], threshold: usize, rotation: Option<(u64, &[TestKey], usize)>) -> String {
+    let listed = |keys: &[TestKey]| {
+        keys.iter()
+            .enumerate()
+            .map(|(index, key)| {
+                serde_json::json!({
+                    "label": format!("rehearsal-{index}"),
+                    "ed25519": hex::encode(key.ed25519.verifying_key().as_bytes()),
+                    "mldsa65": hex::encode(key.mldsa.public_key().to_bytes()),
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let rotations = rotation
+        .map(|(from_height, keys, threshold)| {
+            vec![serde_json::json!({ "from_height": from_height, "threshold": threshold, "keys": listed(keys) })]
+        })
+        .unwrap_or_default();
+    serde_json::json!({
+        "schema": "zoka-quantic-checkpoint-authority-v1",
+        "chain_id": MAINNET,
+        "threshold": threshold,
+        "keys": listed(keys),
+        "rotations": rotations,
+        "notes": ["Test keys of a rehearsal, never real ones."],
+    })
+    .to_string()
+}
+
+/// Un ensayo firma con sus propias claves, que la billetera trae en su
+/// archivo de autoridad (la web desde que se armó, como el nodo y el teléfono
+/// con `ZOKA_CHECKPOINT_AUTHORITY_FILE`): valen sobre el bloque 1 del ensayo,
+/// con sus rotaciones, y nada más. Cuenta mientras el génesis de la mainnet no
+/// está compilado, como hoy.
+#[test]
+fn a_rehearsal_checkpoint_holds_over_its_own_authority_file() {
+    use zoka_light::checkpoint::rehearsal_allowed;
+    assert!(rehearsal_allowed(MAINNET));
+    assert!(!rehearsal_allowed(zoka_light::checkpoint::QUANTIC_PQ_TESTNET_CHAIN_ID));
+
+    let keys: Vec<TestKey> = (1..=3).map(TestKey::new).collect();
+    let later: Vec<TestKey> = (7..=9).map(TestKey::new).collect();
+    let file = authority_file(&keys, 2, Some((100, &later, 2)));
+    let (a, b) = ("a".repeat(64), "b".repeat(64));
+    let signed = cosigned(&[(0, &keys[0]), (2, &keys[2])], Some(&a), 40);
+    signed.verify_for_declared_chain_on_rehearsal(&a, &file).unwrap();
+    // El bloque 1 se lee igual en mayúsculas o con espacios alrededor.
+    signed
+        .verify_for_declared_chain_on_rehearsal(&format!(" {} ", a.to_ascii_uppercase()), &file)
+        .unwrap();
+    // Sobre otro bloque 1 no vale, ni firmado como la testnet.
+    assert_eq!(signed.verify_for_declared_chain_on_rehearsal(&b, &file), Err(CheckpointError::BadSignature));
+    let plain = cosigned(&[(0, &keys[0]), (2, &keys[2])], None, 40);
+    assert_eq!(plain.verify_for_declared_chain_on_rehearsal(&a, &file), Err(CheckpointError::BadSignature));
+    // Sin el archivo, la mainnet de hoy no tiene claves.
+    assert!(matches!(
+        signed.verify_for_declared_chain_on(Some(&a)),
+        Err(CheckpointError::NoAuthority(_))
+    ));
+    // Las claves de otro ensayo no lo firman.
+    let others: Vec<TestKey> = (4..=6).map(TestKey::new).collect();
+    assert_eq!(
+        signed.verify_for_declared_chain_on_rehearsal(&a, &authority_file(&others, 2, None)),
+        Err(CheckpointError::BadSignature)
+    );
+    // Una sola firma no alcanza.
+    assert_eq!(
+        cosigned(&[(1, &keys[1])], Some(&a), 40).verify_for_declared_chain_on_rehearsal(&a, &file),
+        Err(CheckpointError::Incomplete { have: 1, need: 2 })
+    );
+    // Desde el bloque 100 firma el conjunto nuevo, y el de antes ya no.
+    cosigned(&[(0, &later[0]), (1, &later[1])], Some(&a), 120)
+        .verify_for_declared_chain_on_rehearsal(&a, &file)
+        .unwrap();
+    assert_eq!(
+        cosigned(&[(0, &keys[0]), (2, &keys[2])], Some(&a), 120).verify_for_declared_chain_on_rehearsal(&a, &file),
+        Err(CheckpointError::BadSignature)
+    );
+    // Un bloque 1 que no es un hash no es ninguno.
+    assert_eq!(
+        signed.verify_for_declared_chain_on_rehearsal("abc", &file),
+        Err(CheckpointError::NoGenesis(MAINNET.into()))
+    );
+    // Un archivo sin claves no deja pasar nada; uno mal escrito o de otra
+    // cadena tampoco, y dice por qué.
+    let empty = serde_json::json!({
+        "schema": "zoka-quantic-checkpoint-authority-v1", "chain_id": MAINNET, "threshold": 2, "keys": [],
+    })
+    .to_string();
+    assert!(matches!(
+        signed.verify_for_declared_chain_on_rehearsal(&a, &empty),
+        Err(CheckpointError::NoAuthority(_))
+    ));
+    for bad in [
+        "not json".to_string(),
+        file.replace(MAINNET, zoka_light::checkpoint::QUANTIC_PQ_TESTNET_CHAIN_ID),
+        authority_file(&keys, 4, None),
+        file.replace("\"notes\"", "\"extra\""),
+    ] {
+        assert!(matches!(
+            signed.verify_for_declared_chain_on_rehearsal(&a, &bad),
+            Err(CheckpointError::BadAuthority(_))
+        ));
+    }
+}
+
+/// Las demás cadenas no toman la autoridad de un ensayo: el checkpoint real de
+/// la testnet verifica igual, con un archivo o con basura en su lugar.
+#[test]
+fn the_testnet_ignores_a_rehearsal_authority() {
+    let checkpoint = SignedCheckpoint::from_json(REAL).unwrap();
+    let keys: Vec<TestKey> = (1..=3).map(TestKey::new).collect();
+    checkpoint
+        .verify_for_declared_chain_on_rehearsal(&"a".repeat(64), &authority_file(&keys, 2, None))
+        .unwrap();
+    checkpoint.verify_for_declared_chain_on_rehearsal("", "not json").unwrap();
+}
+
+/// Deja en `ZOKA_REHEARSAL_FIXTURE_DIR` un ensayo para las pruebas de la
+/// billetera web: `rehearsal-authority.json` (las claves 1 a 3, 2 de 3) y
+/// `checkpoint-rehearsal-40.json`, firmado por la 1 y la 3 sobre el bloque 1
+/// `a1a1…a1`. Claves de prueba, nunca reales. Se corre a mano:
+/// `ZOKA_REHEARSAL_FIXTURE_DIR=… cargo test -p zoka-light --test light -- --ignored`.
+#[test]
+#[ignore]
+fn write_a_rehearsal_fixture() {
+    let dir = std::path::PathBuf::from(std::env::var("ZOKA_REHEARSAL_FIXTURE_DIR").expect("ZOKA_REHEARSAL_FIXTURE_DIR"));
+    let keys: Vec<TestKey> = (1..=3).map(TestKey::new).collect();
+    let genesis = "a1".repeat(32);
+    let file = authority_file(&keys, 2, None);
+    let signed = cosigned(&[(0, &keys[0]), (2, &keys[2])], Some(&genesis), 40);
+    signed.verify_for_declared_chain_on_rehearsal(&genesis, &file).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("rehearsal-authority.json"), format!("{file}\n")).unwrap();
+    std::fs::write(
+        dir.join("checkpoint-rehearsal-40.json"),
+        format!("{}\n", serde_json::to_string(&signed).unwrap()),
+    )
+    .unwrap();
+}

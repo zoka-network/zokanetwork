@@ -384,12 +384,41 @@ impl WebWallet {
         self.confirm_checkpoint_on(json, Some(genesis))
     }
 
+    /// [`WebWallet::confirm_checkpoint_on_genesis`] en un ensayo que firma con
+    /// sus propias claves: `authority` es el texto de su archivo de autoridad
+    /// (el formato de `crates/zoka-light/authority/quantic-mainnet.json`), que
+    /// la página trae desde que se armó, nunca del servidor. Vale solo para la
+    /// mainnet antes de su génesis, como `ZOKA_CHECKPOINT_AUTHORITY_FILE` en el
+    /// nodo y en el teléfono: con el génesis compilado se ignoran `genesis` y
+    /// `authority`.
+    #[wasm_bindgen(js_name = confirmCheckpointOnRehearsal)]
+    pub fn confirm_checkpoint_on_rehearsal(
+        &mut self,
+        json: &str,
+        genesis: &str,
+        authority: &str,
+    ) -> Result<bool, JsError> {
+        self.confirm_verified(json, |checkpoint| {
+            checkpoint.verify_for_declared_chain_on_rehearsal(genesis, authority)
+        })
+    }
+
     fn confirm_checkpoint_on(&mut self, json: &str, genesis: Option<&str>) -> Result<bool, JsError> {
+        self.confirm_verified(json, |checkpoint| checkpoint.verify_for_declared_chain_on(genesis))
+    }
+
+    /// Lo que comparten las tres: la cadena de esta billetera, la firma que
+    /// comprueba `verify` y lo leído contra ese bloque.
+    fn confirm_verified(
+        &mut self,
+        json: &str,
+        verify: impl FnOnce(&SignedCheckpoint) -> Result<(), zoka_light::checkpoint::CheckpointError>,
+    ) -> Result<bool, JsError> {
         let checkpoint = SignedCheckpoint::from_json(json).map_err(js)?;
         if Some(checkpoint.chain_id.as_str()) != chain_id(self.network) {
             return Err(JsError::new("a checkpoint of another chain"));
         }
-        checkpoint.verify_for_declared_chain_on(genesis).map_err(js)?;
+        verify(&checkpoint).map_err(js)?;
         let height = u32::try_from(checkpoint.height).map_err(js)?;
         self.wallet
             .confirm_checkpoint(height, &checkpoint.block_hash)
