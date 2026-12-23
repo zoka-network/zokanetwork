@@ -93,3 +93,23 @@ altura o más abajo:
 
 `SHA256SUMS.txt` lleva la firma Ed25519 + ML-DSA-65 de la clave de releases
 `61c2afa5…63ed5c99`.
+
+## Publicada (23/12)
+
+- **Etiqueta y release.** Etiqueta `v5.5.1` en `02595fdf`, en GitHub y
+  GitLab. En `zoka-network/zokanetwork` quedó como release Latest, y la
+  5.5.0 quedó marcada como reemplazada. La bajé de nuevo: los tres archivos
+  coinciden con `SHA256SUMS.txt` y la firma verifica con la clave
+  `61c2afa5…`.
+- **VPS.** Con `vps-actualizar-binario.ps1`, primero el 1 y después el 2. Los
+  dos volvieron como autoridad siguiendo el checkpoint 30.124. El binario
+  anterior quedó en `/usr/local/bin/zoka-5.5.0`.
+- **Pool del VPS 2.** `/usr/local/bin/zoka-pool` es ahora este mismo binario
+  (`8bc98926…`); el anterior quedó como `zoka-pool.5.5.0`. Volvió en 15 s
+  con sus 1.028 bloques, y XMRig se reconectó solo.
+- **ZSilent 5.5.1.** Publicada con este nodo (MSI `42053484…`) e instalada
+  en la PC. Su nodo volvió a firmar como autoridad: el checkpoint 30.136
+  lleva la firma del firmante 0.
+- **Bitnex.** Pasó a `bin-5.5.1`, el `zoka.exe` sacado del zip firmado.
+- **zoka.network.** Ofrece las descargas 5.5.1.
+- **Discord.** Aviso `release-551` enviado en inglés y en castellano.
