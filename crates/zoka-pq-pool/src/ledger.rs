@@ -377,6 +377,26 @@ pub trait LedgerState {
 }
 
 pub fn check_transfer<S: LedgerState + ?Sized>(state: &S, tx: &Transaction) -> Result<(), Error> {
+    check_transfer_unproved(state, tx)?;
+    tx.verify(
+        state.network(),
+        state
+            .height()
+            .checked_add(1)
+            .ok_or(Error::Ledger("height overflow"))?,
+    )
+}
+
+/// Every rule of [`check_transfer`] but the proof: what depends on the block
+/// a transfer would enter (its anchor still in the window, its nullifiers
+/// unspent, the proof version that block accepts) and the cheap checks of
+/// its fee, shape and network. A mempool runs this when the tip changes: the
+/// proof, verified once when the transfer came in, does not depend on the
+/// tip. [`check_transfer`] runs it first, so the two cannot drift apart.
+pub fn check_transfer_unproved<S: LedgerState + ?Sized>(
+    state: &S,
+    tx: &Transaction,
+) -> Result<(), Error> {
     let s = &tx.statement;
     if s.minted != 0 || s.nullifiers.is_empty() {
         return Err(Error::Ledger("expected a transfer"));
@@ -392,13 +412,20 @@ pub fn check_transfer<S: LedgerState + ?Sized>(state: &S, tx: &Transaction) -> R
     if s.fee != conventional_fee(s.nullifiers.len(), s.commitments.len()) {
         return Err(Error::Ledger("fee"));
     }
-    tx.verify(
-        state.network(),
-        state
-            .height()
-            .checked_add(1)
-            .ok_or(Error::Ledger("height overflow"))?,
-    )
+    // What `Transaction::verify` checks of a transfer before its proof.
+    tx.check_shape()?;
+    let network = state.network();
+    if s.network != network {
+        return Err(Error::Network);
+    }
+    let height = state
+        .height()
+        .checked_add(1)
+        .ok_or(Error::Ledger("height overflow"))?;
+    if !proof_version_allowed(network, height, tx.proof.version) {
+        return Err(Error::Ledger("proof version"));
+    }
+    Ok(())
 }
 
 /// Validation precedes all mutations. Invalid blocks leave state unchanged.
