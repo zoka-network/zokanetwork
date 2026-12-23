@@ -69,8 +69,10 @@ python scripts/mainnet-genesis.py --zoka target\release\zoka.exe --to ZQKEY… -
    ([MAINNET-GENESIS.md](MAINNET-GENESIS.md), pasos 3 y 4).
 2. Nodo de Linux en el Debian 11 de WSL.
 3. Motor del teléfono (`zkapriv/native/build-android.ps1`) y APK de la
-   mainnet firmado con su clave (`-Pzkapriv.network=mainnet`, sin
-   `checkpointGenesis` ni `checkpointAuthority`: ya van compilados).
+   mainnet firmado con su clave: `-Pzkapriv.network=mainnet`, la API y el
+   explorador en https, y `-Pzkapriv.checkpointGenesis=<hash del bloque 1>`
+   (la build lo exige; el motor usa el que trae compilado). Nunca
+   `checkpointAuthority`, que es solo de ensayo.
 4. MSI de ZSilent (`-Pzsilent.network=mainnet`, con el `zoka.exe` nuevo).
 5. Billetera web y ZokaScan de la mainnet.
 
