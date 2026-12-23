@@ -119,7 +119,12 @@ app.
 
 - La billetera web y ZokaScan de la mainnet, con los nombres que eligió el
   usuario. La testnet se muda a los suyos.
-- La mainnet en `NETWORKS` de las alertas por correo.
+- La mainnet en `NETWORKS` de las alertas por correo: en
+  `tools/alerts-worker/wrangler.toml` se suma
+  `{"name":"Zoka Quantic Mainnet","api":"https://api.zoka.network","explorer":"<ZokaScan de la mainnet>"}`
+  y se despliega con `npx wrangler deploy` en la cuenta de Zoka (la que
+  publica zoka.network). La primera revisión llega a los 10 min y no tiene que
+  mandar correo.
 - zoka.network con los enlaces de descarga.
 - El anuncio en Discord, a la hora que diga el usuario.
 
