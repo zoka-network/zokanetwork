@@ -685,13 +685,43 @@ compilaciones: los tiempos son de una máquina cargada.
     - la web, con `confirmCheckpointOnGenesis`;
     - ZKAPriv, con `stark_mobile::verify_checkpoint_on` o la variable
       `ZOKA_CHECKPOINT_GENESIS`.
-  - Falta en ZKAPriv para el ensayo 3 (sobre `mainnet-apps-genesis`):
-    - ningún código Kotlin pone todavía `ZOKA_CHECKPOINT_GENESIS` ni
-      `ZOKA_CHECKPOINT_AUTHORITY_FILE`. Propuesta: propiedades de
-      Gradle para el bloque 1 y el archivo de la autoridad de ensayo
-      (como asset), con `Os.setenv` antes de la primera llamada al
-      motor. Una build de mainnet sin génesis no debería armarse, igual
-      que la web sin `VITE_ZOKA_CHECKPOINT_GENESIS`;
+  - **Hecho en rama el 23/12:** ZKAPriv, `mainnet-apps-ensayo` (desde
+    `mainnet-apps-genesis` 3565ce9; en GitHub y GitLab, sin publicar):
+    - `022531d`:
+      - la build de mainnet pide `-Pzkapriv.checkpointGenesis=<64 hex>`
+        y sin él no se arma, igual que la web;
+      - `-Pzkapriv.checkpointAuthority=<archivo>` lleva el archivo de
+        autoridad de un ensayo. Se revisa al armar como lo lee el nodo:
+        esquema, `chain_id`, campos, largo de las claves, umbral y
+        rotaciones;
+      - el archivo va solo en el armado debug: con él, cualquier tarea
+        release o staging falla, así que un APK firmado nunca cree en
+        claves de ensayo;
+      - `CheckpointTrust`, llamado primero en
+        `Application.attachBaseContext`, pone `ZOKA_CHECKPOINT_GENESIS` y
+        `ZOKA_CHECKPOINT_AUTHORITY_FILE` con `Os.setenv`, y copia el
+        archivo a `noBackupFilesDir` comprobando su SHA-256;
+      - con el génesis compilado, el motor ignora las dos variables. La
+        testnet no cambia;
+      - `scripts/clave-apk-mainnet.ps1 -Compilar` pide `-Genesis`;
+    - `c9c5bd8`: `ViewKeyScopeTest` tenía fijos los prefijos de la
+      testnet y fallaba en una corrida de mainnet. Solo cambia la
+      prueba;
+    - pruebas JVM debug en las dos configuraciones: core 5, security 5,
+      network 68 (5 nuevas) y ui 42, todas aprobadas. Gradle rechaza los
+      casos malos: testnet con génesis, mainnet sin génesis, autoridad
+      de otra cadena o con una clave corta, y release con autoridad;
+    - el APK debug de mainnet con una autoridad de prueba (claves
+      inventadas) lleva el archivo con el mismo hash y los `.so` de
+      `native/jniLibs`. Está en `C:\tmp\zoka-wt\fase5-apks` y no se
+      instaló: el teléfono no estaba conectado.
+  - Falta para el ensayo 3:
+    - **la billetera web no puede recibir las claves del ensayo**: el WASM
+      (`zoka-light`, `Authority::for_chain`) solo conoce el
+      `quantic-mainnet.json` compilado, hoy vacío, y en el navegador no
+      hay variables de entorno. Hacen falta un WASM armado con el archivo
+      del ensayo en su lugar o una función que reciba la autoridad. Hay
+      que decidir cuál;
     - semillas: el motor toma las de la mainnet de
       `docs/quantic-pq-mainnet-network.v1.json`, compilado adentro, que
       hoy no tiene ninguna (`pre-genesis`). Para leer por P2P en el
@@ -699,8 +729,8 @@ compilaciones: los tiempos son de una máquina cargada.
       ellas queda solo el camino HTTPS (`-Pzkapriv.api`);
     - API y explorador del ensayo para `-Pzkapriv.api` y
       `-Pzkapriv.explorer`;
-    - probar el APK en el teléfono de 32 bits y unir a `main` cuando se
-      publique la fase 5.
+    - probar el APK en el teléfono de 32 bits (lleva los dos ABIs) y unir
+      a `main` cuando se publique la fase 5.
 - [ ] Apps de ensayo con las claves públicas de ensayo. Las finales llevan
       las claves de la ceremonia y el génesis definitivo. El APK se prueba en el teléfono de
       32 bits.
