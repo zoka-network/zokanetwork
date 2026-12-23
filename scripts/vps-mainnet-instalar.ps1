@@ -22,10 +22,20 @@
 #         dia L: el VPS 1 importa el bloque 1 y enciende; el VPS 2 lo baja de el.
 #   -Paso estado    solo lee.
 #
+# Ensayo 3 (fase 5), en un servicio aparte (zoka-mainnet-ensayo) con claves
+# descartables; zoka-mainnet y su clave real no se tocan:
+#   -Paso ensayo-clave      la clave de ensayo de cada VPS; deja las entradas
+#                           publicas en scripts\autoridad-ensayo-publicas.json
+#   -Paso ensayo-encender   -AuthorityFile <autoridad.json> -Manifest <manifiesto>
+#                           -Opening <hora Unix> -Genesis <genesis-block.json>
+#   -Paso ensayo-tesoreria  -Treasury <archivo .json>   (solo el VPS 1)
+#   -Paso ensayo-apagar     apaga, borra el servicio y la clave de ensayo
+#
 #   powershell -ExecutionPolicy Bypass -File .\scripts\vps-mainnet-instalar.ps1 -Paso preparar -Binary <zoka de Linux>
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('preparar', 'clave', 'respaldo', 'tesoreria', 'tunel', 'encender', 'estado')]
+    [ValidateSet('preparar', 'clave', 'respaldo', 'tesoreria', 'tunel', 'encender', 'estado',
+        'ensayo-clave', 'ensayo-encender', 'ensayo-tesoreria', 'ensayo-apagar')]
     [string]$Paso,
     [string]$Binary = '',
     [string]$Genesis = '',
@@ -33,6 +43,9 @@ param(
     [string]$TunnelCredentials = '',
     [string]$TunnelId = '',
     [string]$ApiHostname = '',
+    [string]$AuthorityFile = '',
+    [string]$Manifest = '',
+    [string]$Opening = '',
     [string]$Destino = '',
     [string]$DestinoClave = '',
     [string]$LabelPrefix = 'zoka-',
@@ -191,6 +204,51 @@ switch ($Paso) {
             Write-Output "== $($t.ip)"
             Send-Kit $t.ip
             Invoke-Remote $t.ip "bash $remoteDir/mainnet-vps.sh estado" | Write-Output
+        }
+    }
+    'ensayo-clave' {
+        $entries = @()
+        foreach ($t in $targets) {
+            Write-Output "== $($t.ip)"
+            Send-Kit $t.ip
+            $out = Invoke-Remote $t.ip "bash $remoteDir/mainnet-vps.sh ensayo-clave ensayo-$($t.name)"
+            $out | Where-Object { $_ -like 'ESTADO=*' } | Write-Output
+            $json = Get-Value $out 'ENTRADA'
+            if (-not $json) { throw "no llego la entrada publica de ensayo de $($t.ip)" }
+            $entries += ($json | ConvertFrom-Json)
+        }
+        $outFile = Join-Path $here 'autoridad-ensayo-publicas.json'
+        ConvertTo-Json -InputObject $entries -Depth 3 | Set-Content -Path $outFile -Encoding ascii
+        Write-Output "Listo. Entradas publicas de ensayo en $outFile (claves descartables)."
+    }
+    'ensayo-encender' {
+        if (-not $AuthorityFile -or -not $Manifest -or -not $Opening -or -not $Genesis) {
+            throw 'faltan -AuthorityFile, -Manifest, -Opening y -Genesis'
+        }
+        if ($Opening -notmatch '^[0-9]{10}$') { throw '-Opening es una hora Unix en segundos' }
+        $g = (Resolve-Path $Genesis).Path
+        Write-Output "Bloque 1 del ensayo: SHA-256 $((Get-FileHash -Algorithm SHA256 $g).Hash.ToLower())"
+        foreach ($t in $targets) {
+            Write-Output "== $($t.ip) ($($t.rol))"
+            Send-Kit $t.ip
+            Send-File $t.ip (Resolve-Path $AuthorityFile).Path "$remoteDir/ensayo-autoridad.json"
+            Send-File $t.ip (Resolve-Path $Manifest).Path "$remoteDir/ensayo-manifiesto.json"
+            Send-File $t.ip $g "$remoteDir/ensayo-genesis-block.json"
+            Invoke-Remote $t.ip "bash $remoteDir/mainnet-vps.sh ensayo-encender $remoteDir/ensayo-autoridad.json $remoteDir/ensayo-manifiesto.json $Opening $remoteDir/ensayo-genesis-block.json" | Write-Output
+        }
+    }
+    'ensayo-tesoreria' {
+        if (-not $Treasury) { throw 'falta -Treasury' }
+        $t = $targets[0]
+        Send-Kit $t.ip
+        Send-File $t.ip (Resolve-Path $Treasury).Path "$remoteDir/ensayo-treasury.json"
+        Invoke-Remote $t.ip "bash $remoteDir/mainnet-vps.sh ensayo-tesoreria $remoteDir/ensayo-treasury.json" | Write-Output
+    }
+    'ensayo-apagar' {
+        foreach ($t in $targets) {
+            Write-Output "== $($t.ip)"
+            Send-Kit $t.ip
+            Invoke-Remote $t.ip "bash $remoteDir/mainnet-vps.sh ensayo-apagar" | Write-Output
         }
     }
 }
