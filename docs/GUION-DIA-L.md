@@ -108,6 +108,13 @@ Después se instala el MSI nuevo y se abre. En el panel del nodo tiene que
 decir que esta PC firma los checkpoints. Con la autoridad, el modo Tor queda
 bloqueado.
 
+La primera vez que corre un `zoka.exe` nuevo, Windows puede abrir la
+«Alerta de seguridad de Windows» del firewall. La decide el usuario, y no hace
+falta permitir nada: el nodo sale por los relays. En el ensayo 3 esa ventana
+quedó abierta sin responder y se comía los clics en esa zona de la pantalla:
+si un botón «no responde», hay que buscarla antes de pensar en un error de la
+app.
+
 ### T0 + 3 h 15: sitios y avisos (yo)
 
 - La billetera web y ZokaScan de la mainnet, con los nombres que eligió el
