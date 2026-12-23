@@ -4,6 +4,26 @@ Registro vivo para que otro agente (Codex, Claude) siga donde quedó este. Cada
 paso se marca al terminarlo, con su commit; lo que queda a medias dice en qué
 punto exacto está. Lo histórico está en [HOJA-DE-RUTA-CLAUDE.md](../HOJA-DE-RUTA-CLAUDE.md).
 
+## Hecho el 22-23/12/2026: los `.so` de ZKAPriv sobre la 5.5.0 y la build de mainnet (ramas)
+
+Solo ramas, nada publicado ni unido a `main`. El detalle está en la fase 5
+de [HOJA-MAINNET.md](HOJA-MAINNET.md).
+
+- `checkpoint-genesis-app` `25078e7`: los `.so` de armeabi-v7a y arm64-v8a
+  recompilados sobre la 5.5.0 (`native/build-android.ps1` con prioridad
+  BelowNormal: 5 h con XMRig minando; la segunda rama, ya sin XMRig,
+  1 h 40 min). En GitHub y GitLab.
+- `mainnet-apps-genesis` `3565ce9` (desde `mainnet-apps`): une
+  `checkpoint-genesis-app` (`c73330d`, `d581f1a`) y lleva los `.so` del
+  motor unido. En GitHub y GitLab. Worktree
+  `C:\tmp\zoka-wt\fase5-zkapriv-so\zkapriv`, anidado en el del nodo de esta
+  rama (`fase5-zkapriv-so`, fuentes iguales a la v5.5.0).
+- `gradlew test` y APK debug (testnet; en la rama de mainnet también la de
+  mainnet) armados en las dos; los APK, en `C:\tmp\zoka-wt\fase5-apks`, sin
+  instalar.
+- Sigue: lo que falta para el ensayo 3 en la fase 5 de la hoja (el génesis,
+  la autoridad y las semillas del ensayo en la app).
+
 ## Hecho el 22/12/2026: el génesis de los checkpoints en ZKAPriv y la web (ramas)
 
 Con la autorización del 18/12 («Hacerlo ya, publicar con la fase 5»): solo

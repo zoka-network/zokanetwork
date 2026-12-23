@@ -623,10 +623,49 @@ compilaciones: los tiempos son de una máquina cargada.
         - 7 pruebas del motor en la PC: un checkpoint real de la testnet v3
           (el 29.505) verifica igual que antes; uno de la mainnet firmado
           sobre el génesis A no vale sobre el B, ni sin génesis;
-        - falta recompilar los `.so` (armeabi-v7a y arm64-v8a: los de la
-          rama son de la 5.3.1) y unir con `mainnet-apps`, que tiene la
-          build de mainnet (choca en `app/build.gradle.kts`,
-          `native/Cargo.lock`, `Dashboard.kt` y `Send.kt`).
+        - `25078e7` (22/12 noche): los `.so` de los dos ABIs recompilados
+          sobre la 5.5.0 con `native/build-android.ps1`, en el `target`
+          propio del worktree. armeabi-v7a `02a13dce…` y arm64-v8a
+          `777f20d0…` (antes `ece8669b…` y `3cd87174…`, de la 5.3.1).
+          Los dos traen el camino nuevo (`ZOKA_CHECKPOINT_GENESIS`) y los
+          símbolos JNI de siempre;
+        - pruebas JVM (`gradlew test`): debug y release de core 5,
+          security 5, network 58 y ui 42, todas aprobadas. Fallan las
+          de `FreshBalanceRevalidationTest` en release y staging: el
+          `ZokaRepository` viejo llama a `Log.e`, que no está simulado
+          en la JVM. Es Kotlin de antes, igual que en la 4.2.3: esta
+          rama solo toca `native/`. APK debug de testnet armado.
+      - ZKAPriv, `mainnet-apps-genesis` (desde `mainnet-apps` 82ec4c3,
+        la build de mainnet sobre la 4.1.1):
+        - `c73330d`: une `checkpoint-genesis-app`. Conflictos
+          resueltos conservando las dos:
+          - `app/build.gradle.kts`: la versión 4.2.3 (28), con el id,
+            los nombres y la clave propia de la mainnet;
+          - `native/Cargo.lock`: `zoka` 5.5.0;
+          - `Dashboard.kt`: las fases de sincronización de la 4.2.x,
+            con «Quantic Mainnet · Connected» en la mainnet;
+          - `Send.kt`: la confirmación de la 4.2.3 (el PIN debajo de la
+            huella y el bloqueo que no borra el pago), con el símbolo de
+            la red en sus dos textos.
+          `native/src/stark.rs` se unió solo: `normalize_phrase`,
+          `zoka_id_input` y `keep_published` de `mainnet-apps`, y el
+          checkpoint sobre el génesis;
+        - `d581f1a`: vuelve a unir `checkpoint-genesis-app` para traer
+          `25078e7`;
+        - `3565ce9`: los `.so` del motor unido, que no son los de
+          `checkpoint-genesis-app`: armeabi-v7a `0eeae9fb…` y arm64-v8a
+          `5dbd28ef…`. **Ojo:** volver a correr `build-android.ps1`
+          después del merge no pisó los `.so` que había traído git; se
+          copiaron a mano desde `native\target\<triple>\release` y se
+          controlaron los hashes;
+        - pruebas JVM: debug y release de core 5, security 5, network 63
+          y ui 42, aprobadas; la misma de `FreshBalanceRevalidationTest`
+          falla una vez en staging. APK debug de testnet y de mainnet
+          (`com.zoka.zkapriv.mainnet.benchmark`, «ZKAPriv Debug»,
+          armado con `-Pzkapriv.api=https://api.zoka.network` y un
+          explorador provisorio) armados.
+      - Los APK de prueba están en `C:\tmp\zoka-wt\fase5-apks`. No se
+        instalaron.
       - Billetera web, `checkpoint-genesis-web` (desde `main` e36ab13):
         - `0e985e5`: une `fase3-direcciones` (la build de mainnet de
           `mainnet-apps` y los vectores del lanzamiento). El pool y el
@@ -646,6 +685,22 @@ compilaciones: los tiempos son de una máquina cargada.
     - la web, con `confirmCheckpointOnGenesis`;
     - ZKAPriv, con `stark_mobile::verify_checkpoint_on` o la variable
       `ZOKA_CHECKPOINT_GENESIS`.
+  - Falta en ZKAPriv para el ensayo 3 (sobre `mainnet-apps-genesis`):
+    - ningún código Kotlin pone todavía `ZOKA_CHECKPOINT_GENESIS` ni
+      `ZOKA_CHECKPOINT_AUTHORITY_FILE`. Propuesta: propiedades de
+      Gradle para el bloque 1 y el archivo de la autoridad de ensayo
+      (como asset), con `Os.setenv` antes de la primera llamada al
+      motor. Una build de mainnet sin génesis no debería armarse, igual
+      que la web sin `VITE_ZOKA_CHECKPOINT_GENESIS`;
+    - semillas: el motor toma las de la mainnet de
+      `docs/quantic-pq-mainnet-network.v1.json`, compilado adentro, que
+      hoy no tiene ninguna (`pre-genesis`). Para leer por P2P en el
+      ensayo hace falta un motor con las semillas del ensayo; sin
+      ellas queda solo el camino HTTPS (`-Pzkapriv.api`);
+    - API y explorador del ensayo para `-Pzkapriv.api` y
+      `-Pzkapriv.explorer`;
+    - probar el APK en el teléfono de 32 bits y unir a `main` cuando se
+      publique la fase 5.
 - [ ] Apps de ensayo con las claves públicas de ensayo. Las finales llevan
       las claves de la ceremonia y el génesis definitivo. El APK se prueba en el teléfono de
       32 bits.
