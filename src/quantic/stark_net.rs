@@ -1944,4 +1944,57 @@ mod tests {
         let bodiless = with_state(&node, head).await.unwrap();
         assert_eq!((bodiless.height, bodiless.hash), (2, second.header.hash));
     }
+
+    /// A peer whose chain leaves this node's at or below a checkpoint that is
+    /// canonical here (docs/REVISION-FINAL-MAINNET.md, R1 and R2): a pull
+    /// fetches none of its blocks, without failing, so the cycle goes on to
+    /// push; and a block of that branch submitted to this node is refused,
+    /// not counted as imported, and not stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_below_our_checkpoint_sends_nothing_we_keep() {
+        let (key, keys) = authority();
+        let (mut local, _local_dir) = state();
+        local.authority = Some(keys);
+        let (remote, _remote_dir) = state();
+        let genesis = mine_on(&local, Profile::REGTEST.genesis_parent(), vec![], 1_700_000_000).await;
+        let shared = genesis.clone();
+        assert!(with_state(&remote, move |state| import_block_locked(state, &shared))
+            .await
+            .unwrap());
+        let second = mine_on(&local, genesis.clone(), vec![], 1_700_000_120).await;
+        let third = mine_on(&local, second.clone(), vec![], 1_700_000_240).await;
+        let checkpoint = SignedCheckpoint::sign_hybrid(&key, CHAIN, 2, &second.header.hash);
+        with_state(&local, move |state| state.accept_checkpoint(&checkpoint))
+            .await
+            .unwrap();
+        // The peer's own branch from block 1: longer, and heavier.
+        let theirs = mine_on(&remote, genesis, vec![], 1_700_000_121).await;
+        let theirs_third = mine_on(&remote, theirs.clone(), vec![], 1_700_000_241).await;
+        mine_on(&remote, theirs_third, vec![], 1_700_000_361).await;
+
+        let server = serve(
+            remote.clone(),
+            ServerIdentity::from_seed(&[81; 32]).unwrap(),
+            presets::Minimal,
+        )
+        .await
+        .unwrap();
+        let mut client = Client::connect(&localhost(&server), presets::Minimal)
+            .await
+            .unwrap();
+        assert_eq!(client.head().await.unwrap().height, 4);
+        assert_eq!(client.pull(&local).await.unwrap(), 0);
+        assert!(!local.storage.block_exists(&theirs.header.hash).unwrap());
+        assert_eq!(local.storage.get_last_block_hash().unwrap(), third.header.hash);
+
+        // What `SUBMIT_BLOCK` runs for a block a peer pushes.
+        let pushed = theirs.clone();
+        let refused = with_state(&local, move |state| import_block_locked(state, &pushed))
+            .await
+            .unwrap_err();
+        assert!(refused.contains("checkpoint"), "{refused}");
+        assert!(!local.storage.block_exists(&theirs.header.hash).unwrap());
+        client.close().await;
+        server.close().await;
+    }
 }
