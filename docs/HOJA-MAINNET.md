@@ -716,12 +716,42 @@ compilaciones: los tiempos son de una máquina cargada.
       `native/jniLibs`. Está en `C:\tmp\zoka-wt\fase5-apks` y no se
       instaló: el teléfono no estaba conectado.
   - Falta para el ensayo 3:
-    - **la billetera web no puede recibir las claves del ensayo**: el WASM
-      (`zoka-light`, `Authority::for_chain`) solo conoce el
-      `quantic-mainnet.json` compilado, hoy vacío, y en el navegador no
-      hay variables de entorno. Hacen falta un WASM armado con el archivo
-      del ensayo en su lugar o una función que reciba la autoridad. Hay
-      que decidir cuál;
+    - ~~la billetera web no podía recibir las claves del ensayo~~:
+      **hecho en ramas el 23/12** (en GitHub y GitLab, sin publicar ni
+      unir a `main`), con la función nueva que eligió el usuario:
+      - nodo, `wasm-autoridad-ensayo` (desde `main` bead85a9), `87e3a046`:
+        - `zoka-light`: `verify_for_declared_chain_on_rehearsal(génesis,
+          archivo)` verifica con la autoridad del archivo del ensayo, sobre
+          su bloque 1. Vale solo para la mainnet mientras su génesis no
+          está compilado (`rehearsal_allowed`, como `authority_env_allowed`
+          en el nodo); después, y en las otras cadenas, es lo de siempre;
+        - un archivo mal escrito da `CheckpointError::BadAuthority` con el
+          motivo;
+        - el WASM suma `confirmCheckpointOnRehearsal(json, génesis,
+          autoridad)`;
+        - pruebas: `zoka-light` 2 + 7 (1 a pedido) y las 8 del WASM. Entre
+          ellas, una rotación, otro bloque 1, otras claves, una sola firma,
+          archivos malos, y la testnet igual con basura en lugar del
+          archivo. `cargo check --tests --features quantic-pq` del nodo
+          entero, sin errores;
+        - una prueba a pedido (`write_a_rehearsal_fixture`) escribe un
+          ensayo firmado con claves de prueba para la web;
+      - billetera web, `checkpoint-autoridad-web` (desde
+        `checkpoint-genesis-web` 975e3a6):
+        - `cbfbfea`: el WASM de `87e3a046`;
+        - `8d6c522`: el armado lee `ZOKA_CHECKPOINT_AUTHORITY_FILE`, la
+          misma variable del nodo y del teléfono, y la revisa como el
+          nodo. Solo la acepta un armado de mainnet; el de testnet se
+          frena. Sin prefijo `VITE_`, así la ruta nunca llega a la
+          página;
+        - con el archivo, cada checkpoint pasa por
+          `confirmCheckpointOnRehearsal`; sin él, como antes;
+        - vitest: 57 aprobadas (3 nuevas), 1 salteada como antes. El WASM
+          real confirma el checkpoint del ensayo y rechaza los cambiados;
+          el núcleo de la billetera lo confirma durante una
+          sincronización;
+        - armados: los malos se frenan con el motivo. Con el archivo, las
+          claves quedan solo en el worker de la billetera;
     - semillas: el motor toma las de la mainnet de
       `docs/quantic-pq-mainnet-network.v1.json`, compilado adentro, que
       hoy no tiene ninguna (`pre-genesis`). Para leer por P2P en el
