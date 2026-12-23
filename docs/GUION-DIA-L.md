@@ -1,0 +1,178 @@
+# Guion del día L
+
+Escrito el 23/12/2026, durante el ensayo 3. Junta en un solo orden lo que
+está repartido en [MAINNET-GENESIS.md](MAINNET-GENESIS.md) (el génesis),
+[MAINNET-VPS.md](MAINNET-VPS.md) (los servidores) y
+[GUIA-DEL-DUENO-MAINNET.md](GUIA-DEL-DUENO-MAINNET.md) (lo que hace el
+usuario). Los comandos con todos sus detalles están en esos documentos; acá
+va el orden, quién hace cada paso y cuánto tarda, medido en el ensayo 3.
+
+**T0** es la hora a la que se empieza a minar el bloque 1. **TA** es la hora
+de apertura anunciada.
+
+## Lo que tiene que estar listo antes
+
+- La ceremonia hecha:
+  - las tres partes públicas de la autoridad en
+    `crates/zoka-light/authority/quantic-mainnet.json`
+    (`scripts/mainnet-ceremonia.py autoridad … --escribir`);
+  - las semillas en el manifiesto (ya están desde el 23/12);
+  - el archivo de la tesorería (`scripts/mainnet-ceremonia.py tesoreria`);
+  - la dirección completa `ZQKEY…` de Desarrollo en un archivo.
+- El código congelado (T−7) y probado contra el ensayo 3: binarios, MSI de
+  ZSilent y APK de ZKAPriv.
+- **El ensayo 3 apagado y limpio** (ver al final): si queda algo, choca con
+  la mainnet real.
+- El usuario eligió TA y aprobó el anuncio.
+
+## Cuánto tarda cada cosa (medido en la PC, 4 núcleos)
+
+| Paso | Tiempo |
+| --- | --- |
+| Minar el bloque 1 a 16 bits, con la CPU libre | 6 s a 5 min (es suerte) |
+| Minar el bloque 1 con XMRig compitiendo | 30 min (ensayo 3) |
+| Nodo de Windows (`cargo build --release`) | 5 a 15 min sola; 23 min con otras compilaciones |
+| Nodo de Linux (Debian 11 en WSL) | unos 15 min |
+| Motor del teléfono, `.so` de 32 y 64 bits | medido el 23/12: ver la nota abajo |
+| APK de ZKAPriv | unos 4 min |
+| MSI de ZSilent con sus pruebas | 6,5 min |
+| Billetera web y ZokaScan | unos 5 min |
+
+Todo lo que se compila lleva el hash del bloque 1 adentro: el nodo, el motor
+del teléfono y el WASM de la billetera web lo leen de `zoka-light`. Por eso
+**nada se puede compilar antes de minar el bloque 1**, y entre T0 y TA tiene
+que haber al menos **4 horas**.
+
+## El orden
+
+### T0 − 30 min: liberar la PC (yo)
+
+- Pausar XMRig y la minería de ZSilent Testnet. ZSilent Testnet puede quedar
+  abierta: la testnet sigue firmando con los dos VPS (2 de 3).
+- Nada más compilando ni ningún ensayo corriendo.
+
+### T0: el bloque 1 (yo)
+
+```text
+python scripts/mainnet-genesis.py --zoka target\release\zoka.exe --to ZQKEY… --opening "AAAA-MM-DD HH:MM"
+```
+
+- La apertura va en UTC y es TA.
+- El script mina el bloque 1, fija el hash y la apertura, y pasa el
+  manifiesto a `active`.
+- Se niega si falta algo (autoridad, semillas, o la apertura ya pasó o está
+  a más de 30 días).
+
+### T0 + 10 min: compilar y probar (yo)
+
+1. Nodo de Windows y pruebas del génesis
+   ([MAINNET-GENESIS.md](MAINNET-GENESIS.md), pasos 3 y 4).
+2. Nodo de Linux en el Debian 11 de WSL.
+3. Motor del teléfono (`zkapriv/native/build-android.ps1`) y APK de la
+   mainnet firmado con su clave: `-Pzkapriv.network=mainnet`, la API y el
+   explorador en https, y `-Pzkapriv.checkpointGenesis=<hash del bloque 1>`
+   (la build lo exige; el motor usa el que trae compilado). Nunca
+   `checkpointAuthority`, que es solo de ensayo.
+4. MSI de ZSilent (`-Pzsilent.network=mainnet`, con el `zoka.exe` nuevo).
+5. Billetera web y ZokaScan de la mainnet.
+
+Cada binario se prueba con su suma contra el ensayo de importación del
+bloque 1 en una base nueva. El MSI y el APK se instalan en la PC y en el
+teléfono y se abren antes de publicar.
+
+### T0 + 2 h: firmar y publicar (yo, con el OK del usuario)
+
+- `zoka release sign` con la ruta completa de Windows.
+- Commit con el hash, etiqueta y push a GitHub y GitLab.
+- Las releases como borrador, y después se publican aparte.
+
+### T0 + 2 h 30: servidores (yo)
+
+En el orden de [MAINNET-VPS.md](MAINNET-VPS.md), sección 8:
+
+1. `preparar -Binary <zoka de Linux nuevo>` en los dos VPS.
+2. `encender -Genesis genesis-block.json`: primero el VPS 1, después el VPS 2.
+3. `tesoreria` en el VPS 1, con el archivo de la ceremonia.
+4. El túnel de api.zoka.network ya está; se comprueba que responda la
+   mainnet real.
+
+### T0 + 3 h: la tercera autoridad en la PC (el usuario)
+
+ZSilent Mainnet busca la clave de la PC solo si se lo dice una variable:
+
+```text
+setx ZSILENT_CHECKPOINT_AUTHORITY_DIR C:\zoka-autoridad-mainnet
+```
+
+Después se instala el MSI nuevo y se abre. En el panel del nodo tiene que
+decir que esta PC firma los checkpoints. Con la autoridad, el modo Tor queda
+bloqueado.
+
+La primera vez que corre un `zoka.exe` nuevo, Windows puede abrir la
+«Alerta de seguridad de Windows» del firewall. La decide el usuario, y no hace
+falta permitir nada: el nodo sale por los relays. En el ensayo 3 esa ventana
+quedó abierta sin responder y se comía los clics en esa zona de la pantalla:
+si un botón «no responde», hay que buscarla antes de pensar en un error de la
+app.
+
+### T0 + 3 h 15: sitios y avisos (yo)
+
+- La billetera web y ZokaScan de la mainnet, con los nombres que eligió el
+  usuario. La testnet se muda a los suyos.
+- La mainnet en `NETWORKS` de las alertas por correo: en
+  `tools/alerts-worker/wrangler.toml` se suma
+  `{"name":"Zoka Quantic Mainnet","api":"https://api.zoka.network","explorer":"<ZokaScan de la mainnet>"}`
+  y se despliega con `npx wrangler deploy` en la cuenta de Zoka (la que
+  publica zoka.network). La primera revisión llega a los 10 min y no tiene que
+  mandar correo.
+- zoka.network con los enlaces de descarga.
+- El anuncio en Discord, a la hora que diga el usuario.
+
+### TA − 30 min
+
+Los nodos dejan de responder «mining paused» y arman el bloque 2 fechado en
+TA. XMRig y ZSilent ya pueden minar.
+
+### TA: la red abre
+
+- El bloque 2 sale fechado justo en TA (así salió en el ensayo 3).
+- Desde ahí, la dificultad cuenta desde el bloque 2.
+
+### TA + 1 h: controles (yo)
+
+- Bloques cada unos 120 s.
+- `GET /checkpoint` con 2 de 3, un par de bloques debajo de la punta.
+- Pares externos en `GET /peers`.
+- ZokaScan al día; un primer pago entre billeteras.
+- Las alertas en silencio.
+
+### Desde TA: el reparto del premine (el usuario)
+
+Desde la billetera Desarrollo, tres pagos, de a uno, esperando que se
+confirme cada uno (el vuelto paga el siguiente):
+
+- 1.500.000 a Liquidez;
+- 1.000.000 a Comunidad;
+- 500.000 a Operaciones.
+
+Mientras un pago no se mina, el saldo dice «In a payment not yet mined» y lo
+gastable puede marcar 0: es el vuelto en camino, no una pérdida.
+
+### TA + 24 h
+
+- La dificultad estable.
+- La página Tesorería con los tres movimientos y el circulante.
+
+## Apagar el ensayo 3 (antes del día L)
+
+- En los VPS: `-Paso ensayo-apagar` en los dos. La carpeta de la base
+  (`/var/lib/zoka-mainnet-ensayo`) la borra el usuario a mano.
+- En la PC:
+  - cerrar el nodo y el XMRig del ensayo;
+  - desinstalar ZSilent Mainnet de ensayo. Comparte el código de
+    actualización con la real: si queda instalada con la misma versión, el
+    MSI del día L no la reemplaza;
+  - borrar `C:\tmp\zoka-ensayo3` (billeteras y claves descartables).
+- En el teléfono: desinstalar la app de ensayo
+  (`com.zoka.zkapriv.mainnet.benchmark`). Nunca las otras.
+- El CNAME api.zoka.network queda: el día L sirve la mainnet real.

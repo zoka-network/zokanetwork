@@ -1241,6 +1241,15 @@ fn human(action: &str, reply: &Value) -> String {
                 reply["height"],
                 ticker = reply["ticker"].as_str().unwrap_or("ZKA"),
             );
+            // A payment still in the mempool holds its notes, change
+            // included: without this line a wallet that just paid reads 0.
+            if let Some(reserved) = reply["reserved_atoms"].as_u64().filter(|atoms| *atoms > 0) {
+                text.push_str(&format!(
+                    "\nIn a payment not yet mined: {} {ticker} (the change comes back when it is)",
+                    format_zka_amount(reserved),
+                    ticker = reply["ticker"].as_str().unwrap_or("ZKA"),
+                ));
+            }
             if let Some(reason) = reply["sync_error"].as_str() {
                 text.push_str(&format!("\nThe wallet may be behind: {reason}"));
             }
@@ -1296,6 +1305,19 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Rehearsal 3 (23/12): right after paying, the CLI said "Spendable: 0"
+    /// and nothing else. The notes held by the unmined payment get a line.
+    #[test]
+    fn the_balance_text_names_what_an_unmined_payment_holds() {
+        let paying = json!({"spendable": "0", "immature": "0", "height": 13,
+            "ticker": "ZOKA", "reserved_atoms": 2_500_000_000u64});
+        let text = human("balance", &paying);
+        assert!(text.contains("In a payment not yet mined: 2500 ZOKA"), "{text}");
+        let idle = json!({"spendable": "2500", "immature": "0", "height": 13,
+            "ticker": "ZOKA", "reserved_atoms": 0});
+        assert!(!human("balance", &idle).contains("not yet mined"));
     }
 
     /// The launch vectors (`docs/MAINNET-VECTORES.md`) from the phrase, as

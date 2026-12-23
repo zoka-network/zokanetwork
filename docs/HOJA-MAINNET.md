@@ -761,9 +761,20 @@ compilaciones: los tiempos son de una máquina cargada.
       `-Pzkapriv.explorer`;
     - probar el APK en el teléfono de 32 bits (lleva los dos ABIs) y unir
       a `main` cuando se publique la fase 5.
-- [ ] Apps de ensayo con las claves públicas de ensayo. Las finales llevan
-      las claves de la ceremonia y el génesis definitivo. El APK se prueba en el teléfono de
-      32 bits.
+    - 23/12: motor armeabi-v7a compilado con las semillas del ensayo
+      (73,7 min con la PC ocupada) y APK de ensayo probado en el teléfono:
+      billetera nueva, la misma dirección que da la CLI con esa frase,
+      200 ZOKA cobrados de la web y 50 pagados a ZSilent (prueba de 5,9 s
+      según la app). Leyó por HTTPS de api.zoka.network, con 0 pares: el
+      camino P2P no se ejercitó. Tres textos corregidos después (zkapriv
+      `baa4c54`): la tarjeta decía «QUANTIC TESTNET», «Reads from»
+      mostraba el explorador y el ícono del saldo se leía «ZKA».
+- [x] Apps de ensayo con las claves públicas de ensayo (23/12). Las finales
+      llevan las claves de la ceremonia y el génesis definitivo.
+  - ZSilent Mainnet (MSI `mainnet-apps-550`) y ZKAPriv Mainnet (APK de
+    prueba) contra el ensayo 3, con pagos ZSilent → web → teléfono →
+    ZSilent; los tres cobraron con su memo y el Zoka ID del destinatario
+    coincidió en cada envío.
 - [ ] Textos [publica]: sin la condición de la revisión externa en
       `SECURITY.md`, `EXTERNAL-REVIEW.md`, la hoja de ruta de zoka.network
       (pasa al primer trimestre de 2027), los papers y el anuncio.
@@ -1213,7 +1224,10 @@ En todas, para la mainnet (decidido el 9/12):
 - [ ] **ZKAPriv (la de la mainnet):**
   - [x] id de paquete propio (`com.zoka.zkapriv.mainnet`); convive con
         ZKAPriv Testnet en el mismo teléfono;
-  - [ ] recompilar las `.so` (armeabi-v7a y arm64) con el motor de esta rama;
+  - [x] recompilar las `.so` (armeabi-v7a y arm64) con el motor de esta rama:
+        hecho el 22/12 sobre la 5.5.0 (`25078e7`, ver la fase 5) y otra vez
+        el 23/12 con las semillas de los dos VPS en el manifiesto (rama
+        `ensayo3`), para el APK del ensayo 3;
   - [x] firma propia del APK (10/12, decisión del usuario: clave nueva,
         nunca la de la testnet). La crea y la usa
         `zkapriv/scripts/clave-apk-mainnet.ps1` (contraseña al azar con
