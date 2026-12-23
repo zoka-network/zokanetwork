@@ -498,12 +498,26 @@ pub fn validate(
 }
 
 pub fn store(storage: &RocksDbStorage, block: &Block, validated: &Validated) -> Result<(), String> {
-    storage
-        .put_raw(
-            &format!("{RECORD_KEY}{}", block.header.hash),
-            postcard::to_allocvec(&validated.record).map_err(err)?,
-        )
-        .map_err(err)?;
+    let records = store_records(storage, block, validated)?;
+    let records: Vec<(&str, &[u8])> = records
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_slice()))
+        .collect();
+    storage.write_raw_batch(&records, &[]).map_err(err)
+}
+
+/// What [`store`] writes for a validated block (its [`Record`] and the
+/// metadata the difficulty walker reads), as raw records: the chain writes
+/// them in the same batch as the block itself.
+pub fn store_records(
+    storage: &RocksDbStorage,
+    block: &Block,
+    validated: &Validated,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let record = (
+        format!("{RECORD_KEY}{}", block.header.hash),
+        postcard::to_allocvec(&validated.record).map_err(err)?,
+    );
     // The shared difficulty/timestamp walker only needs these common fields,
     // plus the time of the branch's ASERT anchor so the next target is read,
     // not walked for.
@@ -516,12 +530,11 @@ pub fn store(storage: &RocksDbStorage, block: &Block, validated: &Validated) -> 
         anchor_time: super::anchor_time_for_new_block(storage, validated.record.state.network, block)
             .map_err(err)?,
     };
-    storage
-        .put_raw(
-            &format!("{}{}", super::META_KEY_PREFIX, block.header.hash),
-            serde_json::to_vec(&meta).map_err(err)?,
-        )
-        .map_err(err)
+    let meta = (
+        format!("{}{}", super::META_KEY_PREFIX, block.header.hash),
+        serde_json::to_vec(&meta).map_err(err)?,
+    );
+    Ok(vec![record, meta])
 }
 
 /// Produces a normal node Block. Work is committed to its complete body and
@@ -1765,21 +1778,22 @@ mod revision_final {
         assert!(matches!(waiting, Err(ChainError::SideBranchNotHeavier { .. })), "{waiting:?}");
     }
 
-    /// R3. Extending the tip writes the block, its canonical index, its
-    /// metadata, its nullifiers and the head one after another. A node that
-    /// stops after the first two (a crash, a kill, a power cut) never moves
-    /// again: the block is "already known" and its child has no parent
-    /// metadata.
+    /// R3. Extending the tip used to write the block, its canonical index,
+    /// its metadata, its nullifiers and the head one after another. A node
+    /// that stopped after the first two (a crash, a kill, a power cut) never
+    /// moved again: the block was "already known" and its child had no parent
+    /// metadata. Now it all goes in one batch, and a database an older node
+    /// left that way takes the block again.
     #[test]
-    #[ignore = "R3: hoy un corte entre escrituras deja al nodo trabado"]
     fn a_node_cut_halfway_through_a_block_follows_the_chain_again() {
         let dir = tempfile::tempdir().unwrap();
         let db = RocksDbStorage::new(dir.path()).unwrap();
         let alice = Account::from_seed(&[75; 32], 3, 0).unwrap().address();
         let a = chain(&db, 2, &alice);
         let b3 = mine(&db, P, &a[1], &alice, vec![], T0 + 360).unwrap();
-        // What `apply_block` writes first for a block that extends the tip:
-        // its STARK record and meta, then the body and the height index.
+        // What `apply_block` wrote first, before the single batch, for a
+        // block that extends the tip: its STARK record and meta, then the
+        // body and the height index.
         let validated = validate(&db, P, &b3, &a[1]).unwrap();
         store(&db, &b3, &validated).unwrap();
         db.save_block(&b3).unwrap();
@@ -1792,6 +1806,11 @@ mod revision_final {
             "stuck at height {}: block 3 {again:?}, block 4 {child:?}",
             db.get_chain_height().unwrap()
         );
+        assert_eq!(again.unwrap().height, 3);
+        assert_eq!(child.unwrap().height, 4);
+        assert_eq!(db.get_last_block_hash().unwrap(), b4.header.hash);
+        // Sent once more, the block applied again is known like any other.
+        assert!(matches!(apply_block(&db, CHAIN, &b3), Err(ChainError::BlockAlreadyKnown(_))));
     }
 
     /// R4. A node that held a heavier branch before the checkpoint ruled it

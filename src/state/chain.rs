@@ -30,7 +30,7 @@ use thiserror::Error;
 
 use crate::mining::block_validator::{validate_pow_block, BlockValidationError, PowBlockContext};
 use crate::mining::{difficulty, pow};
-use crate::storage::RocksDbStorage;
+use crate::storage::{NewTip, RocksDbStorage};
 use crate::types::{Block, BlockHeader, PublicKey, Signature, StorageError};
 
 /// Snapshot of the canonical chain head.
@@ -203,14 +203,22 @@ fn block_meta_key(hash: &str) -> String {
     format!("chain:block_meta:{hash}")
 }
 
+/// A block's metadata as the raw record that [`apply_block`] writes in the
+/// same batch as the block.
+fn block_meta_record(hash: &str, meta: &BlockChainMeta) -> Result<(String, Vec<u8>), ChainError> {
+    let bytes = serde_json::to_vec(meta)
+        .map_err(|e| ChainError::Storage(format!("serialize block meta failed: {e}")))?;
+    Ok((block_meta_key(hash), bytes))
+}
+
+#[cfg(test)]
 fn save_block_meta(
     storage: &RocksDbStorage,
     hash: &str,
     meta: &BlockChainMeta,
 ) -> Result<(), ChainError> {
-    let bytes = serde_json::to_vec(meta)
-        .map_err(|e| ChainError::Storage(format!("serialize block meta failed: {e}")))?;
-    storage.put_raw(&block_meta_key(hash), bytes)?;
+    let (key, bytes) = block_meta_record(hash, meta)?;
+    storage.put_raw(&key, bytes)?;
     Ok(())
 }
 
@@ -790,22 +798,6 @@ fn enforce_mainnet_emergency_checkpoint(
     validate_candidate_mainnet_checkpoints(storage, chain_id, candidate)
 }
 
-/// Persist every nullifier committed in `block` into the global spent index,
-/// keyed at the block's height. Call this whenever a block becomes part of
-/// the canonical chain.
-fn index_block_nullifiers(storage: &RocksDbStorage, block: &Block) -> Result<(), ChainError> {
-    for nullifier in &block.private_nullifiers {
-        let nullifier = nullifier.trim();
-        if nullifier.is_empty() {
-            continue;
-        }
-        storage
-            .save_spent_nullifier(nullifier, block.header.block_height)
-            .map_err(|e| ChainError::Storage(format!("{e:?}")))?;
-    }
-    Ok(())
-}
-
 /// La primera regla sobre el cuerpo, antes de cualquier verificación cara.
 ///
 /// En Zoka Quantic un bloque no puede traer nada de Zenith, y eso se mira antes
@@ -894,28 +886,30 @@ fn quantic_minted(_validated: &QuanticValidation) -> u64 {
     0
 }
 
+/// What the Quantic ledger keeps for a validated block, as raw records that
+/// go in the same batch as the block.
 #[cfg(feature = "quantic")]
-fn store_quantic_state(
+fn quantic_state_records(
     storage: &RocksDbStorage,
     candidate: &Block,
     validated: &QuanticValidation,
-) -> Result<(), ChainError> {
+) -> Result<Vec<(String, Vec<u8>)>, ChainError> {
     match validated {
-        QuanticValidation::Orchard(v) => crate::quantic::store_block_state(storage, candidate, v)
+        QuanticValidation::Orchard(v) => crate::quantic::block_state_records(candidate, v)
             .map_err(|e| ChainError::Storage(e.to_string())),
         #[cfg(feature = "quantic-pq")]
-        QuanticValidation::Stark(v) => crate::quantic::stark::store(storage, candidate, v)
+        QuanticValidation::Stark(v) => crate::quantic::stark::store_records(storage, candidate, v)
             .map_err(ChainError::Storage),
     }
 }
 
 #[cfg(not(feature = "quantic"))]
-fn store_quantic_state(
+fn quantic_state_records(
     _storage: &RocksDbStorage,
     _candidate: &Block,
     _validated: &QuanticValidation,
-) -> Result<(), ChainError> {
-    Ok(())
+) -> Result<Vec<(String, Vec<u8>)>, ChainError> {
+    Ok(Vec::new())
 }
 
 fn apply_block_inner(
@@ -940,7 +934,14 @@ fn apply_block_inner(
             canonical_hash_at_height(storage, candidate.header.block_height)?.as_deref()
                 == Some(candidate.header.hash.as_str());
         let has_validated_meta = get_block_meta(storage, &candidate.header.hash)?.is_some();
-        if is_indexed_canonical || has_validated_meta {
+        // Indexed above the head: a node from before the single-batch tip
+        // write stopped halfway through extending the tip with this block
+        // (the index went in, the metadata, nullifiers or head did not). It
+        // is validated and applied again instead of being "already known"
+        // forever, which left the node unable to take its child.
+        let interrupted = is_indexed_canonical
+            && candidate.header.block_height > head.as_ref().map_or(0, |h| h.height);
+        if !interrupted && (is_indexed_canonical || has_validated_meta) {
             return Err(ChainError::BlockAlreadyKnown(candidate.header.hash.clone()));
         }
     }
@@ -1017,18 +1018,24 @@ fn apply_block_inner(
         difficulty_bits: new_difficulty_bits,
     };
 
-    if let Some(validated) = &quantic {
-        store_quantic_state(storage, candidate, validated)?;
-    }
+    // The block, its ledger record and its metadata, and for a new tip its
+    // height index, its nullifiers and the head, go in one batch: a node that
+    // stops halfway (a crash, a kill, a power cut) keeps all of it or none.
+    let mut records = match &quantic {
+        Some(validated) => quantic_state_records(storage, candidate, validated)?,
+        None => Vec::new(),
+    };
+    records.push(block_meta_record(&candidate.header.hash, &new_meta)?);
     if extends_head {
-        storage.save_block(candidate)?;
-        save_block_meta(storage, &candidate.header.hash, &new_meta)?;
-        index_block_nullifiers(storage, candidate)?;
-        storage.set_chain_height(candidate.header.block_height)?;
-        storage.set_last_block_hash(&candidate.header.hash)?;
-        storage.set_total_supply_emitted(new_total_supply)?;
-        storage.set_cumulative_work(new_cumulative_work)?;
-        storage.set_current_difficulty_bits(new_difficulty_bits)?;
+        storage.store_block_atomically(
+            candidate,
+            &records,
+            Some(NewTip {
+                total_supply_emitted: new_total_supply,
+                cumulative_work: new_cumulative_work,
+                difficulty_bits: new_difficulty_bits,
+            }),
+        )?;
 
         return Ok(ChainHead {
             height: candidate.header.block_height,
@@ -1038,8 +1045,7 @@ fn apply_block_inner(
         });
     }
 
-    storage.save_block_body(candidate)?;
-    save_block_meta(storage, &candidate.header.hash, &new_meta)?;
+    storage.store_block_atomically(candidate, &records, None)?;
     let head_work = head.as_ref().map(|h| h.cumulative_work).unwrap_or(0);
     let checkpoint_forced = checkpoint_forced_reorg_required(storage, chain_id, candidate)?;
     if new_meta.cumulative_work > head_work || checkpoint_forced {
