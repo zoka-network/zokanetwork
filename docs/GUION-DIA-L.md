@@ -195,6 +195,24 @@ gastable puede marcar 0: es el vuelto en camino, no una pérdida.
 - La dificultad estable.
 - La página Tesorería con los tres movimientos y el circulante.
 
+## Pruebas contra el ensayo 3 (se repiten con el código congelado)
+
+Hechas el 23/12 con la 5.5.1 publicada. En T−7 se repiten con los binarios del
+código congelado, antes de apagar el ensayo. Todo lo de prueba queda en
+`C:\tmp\zoka-ensayo3\prueba-*` y `kit-minero-prueba`.
+
+| Qué | Cómo | 23/12 |
+| --- | --- | --- |
+| Nodo de Windows desde cero | `serve --network mainnet --pre-genesis yes --seeds manifiesto.json` con la autoridad y la apertura del ensayo, base e identidad nuevas, API y `--bind` en 127.0.0.1 (sin la alerta del firewall) | baja el bloque 1 de las semillas, llega a la altura de la red en menos de 45 s y acepta el checkpoint; 10 de 10 hashes iguales a los de api.zoka.network |
+| Nodo de Linux desde cero | lo mismo en el Debian de WSL (`wsl --exec bash <script>`: sin `--exec`, wsl pasa el comando por otro shell y las variables llegan vacías) | 8 de 8 hashes iguales |
+| Minero CLI de Windows y de Linux | `build-cli-miner.ps1 -Network mainnet` y `build-cli-miner-linux.sh … mainnet`; una billetera con su `zoka` y `zoka-miner address` | arman, las sumas dan y la dirección es una `ZQ…` de 63 |
+| Servidor RPC de los exchanges | `quantic-pq-wallet-rpc --network mainnet` contra ese nodo | `get_info` dice `zoka-quantic-mainnet` y 5.5.1, sincronizado; `validate_address`, `make_integrated_address` y `get_balance` responden |
+| Billetera web y ZokaScan | `scripts/mainnet-sitios.py compilar --ensayo-genesis … --ensayo-autoridad …` y la prueba del navegador con `E2E_NETWORK=mainnet` | pasa entera; la tesorería se ve con su circulante |
+
+`build-cli-miner.ps1` suma su línea al `SHA256SUMS.txt` de
+`target\cli-miner\<versión>`: en un ensayo, guardar antes una copia de ese
+archivo y devolverla después.
+
 ## Apagar el ensayo 3 (antes del día L)
 
 - En los VPS: `-Paso ensayo-apagar` en los dos. La carpeta de la base
