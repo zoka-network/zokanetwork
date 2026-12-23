@@ -1,9 +1,17 @@
 # La mainnet en los VPS: el procedimiento (fase 4)
 
 Escrito el 17/12/2026 para la fase 4 de [HOJA-MAINNET.md](HOJA-MAINNET.md)
-(D4: la mainnet corre en los dos VPS de hoy, al lado de la testnet). **Todavía
-no se corrió nada:** los VPS solo se midieron, con comandos de lectura. El
-kit está escrito y espera a la ceremonia y al día L.
+(D4: la mainnet corre en los dos VPS de hoy, al lado de la testnet).
+
+**Estado al 23/12/2026:** el paso `preparar` ya corrió en los dos VPS con el
+binario 5.5.0 (`9a797080…`). El servicio `zoka-mainnet` está escrito y
+apagado, y las dos semillas están en el manifiesto. Además:
+
+- el túnel de `api.zoka.network` (`zoka-mainnet-tunnel`, en el VPS 1) está
+  instalado;
+- el ensayo 3 corre en su propio servicio (punto 7).
+
+La ceremonia y el día L siguen pendientes.
 
 - **Kit:** [scripts/vps/mainnet-vps.sh](../scripts/vps/mainnet-vps.sh), que
   corre en cada VPS, y
@@ -161,6 +169,10 @@ contraseñas, y nunca muestra un secreto.
 | `preparar -Binary <release del día L>` | día L | Cambia el binario de la mainnet por el que tiene el génesis. Con el nodo apagado, no toca nada más. |
 | `encender -Genesis <genesis-block.json>` | día L | VPS 1: importa el bloque 1 y enciende. VPS 2: enciende y lo baja del VPS 1. Si el binario no tiene el génesis, apaga y avisa. Espera a que cada nodo se anuncie como autoridad. |
 | `estado` | siempre | Ninguno: solo lee. |
+| `ensayo-clave` | ensayo 3 | Crea una clave de autoridad **descartable** en `/var/lib/zoka-mainnet-ensayo/authority`, cifrada con una contraseña al azar (`/etc/zoka-mainnet/ensayo-authority.env`). Deja las entradas públicas en `scripts\autoridad-ensayo-publicas.json`. |
+| `ensayo-encender -AuthorityFile … -Manifest … -Opening … -Genesis …` | ensayo 3 | Escribe y enciende `zoka-mainnet-ensayo`, sin habilitarlo. Importa el bloque 1 del ensayo en su propia base (`/var/lib/zoka-mainnet-ensayo/db`). Se niega si `zoka-mainnet` está andando. |
+| `ensayo-tesoreria -Treasury …` | ensayo 3 | VPS 1: la tesorería de las billeteras de ensayo. |
+| `ensayo-apagar` | al terminar el ensayo | Apaga y borra el servicio, y borra con `shred` la clave de ensayo y su contraseña. La carpeta del ensayo (la base) se borra a mano. |
 
 **Por qué `clave` borra la copia en claro enseguida**, y no después de la
 primera firma como en la testnet:
@@ -275,13 +287,15 @@ también en la mainnet real, y con ellas se podría frenar la red.
 
 **Cómo correr el ensayo 3 en los VPS sin tocar lo real.** Va con un servicio
 aparte, `zoka-mainnet-ensayo`, que es una copia de la unidad con estos
-cambios:
+cambios (desde el 23/12, los pasos `ensayo-*` del kit):
 
 - otra base, `/var/lib/zoka-mainnet/ensayo-db`;
 - la clave de ensayo en otra carpeta;
 - `--pre-genesis yes`;
 - en el entorno, `ZOKA_CHECKPOINT_AUTHORITY_FILE` (el archivo con las claves
-  de ensayo) y `ZOKA_MAINNET_OPENING`.
+  de ensayo) y `ZOKA_MAINNET_OPENING`;
+- `--seeds` con el manifiesto como archivo, porque el binario 5.5.0 todavía
+  no trae las semillas compiladas.
 
 La identidad puede ser la real, porque no firma checkpoints. Al terminar se
 borran la base y la clave de ensayo. Así, `zoka-mainnet`, su base y su
