@@ -96,6 +96,9 @@ pub enum CheckpointError {
     /// y la billetera no lo conoce: un ensayo antes del génesis, sin que
     /// quien la usa se lo haya dado.
     NoGenesis(String),
+    /// El archivo de autoridad de un ensayo está mal escrito
+    /// ([`SignedCheckpoint::verify_for_declared_chain_on_rehearsal`]).
+    BadAuthority(String),
 }
 
 impl fmt::Display for CheckpointError {
@@ -109,6 +112,7 @@ impl fmt::Display for CheckpointError {
                 f,
                 "checkpoints of {chain} sign its genesis block, which is not known here yet"
             ),
+            Self::BadAuthority(why) => write!(f, "the rehearsal's authority file is not valid: {why}"),
             Self::Incomplete { have, need } => write!(
                 f,
                 "the checkpoint has {have} authority signatures, {need} are needed"
@@ -591,6 +595,38 @@ impl SignedCheckpoint {
         }
         self.verify_with(&authority)
     }
+
+    /// [`Self::verify_for_declared_chain_on`] en un ensayo de la mainnet que
+    /// firma con sus propias claves: `authority_file` es su archivo de
+    /// autoridad (el formato de [`QUANTIC_MAINNET_AUTHORITY_FILE`]), el mismo
+    /// que el nodo y el teléfono leen de `ZOKA_CHECKPOINT_AUTHORITY_FILE`.
+    /// Como esa variable, cuenta solo para la mainnet y mientras su génesis no
+    /// está compilado ([`rehearsal_allowed`]): después valen la autoridad y el
+    /// génesis compilados, y los dos argumentos no cambian nada. Las demás
+    /// cadenas verifican como siempre. Un archivo mal escrito o sin claves no
+    /// deja pasar ningún checkpoint del ensayo.
+    pub fn verify_for_declared_chain_on_rehearsal(
+        &self,
+        genesis: &str,
+        authority_file: &str,
+    ) -> Result<(), CheckpointError> {
+        if !rehearsal_allowed(&self.chain_id) {
+            return self.verify_for_declared_chain_on(Some(genesis));
+        }
+        let authority = authority_from_file(authority_file, &self.chain_id)
+            .map_err(CheckpointError::BadAuthority)?
+            .ok_or_else(|| CheckpointError::NoAuthority(self.chain_id.clone()))?
+            .on_genesis(genesis)
+            .ok_or_else(|| CheckpointError::NoGenesis(self.chain_id.clone()))?;
+        self.verify_with(&authority)
+    }
+}
+
+/// Si un ensayo puede dar su propia autoridad para `chain_id`: solo la mainnet
+/// y solo antes de que su génesis esté compilado, como
+/// `checkpoint_authority::authority_env_allowed` en el nodo.
+pub fn rehearsal_allowed(chain_id: &str) -> bool {
+    chain_id == QUANTIC_PQ_MAINNET_CHAIN_ID && QUANTIC_PQ_MAINNET_GENESIS.is_none()
 }
 
 #[cfg(test)]
