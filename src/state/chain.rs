@@ -106,6 +106,20 @@ pub enum ChainError {
         expected: String,
         actual: String,
     },
+
+    /// The block, or the branch it ends, would replace canonical blocks at or
+    /// below an accepted checkpoint that is already canonical here. Refused
+    /// before any expensive validation and never stored: no node that holds
+    /// the checkpoint follows such a branch.
+    #[error(
+        "block {hash} (height {height}) is on a branch that leaves the canonical chain at or below the accepted checkpoint {checkpoint} at height {checkpoint_height}"
+    )]
+    ForkBelowCheckpoint {
+        hash: String,
+        height: u64,
+        checkpoint_height: u64,
+        checkpoint: String,
+    },
 }
 
 impl From<StorageError> for ChainError {
@@ -348,6 +362,67 @@ fn validate_candidate_mainnet_checkpoints(
     Ok(())
 }
 
+/// The highest active checkpoint whose block is canonical here: stored, with
+/// the height index pointing at it. `None` while there is none (an initial
+/// sync that has not reached it yet, or a node quarantined on a branch that
+/// contradicts it): then the per-ancestor rule of
+/// [`validate_candidate_mainnet_checkpoints`] covers the chain as it grows.
+fn canonical_checkpoint(
+    storage: &RocksDbStorage,
+    chain_id: &str,
+) -> Result<Option<(u64, String)>, ChainError> {
+    let mut best: Option<(u64, String)> = None;
+    for (height, hash) in active_checkpoints(storage, chain_id)? {
+        if best.as_ref().is_some_and(|(best_height, _)| *best_height >= height) {
+            continue;
+        }
+        if canonical_hash_at_height(storage, height)?.as_deref() == Some(hash.as_str()) {
+            best = Some((height, hash));
+        }
+    }
+    Ok(best)
+}
+
+/// Height of the highest accepted checkpoint that is canonical here, if any.
+/// Nothing at or below it changes on this node any more, so a peer whose
+/// chain leaves this one at or below it has no block this node takes.
+pub fn canonical_checkpoint_height(
+    storage: &RocksDbStorage,
+    chain_id: &str,
+) -> Result<Option<u64>, ChainError> {
+    Ok(canonical_checkpoint(storage, chain_id)?.map(|(height, _)| height))
+}
+
+/// The cheap refusal of a new block that forks below a canonical checkpoint
+/// `(h, H)`: a block at height ≤ `h` that is not the canonical block there
+/// can only win by replacing `H` or one of its ancestors, which no node that
+/// holds the checkpoint does. It is refused before its parent is read or its
+/// work, proofs and state are validated, and it is not stored. A block above
+/// `h` is left to [`validate_candidate_mainnet_checkpoints`]: its ancestor at
+/// `h` must be `H`.
+fn refuse_new_block_below_checkpoint(
+    storage: &RocksDbStorage,
+    chain_id: &str,
+    candidate: &Block,
+) -> Result<(), ChainError> {
+    let Some((checkpoint_height, checkpoint)) = canonical_checkpoint(storage, chain_id)? else {
+        return Ok(());
+    };
+    let height = candidate.header.block_height;
+    if height > checkpoint_height
+        || canonical_hash_at_height(storage, height)?.as_deref()
+            == Some(candidate.header.hash.as_str())
+    {
+        return Ok(());
+    }
+    Err(ChainError::ForkBelowCheckpoint {
+        hash: candidate.header.hash.clone(),
+        height,
+        checkpoint_height,
+        checkpoint,
+    })
+}
+
 /// Consensus migration used by 1.9.0: work alone cannot recover a node whose
 /// invalid local fork is already longer. Such a node may switch to lower work
 /// only after the incoming, fully validated branch proves the compiled
@@ -491,13 +566,36 @@ fn collect_branch_to_common_ancestor(
     Ok(branch)
 }
 
+/// Make `candidate`'s branch canonical. `toward_checkpoint` marks the forced
+/// reorganization of a node whose canonical chain contradicts an accepted
+/// checkpoint onto a branch that holds it
+/// ([`checkpoint_forced_reorg_required`]); any other promotion must leave a
+/// canonical checkpoint canonical, so a branch that leaves the canonical
+/// chain at or below it is refused before anything is written. This covers
+/// every caller: new side blocks and known ones sent again.
 fn promote_branch_to_canonical(
     storage: &RocksDbStorage,
+    chain_id: &str,
     candidate: &Block,
     meta: &BlockChainMeta,
+    toward_checkpoint: bool,
 ) -> Result<ChainHead, ChainError> {
     let old_height = storage.get_chain_height()?;
     let branch = collect_branch_to_common_ancestor(storage, candidate)?;
+    if !toward_checkpoint {
+        if let (Some((checkpoint_height, checkpoint)), Some(first)) =
+            (canonical_checkpoint(storage, chain_id)?, branch.first())
+        {
+            if first.header.block_height <= checkpoint_height {
+                return Err(ChainError::ForkBelowCheckpoint {
+                    hash: candidate.header.hash.clone(),
+                    height: candidate.header.block_height,
+                    checkpoint_height,
+                    checkpoint,
+                });
+            }
+        }
+    }
     let mut old_canonical = Vec::new();
     if let Some(first) = branch.first() {
         for height in first.header.block_height..=old_height {
@@ -596,7 +694,11 @@ fn maybe_promote_known_side_branch(
     let checkpoint_forced = checkpoint_forced_reorg_required(storage, chain_id, candidate)?;
     if meta.cumulative_work > head_work || checkpoint_forced {
         return Ok(Some(promote_branch_to_canonical(
-            storage, candidate, &meta,
+            storage,
+            chain_id,
+            candidate,
+            &meta,
+            checkpoint_forced,
         )?));
     }
     Ok(None)
@@ -842,6 +944,7 @@ fn apply_block_inner(
             return Err(ChainError::BlockAlreadyKnown(candidate.header.hash.clone()));
         }
     }
+    refuse_new_block_below_checkpoint(storage, chain_id, candidate)?;
 
     let parent_height = head.as_ref().map(|h| h.height).unwrap_or(0);
     let head_hash = head.as_ref().map(|h| h.hash.clone()).unwrap_or_default();
@@ -940,7 +1043,13 @@ fn apply_block_inner(
     let head_work = head.as_ref().map(|h| h.cumulative_work).unwrap_or(0);
     let checkpoint_forced = checkpoint_forced_reorg_required(storage, chain_id, candidate)?;
     if new_meta.cumulative_work > head_work || checkpoint_forced {
-        return promote_branch_to_canonical(storage, candidate, &new_meta);
+        return promote_branch_to_canonical(
+            storage,
+            chain_id,
+            candidate,
+            &new_meta,
+            checkpoint_forced,
+        );
     }
 
     Err(ChainError::SideBranchNotHeavier {

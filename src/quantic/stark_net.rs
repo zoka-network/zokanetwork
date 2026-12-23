@@ -1253,6 +1253,18 @@ impl Client {
                 high = mid;
             }
         }
+        // A peer whose chain leaves this one at or below a checkpoint that is
+        // canonical here has nothing this node takes: those blocks would be
+        // refused (`ChainError::ForkBelowCheckpoint`). Fetch none, so the
+        // cycle goes on to send the peer this node's chain instead.
+        let settled = with_state(state, |state| {
+            crate::state::chain::canonical_checkpoint_height(&state.storage, state.profile.chain_id)
+                .map_err(err)
+        })
+        .await?;
+        if settled.is_some_and(|checkpoint| low < checkpoint) {
+            return Ok(0);
+        }
         // All ancestors of a locally validated side-branch block were also
         // validated. Binary-search that prefix without assuming it is canonical.
         high = remote.height + 1;
