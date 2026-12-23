@@ -73,7 +73,7 @@ corro las claves de los dos VPS. Vos hacés la de la PC y los respaldos:
 2. Vos, en una consola nueva de la PC:
 
    ```text
-   zoka quantic-pq-node authority-keygen --network mainnet --authority C:\zoka-autoridad-mainnet --label zoka-pc
+   zoka quantic-pq-node authority-keygen --network mainnet --authority C:\zoka-autoridad-mainnet --label zoka-pc > C:\zoka-autoridad-pc-publica.json
    set ZOKA_AUTHORITY_PASSWORD=<una contraseña larga que anotás en papel>
    zoka quantic-pq-node authority-encrypt --authority C:\zoka-autoridad-mainnet
    ```
@@ -83,8 +83,12 @@ corro las claves de los dos VPS. Vos hacés la de la PC y los respaldos:
    - en el segundo, las contraseñas.
 
    Los guardás en lugares distintos.
-4. Yo: pego las tres entradas públicas en el archivo de autoridad de la
-   mainnet, compilo y corro las pruebas.
+   El primer comando deja la parte pública de tu clave en
+   `C:\zoka-autoridad-pc-publica.json` (la privada queda en la carpeta y nunca
+   sale de ahí).
+4. Yo: armo el archivo de autoridad de la mainnet con las tres partes
+   públicas (`scripts/mainnet-ceremonia.py autoridad`, que rechaza claves de
+   ensayo o repetidas), compilo y corro las pruebas.
 
 ## 5. Las cinco billeteras (unos 40 minutos, sin conexión)
 
@@ -115,7 +119,7 @@ pool.
 6. Apagá la PC antes de reconectarla. La carpeta `E:\tesoreria` (las
    billeteras cifradas) se guarda sin conexión.
 
-Con ese archivo armo `treasury.json` y el génesis.
+Con ese archivo armo el de la tesorería (`scripts/mainnet-ceremonia.py tesoreria`) y el génesis.
 
 ## 6. La semana antes del día L
 
