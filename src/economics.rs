@@ -530,8 +530,9 @@ pub const QUANTIC_PQ_MAINNET_GENESIS: Option<&str> = None;
 /// hora la elige quien lo mina. Si el génesis se crea días antes de abrir, un
 /// bloque 2 fechado justo después del génesis haría que la red figurara días
 /// atrasada y saldrían miles de bloques a la dificultad mínima. Con la hora de
-/// apertura nadie puede fecharlo antes, y como un bloque no puede adelantarse
-/// más de 2 h al reloj, tampoco se puede minar antes de esas 2 h.
+/// apertura nadie puede fecharlo antes, y como un bloque de la mainnet no puede
+/// adelantarse más de 30 min al reloj (`quantic::MAINNET_MAX_FUTURE_SECS`; 2 h
+/// en la testnet), tampoco se puede minar antes de esos 30 min.
 pub const QUANTIC_PQ_MAINNET_OPENING: Option<u64> = None;
 /// La variable que da la hora de apertura en un ensayo de la mainnet, solo
 /// mientras el génesis no está fijo en el binario (como las de la autoridad).
