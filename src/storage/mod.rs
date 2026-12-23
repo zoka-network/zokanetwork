@@ -162,6 +162,15 @@ fn put_block(batch: &mut WriteBatch, block: &Block) -> Result<(), StorageError> 
     Ok(())
 }
 
+/// The head a validated block becomes when it extends the canonical tip
+/// ([`RocksDbStorage::store_block_atomically`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NewTip {
+    pub total_supply_emitted: u64,
+    pub cumulative_work: u128,
+    pub difficulty_bits: u32,
+}
+
 /// What one turn of [`RocksDbStorage::rewrite_block_bodies`] did.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RewriteTurn {
@@ -333,6 +342,55 @@ impl RocksDbStorage {
         self.save_block_body(block)?;
         self.set_block_hash_at_height(block.header.block_height, &block.header.hash)?;
         Ok(())
+    }
+
+    /// Store a validated block in one RocksDB batch: its body and header,
+    /// `records` (what the chain and the ledger keep for it: its metadata and
+    /// its state record) and, with `tip`, everything that makes it the
+    /// canonical tip: its height index, its nullifiers in the spent index and
+    /// the head. A crash, a kill or a power cut keeps all of it or none, so a
+    /// restarted node never finds the block known without the metadata its
+    /// child needs, nor nullifiers spent by a block that is not on the chain.
+    pub(crate) fn store_block_atomically(
+        &self,
+        block: &Block,
+        records: &[(String, Vec<u8>)],
+        tip: Option<NewTip>,
+    ) -> Result<(), StorageError> {
+        let mut batch = WriteBatch::default();
+        for (key, value) in records {
+            batch.put(key.as_bytes(), value);
+        }
+        put_block(&mut batch, block)?;
+        if let Some(tip) = tip {
+            let height = block.header.block_height;
+            let hash = block.header.hash.as_bytes();
+            batch.put(format!("chain:block_height:{height}").as_bytes(), hash);
+            for nullifier in &block.private_nullifiers {
+                let nullifier = nullifier.trim();
+                if !nullifier.is_empty() {
+                    let key = format!("{SPENT_NULLIFIER_PREFIX}{nullifier}");
+                    batch.put(key.as_bytes(), height.to_le_bytes());
+                }
+            }
+            batch.put("chain:height".as_bytes(), height.to_string().as_bytes());
+            batch.put("chain:last_hash".as_bytes(), hash);
+            batch.put(
+                "chain:total_supply_emitted".as_bytes(),
+                tip.total_supply_emitted.to_string().as_bytes(),
+            );
+            batch.put(
+                "chain:cumulative_work".as_bytes(),
+                tip.cumulative_work.to_string().as_bytes(),
+            );
+            batch.put(
+                "chain:current_difficulty_bits".as_bytes(),
+                tip.difficulty_bits.to_string().as_bytes(),
+            );
+        }
+        self.db
+            .write(batch)
+            .map_err(|e| StorageError::DatabaseError(e.to_string()))
     }
 
     /// Save only the block body by hash. This is used for side branches:

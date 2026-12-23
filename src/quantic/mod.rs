@@ -767,10 +767,22 @@ pub fn store_block_state(
     candidate: &Block,
     validated: &ValidatedBlock,
 ) -> Result<(), QuanticBlockError> {
+    let records = block_state_records(candidate, validated)?;
+    let records: Vec<(&str, &[u8])> = records
+        .iter()
+        .map(|(key, value)| (key.as_str(), value.as_slice()))
+        .collect();
+    storage.write_raw_batch(&records, &[]).map_err(storage_error)
+}
+
+/// What [`store_block_state`] writes, as raw records, so the chain can write
+/// them in the same batch as the block itself.
+pub fn block_state_records(
+    candidate: &Block,
+    validated: &ValidatedBlock,
+) -> Result<Vec<(String, Vec<u8>)>, QuanticBlockError> {
     let hash = &candidate.header.hash;
-    storage
-        .put_raw(&format!("{TREE_KEY_PREFIX}{hash}"), encode_tree(&validated.tree))
-        .map_err(storage_error)?;
+    let tree = (format!("{TREE_KEY_PREFIX}{hash}"), encode_tree(&validated.tree));
     let meta = QuanticBlockMeta {
         height: candidate.header.block_height,
         prev_hash: candidate.header.prev_hash.clone(),
@@ -783,12 +795,11 @@ pub fn store_block_state(
             .collect(),
         anchor_time: None,
     };
-    storage
-        .put_raw(
-            &format!("{META_KEY_PREFIX}{hash}"),
-            serde_json::to_vec(&meta).map_err(storage_error)?,
-        )
-        .map_err(storage_error)
+    let meta = (
+        format!("{META_KEY_PREFIX}{hash}"),
+        serde_json::to_vec(&meta).map_err(storage_error)?,
+    );
+    Ok(vec![tree, meta])
 }
 
 /// La raíz del árbol de notas después de `block_hash`: el ancla de la próxima
