@@ -1213,7 +1213,10 @@ En todas, para la mainnet (decidido el 9/12):
 - [ ] **ZKAPriv (la de la mainnet):**
   - [x] id de paquete propio (`com.zoka.zkapriv.mainnet`); convive con
         ZKAPriv Testnet en el mismo teléfono;
-  - [ ] recompilar las `.so` (armeabi-v7a y arm64) con el motor de esta rama;
+  - [x] recompilar las `.so` (armeabi-v7a y arm64) con el motor de esta rama:
+        hecho el 22/12 sobre la 5.5.0 (`25078e7`, ver la fase 5) y otra vez
+        el 23/12 con las semillas de los dos VPS en el manifiesto (rama
+        `ensayo3`), para el APK del ensayo 3;
   - [x] firma propia del APK (10/12, decisión del usuario: clave nueva,
         nunca la de la testnet). La crea y la usa
         `zkapriv/scripts/clave-apk-mainnet.ps1` (contraseña al azar con
