@@ -74,7 +74,18 @@ python scripts/mainnet-genesis.py --zoka target\release\zoka.exe --to ZQKEY… -
    (la build lo exige; el motor usa el que trae compilado). Nunca
    `checkpointAuthority`, que es solo de ensayo.
 4. MSI de ZSilent (`-Pzsilent.network=mainnet`, con el `zoka.exe` nuevo).
-5. Billetera web y ZokaScan de la mainnet.
+5. Billetera web y ZokaScan de la mainnet, con el WASM del génesis:
+
+   ```text
+   python scripts/mainnet-sitios.py compilar --billetera <zokawallet> --explorador <zokaexplorer> ^
+       --url-billetera https://<billetera> --url-explorador https://<explorador> --salida C:\tmp\zoka-dia-l\sitios
+   ```
+
+   Arma el WASM desde este repo, ya con el génesis, compila las dos en modo
+   mainnet y revisa la CSP, el no-transform y el génesis en la billetera. El
+   cambio de `src/wasm` de la billetera va en el commit del día. Se prueba
+   con `E2E_NETWORK=mainnet E2E_URL=<copia local> node scripts/e2e-browser.mjs`
+   en la billetera (contra el ensayo 3 pasó el 23/12).
 
 Cada binario se prueba con su suma contra el ensayo de importación del
 bloque 1 en una base nueva. El MSI y el APK se instalan en la PC y en el
@@ -118,7 +129,28 @@ app.
 ### T0 + 3 h 15: sitios y avisos (yo)
 
 - La billetera web y ZokaScan de la mainnet, con los nombres que eligió el
-  usuario. La testnet se muda a los suyos.
+  usuario. Primero el plan y después `--hacer`:
+
+  ```text
+  python scripts/mainnet-sitios.py publicar --salida C:\tmp\zoka-dia-l\sitios ^
+      --dominio-billetera <billetera> --dominio-explorador <explorador> [--dominio-explorador www.<explorador>]
+  ```
+
+  Con `CLOUDFLARE_API_TOKEN` (el de `.cloudflare-zoka.env`, que maneja el DNS
+  de zoka.network) y `CLOUDFLARE_ACCOUNT_ID` en el entorno, y `wrangler login`
+  hecho con la cuenta de Zoka (el único acceso con permiso de Pages). Crea los
+  proyectos `zokawallet-mainnet` y `zokascan-mainnet`, sube, crea los CNAME,
+  ata los dominios y espera a que sirvan lo compilado. Medido el 23/12 con
+  dominios de prueba: **71 s** por dominio nuevo.
+- Si la mainnet toma un nombre que hoy usa la testnet, va con `--mudar`: Pages
+  no deja un dominio en dos proyectos, así que se saca del de la testnet y
+  queda **cerca de 1 minuto sin responder** (error 522). Antes, la testnet
+  tiene que estar compilada y publicada en sus nombres nuevos. Ojo: ZKAPriv
+  Testnet abre cada pago en `zokascan.cc/tx/…`, así que con esa opción las
+  apps instaladas mandarían sus pagos al explorador de la mainnet.
+- El token no maneja el DNS de zokascan.cc: si cambia un nombre ahí, el script
+  dice qué CNAME crear a mano en el panel y espera, o se le suma esa zona al
+  token antes del día.
 - La mainnet en `NETWORKS` de las alertas por correo: en
   `tools/alerts-worker/wrangler.toml` se suma
   `{"name":"Zoka Quantic Mainnet","api":"https://api.zoka.network","explorer":"<ZokaScan de la mainnet>"}`
