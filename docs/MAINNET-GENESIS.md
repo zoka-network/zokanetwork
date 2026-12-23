@@ -18,6 +18,8 @@ En el repositorio van solo sus partes públicas.
 | Para qué | Comando |
 | --- | --- |
 | Una clave de la autoridad (las dos mitades) | `zoka quantic-pq-node authority-keygen --authority CARPETA_NUEVA --network mainnet --label seed1` |
+| El archivo de autoridad con las entradas de la ceremonia | `python scripts/mainnet-ceremonia.py autoridad pc.json vps1.json vps2.json` (muestra lo que pondría; con `--escribir` llena `crates/zoka-light/authority/quantic-mainnet.json`, que tiene que estar vacío). Rechaza etiquetas de ensayo, claves repetidas y largos que el nodo no acepta |
+| El archivo de la tesorería | `python scripts/mainnet-ceremonia.py tesoreria --desarrollo zqview2… --liquidez zqview2… --comunidad zqview2… --out tesoreria-mainnet.json` (rechaza claves de entradas y repetidas; no pisa un archivo) |
 | La identidad P2P de una semilla | `zoka quantic-pq-node identity --identity ARCHIVO --network mainnet` (imprime el `endpoint_id` y el `ml_dsa_key_id`) |
 | La billetera fría del premine | `zoka quantic-pq-wallet new --network mainnet --dir CARPETA --name premine --json` (muestra la frase una sola vez; `address` es la dirección completa `ZQKEY…` que pide el génesis, y `short_address` la `ZQ…` de 63 caracteres que se comparte) |
 | El bloque 1 | `zoka quantic-pq genesis --db CARPETA_NUEVA --network mainnet --to ZQKEY… --out genesis-block.json` |
@@ -52,8 +54,12 @@ zoka quantic-pq-node authority-keygen --authority <carpeta> --network mainnet --
     no sirve ahí, porque protege la clave con la cuenta de Windows. Para
     restaurar, se vuelven a poner los dos archivos con la misma contraseña
     ([MANUALES-OPERACION.md](MANUALES-OPERACION.md), caso 2).
-- Las tres entradas se pegan en
+- Las tres entradas van a
   `crates/zoka-light/authority/quantic-mainnet.json`, con `"threshold": 2`.
+  No se pegan a mano: cada una se guarda en un archivo (`pc.json`,
+  `vps1.json`, `vps2.json`; en los VPS el kit ya la deja en
+  `/etc/zoka-mainnet/autoridad-publica.json`) y se arma con
+  `python scripts/mainnet-ceremonia.py autoridad pc.json vps1.json vps2.json --escribir`.
   Ese archivo lo compilan el nodo, ZKAPriv y la billetera web. La prueba
   `zoka_light_equivalence` comprueba que todos lean lo mismo.
 
@@ -86,7 +92,9 @@ En la misma PC, de cada una se saca la **clave de vista completa** (sin
 zoka quantic-pq-wallet show-view-key --network mainnet --dir CARPETA --name desarrollo
 ```
 
-Con las tres se arma el archivo de la tesorería, que es público:
+Con las tres se arma el archivo de la tesorería, que es público, con
+`python scripts/mainnet-ceremonia.py tesoreria --desarrollo … --liquidez … --comunidad … --out tesoreria-mainnet.json`.
+Queda así:
 
 ```json
 {"schema": "zoka-quantic-treasury-v1", "chain_id": "zoka-quantic-mainnet",
