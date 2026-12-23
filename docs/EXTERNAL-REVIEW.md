@@ -176,9 +176,10 @@ is then compiled in. Parameters, with the code that sets each one, are in
 The team and the people who use the network review it. Anyone can take part:
 start from the commit of the latest release, and report what you find as
 [SECURITY.md](../SECURITY.md) explains, ideally with a test or a short program
-that shows it. The bug bounty opens before the mainnet and pays from the
-Community treasury wallet, whose view key is public. Findings are fixed on the
-testnet first, by height.
+that shows it. The bug bounty pays from the Community treasury wallet, whose
+view key is public; its amounts and rules are in
+[SECURITY.md](../SECURITY.md#rewards). Findings are fixed on the testnet
+first, by height.
 
 With little time, these four parts matter most, in this order:
 

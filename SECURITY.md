@@ -41,11 +41,32 @@ What is in scope, what is not, and the properties that must hold are in
 
 ## Rewards
 
-A bug bounty program opens before the mainnet. It is how the people who use
-the network take part in reviewing it. Its rewards are paid from the Community
-treasury wallet, whose view key is public, so anyone can see what was paid.
-The amounts and rules will be published here. Reports sent before then are
-credited and considered for it.
+The bug bounty program is how the people who use the network take part in
+reviewing it. Rewards are paid in ZOKA from the Community treasury wallet,
+whose view key is public, so anyone can check every payment on the treasury
+page of the explorer.
+
+| Severity | Reward, up to |
+| --- | --- |
+| Critical | 50,000 ZOKA |
+| High | 15,000 ZOKA |
+| Medium | 3,000 ZOKA |
+| Low | 500 ZOKA |
+
+- In the first year after the mainnet launch the program pays at most
+  200,000 ZOKA in total, 20 % of the Community wallet's 1,000,000.
+- The amount within each level depends on the impact and on the report: a
+  test or a short program that reproduces the issue earns more than a
+  description.
+- The first report of an issue is the one rewarded. Reports of the same root
+  cause count as one.
+- Reports sent before the program opened count, under these same rules.
+- Issues found on the testnet count when the same code runs on the mainnet.
+- We pay once the fix has shipped, to a mainnet `ZQ…` address that you give
+  us, and never before the mainnet is live.
+- The team and people paid to work on Zoka are not eligible.
+- Breaking the rules for testing below, using an issue against other people's
+  funds or publishing it before the fix rules out the reward.
 
 ## Rules for testing
 
