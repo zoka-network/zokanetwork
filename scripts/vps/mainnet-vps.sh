@@ -13,6 +13,15 @@
 #   mainnet-vps.sh encender [genesis-block.json]   (día L)
 #   mainnet-vps.sh estado                          (solo lee)
 #
+# El ensayo 3 (fase 5) corre en un servicio aparte, zoka-mainnet-ensayo, con
+# su base y una clave de autoridad descartable: zoka-mainnet, su base y su
+# clave real quedan vírgenes para el día L (docs/MAINNET-VPS.md, punto 7).
+#
+#   mainnet-vps.sh ensayo-clave <etiqueta>
+#   mainnet-vps.sh ensayo-encender <autoridad.json> <manifiesto.json> <apertura Unix> <genesis-block.json>
+#   mainnet-vps.sh ensayo-tesoreria <archivo .json> (solo el explorador)
+#   mainnet-vps.sh ensayo-apagar
+#
 # Cada paso se puede repetir: no pisa la identidad, la clave de autoridad, la
 # cadena ni las contraseñas. Las contraseñas no se muestran nunca. Nada de esto
 # mina: Contabo no permite minar en sus VPS.
@@ -25,6 +34,9 @@ ETC=/etc/zoka-mainnet
 BIN=/usr/local/bin/zoka-mainnet
 UNIT=/etc/systemd/system/zoka-mainnet.service
 TUNNEL_UNIT=/etc/systemd/system/zoka-mainnet-tunnel.service
+# El ensayo 3: todo lo suyo en una carpeta y un servicio aparte.
+ENSAYO=/var/lib/zoka-mainnet-ensayo
+ENSAYO_UNIT=/etc/systemd/system/zoka-mainnet-ensayo.service
 # Puertos propios (la testnet usa 4433/udp, 9180, 9181, 9190 y 9444).
 API=127.0.0.1:9240
 PUBLIC_API=127.0.0.1:9241
@@ -54,6 +66,7 @@ puerto_libre() {
     owner="$(ss -Hlnp -A "$1" "sport = :$2" 2>/dev/null || true)"
     [ -z "$owner" ] && return 0
     systemctl is-active --quiet zoka-mainnet && grep -q zoka-mainnet <<< "$owner" && return 0
+    systemctl is-active --quiet zoka-mainnet-ensayo && grep -q zoka-mainnet <<< "$owner" && return 0
     return 1
 }
 
@@ -305,12 +318,177 @@ encender() {
     curl -s --max-time 10 "http://$API/status" | head -c 300; echo
 }
 
+# --- Ensayo 3 -----------------------------------------------------------------
+# Usa los puertos y la identidad P2P del nodo real (la identidad no firma
+# checkpoints, y así las apps del ensayo llegan con las semillas del
+# manifiesto), pero otra base y una clave de autoridad descartable, que firma
+# sobre el bloque 1 del ensayo. Nunca a la vez que zoka-mainnet.
+
+ensayo_clave_cifrada() {
+    local f
+    for f in checkpoint-authority.key checkpoint-authority-mldsa.key; do
+        [ -s "$ENSAYO/authority/$f" ] || return 1
+        [ "$(head -c 1 "$ENSAYO/authority/$f")" = "{" ] || return 1
+    done
+    [ -s "$ETC/ensayo-authority.env" ]
+}
+
+escribir_unidad_ensayo() {
+    local rol extra=""
+    rol="$(cat "$ETC/rol")"
+    if [ "$rol" = explorador ]; then
+        extra="--public-api $PUBLIC_API --tx-index yes"
+        if [ -s "$ENSAYO/treasury.json" ]; then
+            extra="$extra --treasury $ENSAYO/treasury.json"
+        fi
+    fi
+    cat > "$ENSAYO_UNIT" << EOF
+[Unit]
+Description=Zoka Quantic Mainnet, rehearsal 3 ($rol): a throwaway chain before the genesis
+After=network-online.target
+Wants=network-online.target
+Conflicts=zoka-mainnet.service
+
+[Service]
+User=$USR
+Group=$USR
+EnvironmentFile=$ETC/node.env
+EnvironmentFile=$ETC/ensayo-authority.env
+# Solo cuentan mientras el binario no fije el génesis.
+Environment=ZOKA_CHECKPOINT_AUTHORITY_FILE=$ENSAYO/autoridad.json
+Environment=ZOKA_MAINNET_OPENING=$(cat "$ENSAYO/apertura")
+ExecStart=$BIN quantic-pq-node serve --network mainnet --pre-genesis yes --seeds $ENSAYO/manifiesto.json --db $ENSAYO/db --identity $DATA/node.identity --api $API --bind 0.0.0.0:$P2P_PORT --authority $ENSAYO/authority $extra
+Restart=always
+RestartSec=15
+KillSignal=SIGINT
+TimeoutStopSec=60
+MemoryHigh=$MEMORY_HIGH
+MemoryMax=$MEMORY_MAX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=$ENSAYO/db
+ReadOnlyPaths=$DATA $ENSAYO/authority
+LimitNOFILE=65536
+EOF
+    systemctl daemon-reload
+}
+
+ensayo_clave() {
+    local label="${1:?ensayo-clave <etiqueta>}"
+    [ -s "$ETC/rol" ] && [ -x "$BIN" ] || die "primero el paso preparar"
+    install -d -o "$USR" -g "$USR" -m 0700 "$ENSAYO" "$ENSAYO/authority"
+    if [ -e "$ENSAYO/authority/checkpoint-authority.key" ]; then
+        ensayo_clave_cifrada || die "hay una clave de ensayo sin cifrar o sin su contraseña: revisarla a mano"
+        echo "ESTADO=ya-existia"
+    else
+        (umask 077; printf 'ZOKA_AUTHORITY_PASSWORD=%s\n' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" > "$ETC/ensayo-authority.env")
+        chown root:root "$ETC/ensayo-authority.env"
+        runuser -u "$USR" -- "$BIN" quantic-pq-node authority-keygen --network mainnet \
+            --authority "$ENSAYO/authority" --label "$label" > "$ENSAYO/autoridad-publica.json"
+        (set -a; . "$ETC/ensayo-authority.env"; set +a
+         runuser -u "$USR" -w ZOKA_AUTHORITY_PASSWORD -- "$BIN" quantic-pq-node authority-encrypt \
+             --authority "$ENSAYO/authority" > /dev/null)
+        ensayo_clave_cifrada || die "la clave de ensayo no quedó cifrada"
+        local f
+        for f in "$ENSAYO"/authority/*.plain-backup; do
+            [ -e "$f" ] && shred -u "$f"
+        done
+        echo "ESTADO=creada"
+    fi
+    echo "ENTRADA=$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1]))["entry"]))' "$ENSAYO/autoridad-publica.json")"
+}
+
+ensayo_encender() {
+    local autoridad="${1:?ensayo-encender <autoridad.json> <manifiesto.json> <apertura> <genesis-block.json>}"
+    local manifiesto="${2:?}" apertura="${3:?}" genesis="${4:?}"
+    systemctl is-active --quiet zoka-mainnet && die "zoka-mainnet está andando: el ensayo no corre al lado de la red real"
+    ensayo_clave_cifrada || die "primero el paso ensayo-clave"
+    [[ "$apertura" =~ ^[0-9]{10}$ ]] || die "la apertura es una hora Unix en segundos"
+    python3 - "$autoridad" "$manifiesto" "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["entry"]["ed25519"])' "$ENSAYO/autoridad-publica.json")" << 'EOF'
+import json, sys
+a = json.load(open(sys.argv[1]))
+assert a.get("schema") == "zoka-quantic-checkpoint-authority-v1", "autoridad: schema"
+assert a.get("chain_id") == "zoka-quantic-mainnet", "autoridad: chain_id"
+assert 1 <= a["threshold"] <= len(a["keys"]), "autoridad: umbral"
+assert any(k["ed25519"] == sys.argv[3] for k in a["keys"]), "la clave de ensayo de este VPS no está en el archivo"
+m = json.load(open(sys.argv[2]))
+assert m.get("schema") == "zoka-quantic-stark-network-v1", "manifiesto: schema"
+assert m.get("chain_id") == "zoka-quantic-mainnet", "manifiesto: chain_id"
+assert m.get("seed_nodes"), "manifiesto sin semillas"
+EOF
+    install -o root -g "$USR" -m 0644 "$autoridad" "$ENSAYO/autoridad.json"
+    install -o root -g "$USR" -m 0644 "$manifiesto" "$ENSAYO/manifiesto.json"
+    echo "$apertura" > "$ENSAYO/apertura"
+    if [ -d "$ENSAYO/db" ]; then
+        echo "GENESIS=la base del ensayo ya existe, no se importa"
+    else
+        install -o "$USR" -g "$USR" -m 0644 "$genesis" "$ENSAYO/genesis-block.json"
+        runuser -u "$USR" -- env ZOKA_PRE_GENESIS=yes "$BIN" quantic-pq import-block --db "$ENSAYO/db" \
+            --network mainnet --in "$ENSAYO/genesis-block.json"
+        echo "GENESIS=importado"
+    fi
+    escribir_unidad_ensayo
+    local since i started=no
+    since="$(date '+%Y-%m-%d %H:%M:%S')"
+    systemctl restart zoka-mainnet-ensayo
+    for i in $(seq 1 30); do
+        sleep 4
+        if journalctl -u zoka-mainnet-ensayo -o cat --no-pager --since "$since" | grep '^{"announce"' | tail -1 \
+            | grep -q '"checkpoint_authority":true'; then
+            started=yes
+            break
+        fi
+    done
+    echo "SERVICIO=$(systemctl is-active zoka-mainnet-ensayo)"
+    [ "$started" = yes ] || die "el nodo del ensayo no se anunció como autoridad en 2 minutos: mirar journalctl -u zoka-mainnet-ensayo"
+    echo "AUTORIDAD=si"
+    curl -s --max-time 10 "http://$API/status" | head -c 300; echo
+}
+
+ensayo_tesoreria() {
+    local src="${1:?ensayo-tesoreria <archivo .json>}"
+    [ "$(cat "$ETC/rol" 2>/dev/null)" = explorador ] || die "la tesorería va solo en el nodo del explorador"
+    [ -s "$ENSAYO/apertura" ] || die "primero el paso ensayo-encender"
+    python3 - "$src" << 'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d.get("schema") == "zoka-quantic-treasury-v1", "schema"
+assert d.get("chain_id") == "zoka-quantic-mainnet", "chain_id"
+labels = [w["label"] for w in d["wallets"]]
+assert len(labels) == 3 and len(set(labels)) == 3, "tres billeteras distintas"
+EOF
+    install -o root -g "$USR" -m 0644 "$src" "$ENSAYO/treasury.json"
+    escribir_unidad_ensayo
+    systemctl restart zoka-mainnet-ensayo
+    sleep 8
+    echo "TESORERIA=instalada; SERVICIO=$(systemctl is-active zoka-mainnet-ensayo)"
+}
+
+ensayo_apagar() {
+    systemctl stop zoka-mainnet-ensayo 2> /dev/null || true
+    systemctl disable zoka-mainnet-ensayo > /dev/null 2>&1 || true
+    [ -e "$ENSAYO_UNIT" ] && rm -f "$ENSAYO_UNIT"
+    systemctl daemon-reload
+    local f
+    for f in "$ENSAYO"/authority/checkpoint-authority.key "$ENSAYO"/authority/checkpoint-authority-mldsa.key "$ETC/ensayo-authority.env"; do
+        [ -e "$f" ] && shred -u "$f"
+    done
+    echo "SERVICIO=$(systemctl is-active zoka-mainnet-ensayo 2>/dev/null || true)"
+    echo "CLAVE_ENSAYO=borrada"
+    # La base del ensayo no la borra el kit: es una carpeta, se borra a mano.
+    [ -d "$ENSAYO" ] && echo "QUEDA=$ENSAYO ($(du -sh "$ENSAYO" | cut -f1)): borrarla a mano cuando el ensayo termine"
+    return 0
+}
+
 estado() {
     echo "HOST=$(hostname)"
     [ -x "$BIN" ] && echo "VERSION=$("$BIN" --version)" || echo "VERSION=no instalado"
     echo "ROL=$(cat "$ETC/rol" 2>/dev/null || echo -)"
     echo "SERVICIO=$(systemctl is-active zoka-mainnet 2>/dev/null || true) / $(systemctl is-enabled zoka-mainnet 2>/dev/null || true)"
     echo "TUNEL=$(systemctl is-active zoka-mainnet-tunnel 2>/dev/null || true)"
+    echo "ENSAYO=$(systemctl is-active zoka-mainnet-ensayo 2>/dev/null || true)"
     clave_cifrada && echo "CLAVE=cifrada" || echo "CLAVE=no"
     [ -s "$ETC/semilla-publica.json" ] && echo "SEMILLA=$(cat "$ETC/semilla-publica.json")"
     [ -d "$DATA/db" ] && echo "BASE=$(du -sh "$DATA/db" | cut -f1)"
@@ -329,5 +507,9 @@ case "$paso" in
     tunel) tunel "$@" ;;
     encender) encender "$@" ;;
     estado) estado ;;
-    *) die "paso: preparar | clave | tesoreria | tunel | encender | estado" ;;
+    ensayo-clave) ensayo_clave "$@" ;;
+    ensayo-encender) ensayo_encender "$@" ;;
+    ensayo-tesoreria) ensayo_tesoreria "$@" ;;
+    ensayo-apagar) ensayo_apagar ;;
+    *) die "paso: preparar | clave | tesoreria | tunel | encender | estado | ensayo-clave | ensayo-encender | ensayo-tesoreria | ensayo-apagar" ;;
 esac

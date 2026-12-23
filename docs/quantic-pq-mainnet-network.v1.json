@@ -4,10 +4,29 @@
   "chain_id": "zoka-quantic-mainnet",
   "alpn": "/zoka/quantic-stark/3",
   "transport": "iroh QUIC with mandatory X25519MLKEM768 TLS and an ML-DSA-65 server signature bound to each connection. Relays (Zoka's relay1 and relay2, and n0's) and address lookup by n0, so no node needs an open port; seeds with a public IP and a fixed UDP port (--bind) also list it, and are reached without n0.",
-  "seed_nodes": [],
+  "seed_nodes": [
+    {
+      "label": "seed1",
+      "operator": "Zoka Network",
+      "endpoint_id": "bbec76ab93e7a3b36d6489b8a22ac2bcffbd94fc1bdf372a46fec8589633ea2b",
+      "ml_dsa_key_id": "9ade15cf20f4ed4e87df228764dba89a341be993569396c77cc339ca7c1b0ced",
+      "direct_addresses": ["13.140.206.10:4435"],
+      "status": "active",
+      "note": "The explorer node, on a server (Contabo, EU), next to the testnet's seed2. One of the three checkpoint authority keys."
+    },
+    {
+      "label": "seed2",
+      "operator": "Zoka Network",
+      "endpoint_id": "bec09278e89174876e9eb881af828f540da3ac09333c5adc5aa640d2cf974508",
+      "ml_dsa_key_id": "80b51e211e1254a824264b6d002a94f13259a41bdb9d9d5c5c51c885128eb45a",
+      "direct_addresses": ["13.140.206.11:4435"],
+      "status": "active",
+      "note": "A server (Contabo, EU) that serves the chain without mining, next to the testnet's seed3. One of the three checkpoint authority keys."
+    }
+  ],
   "notes": [
     "Zoka Quantic Mainnet: the protocol of Zoka Quantic Testnet v3 with proof v4 from block 1, network 1 (addresses ZQ..., always 63 characters with the customer code inside; full addresses ZQKEY...; coin ZOKA), RandomX (XMRig) and ASERT anchored on block 2. It never restarts: every change is an upgrade by height, tried on the testnet first.",
-    "Pre-genesis: no block 1 is fixed in the binary yet, so no node serves this chain except a rehearsal (--pre-genesis yes). The seeds are added here, with their endpoint id and ML-DSA key id (`quantic-pq-node identity`), before the launch (docs/MAINNET-GENESIS.md).",
+    "Pre-genesis: no block 1 is fixed in the binary yet, so no node serves this chain except a rehearsal (--pre-genesis yes). The seeds are pinned here by their iroh endpoint id and the key id (blake3) of their ML-DSA-65 public key (`quantic-pq-node identity`); they serve the chain from the launch (docs/MAINNET-GENESIS.md).",
     "Peers learned from other nodes are dialed and authenticated before they are shared. Blocks are validated locally whoever serves them."
   ]
 }
