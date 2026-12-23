@@ -785,10 +785,17 @@ impl Mempool {
         self.transactions.insert(txid, tx);
         Ok(())
     }
+    /// After a tip change or a reorganization: drops what the new tip no
+    /// longer takes (a nullifier a block spent, an anchor out of the window, a
+    /// proof version the next block refuses) without verifying any proof
+    /// again. Each proof was verified when its payment came in
+    /// ([`Self::insert`], [`Self::restore`]) and does not depend on the tip;
+    /// verifying all of them here kept a node with a full mempool locked for
+    /// tens of seconds at every block.
     pub fn revalidate(&mut self, state: &impl LedgerState) {
         let mut gone = Vec::new();
         self.transactions.retain(|txid, tx| {
-            let keep = rules::check_transfer(state, tx).is_ok();
+            let keep = rules::check_transfer_unproved(state, tx).is_ok();
             if !keep {
                 gone.push(mempool_key(txid));
             }
@@ -1623,10 +1630,10 @@ mod tests {
     }
 }
 
-/// Pruebas de la revisión final antes del génesis
-/// (`docs/REVISION-FINAL-MAINNET.md`). Cada una afirma lo que debería pasar
-/// y hoy falla, por eso van con `#[ignore]`: se corren con
-/// `cargo test --features quantic-pq --lib revision_final -- --ignored`.
+/// Tests of the final review before the genesis
+/// (`docs/REVISION-FINAL-MAINNET.md`). Each one asserts what should happen;
+/// R1 to R4 failed before their fixes and stay as regression tests, with M1:
+/// `cargo test --features quantic-pq --lib revision_final`.
 #[cfg(test)]
 mod revision_final {
     use super::*;
@@ -1866,5 +1873,123 @@ mod revision_final {
             "{again:?}"
         );
         history.unwrap();
+    }
+
+    /// M1. When the tip changes, the mempool drops what the new tip rules
+    /// out (a payment whose nullifier a block spent, one whose anchor left
+    /// the window, one whose proof version the next block refuses) without
+    /// verifying any proof again. Here each proof is corrupted after its
+    /// payment entered: a pool that verified them again would drop them all
+    /// at the first block, and this one keeps those the tip still takes.
+    #[test]
+    fn the_mempool_follows_the_tip_without_verifying_proofs_again() {
+        use protocol::{
+            ledger::{
+                conventional_fee, proof_version_allowed, proof_version_for, ATOMS, PROOF_V3_GRACE,
+                REGTEST_PROOF_V4_HEIGHT,
+            },
+            model::Input,
+            transaction::{transfer, Payment},
+            PROOF_V3,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let alice = Account::from_seed(&[78; 32], 3, 0).unwrap();
+        let bob = Account::from_seed(&[79; 32], 3, 0).unwrap().address();
+        // Block 1 pays alice the premine, blocks 2 to 4 a reward each, in the
+        // tree from block 4 to 6 (regtest rewards wait two blocks).
+        let paid = chain(&db, 6, &alice.address());
+        let next = |tip: &Block, txs: Vec<Transaction>| -> Block {
+            let time = T0 + 120 * (tip.header.block_height + 1);
+            let block = mine(&db, P, tip, &bob, txs, time).unwrap();
+            apply_block(&db, CHAIN, &block).unwrap();
+            block
+        };
+        // Alice spends the first output of `source`'s coinbase, anchored on `tip`.
+        let spend = |tip: &Block, source: &Block, version: u32| -> Transaction {
+            let ledger = full_ledger(&db, P, tip).unwrap();
+            let cb = decode(source).unwrap().remove(0);
+            let commitment = cb.statement.commitments[0];
+            let (note, _) = alice.receive(commitment, &cb.envelopes[0]).unwrap();
+            let position = (0..ledger.tree.len() as u32)
+                .find(|&i| ledger.tree.commitment(i) == Some(commitment))
+                .unwrap();
+            let (fee, value) = (conventional_fee(1, 2), note.value);
+            transfer(
+                &alice,
+                ledger.tree.root(),
+                vec![Input {
+                    key: alice.spend.clone(),
+                    note,
+                    path: ledger.tree.path(position).unwrap(),
+                }],
+                vec![
+                    Payment::new(bob.clone(), ATOMS),
+                    Payment::new(alice.address(), value - ATOMS - fee),
+                ],
+                fee,
+                version,
+            )
+            .unwrap()
+        };
+        // Admitted with a valid proof, then broken in the pool: from here on
+        // only a pool that verified proofs again would drop it for that.
+        let admit = |pool: &mut Mempool, tip: &Block, tx: &Transaction| {
+            pool.insert(&branch(&db, P, tip).unwrap(), tx.clone()).unwrap();
+            let held = pool.transactions.get_mut(&tx.txid()).unwrap();
+            let middle = held.proof.proof.len() / 2;
+            held.proof.proof[middle] ^= 0xff;
+        };
+
+        let mut pool = Mempool::default();
+        let mut tip = paid[5].clone();
+        let version = proof_version_for(3, 7);
+        let mined = spend(&tip, &paid[0], version);
+        let stale = spend(&tip, &paid[1], version);
+        admit(&mut pool, &tip, &mined);
+        admit(&mut pool, &tip, &stale);
+        let broken = pool.get(&stale.txid()).unwrap().clone();
+        assert!(
+            rules::check_transfer(&branch(&db, P, &tip).unwrap(), &broken).is_err(),
+            "the corrupted proof no longer verifies"
+        );
+
+        // Block 7 spends `mined` (its own copy, proof intact): it leaves the
+        // pool, and `stale` stays.
+        tip = next(&tip, vec![mined.clone()]);
+        pool.revalidate(&branch(&db, P, &tip).unwrap());
+        assert!(!pool.contains(&mined.txid()));
+        assert!(pool.contains(&stale.txid()));
+
+        // `stale` stays while its anchor is in the window, and leaves with it.
+        let anchor = stale.statement.anchor;
+        let last_v3 = REGTEST_PROOF_V4_HEIGHT + PROOF_V3_GRACE - 1;
+        let mut left_at = None;
+        while tip.header.block_height + 2 < u64::from(last_v3) {
+            tip = next(&tip, vec![]);
+            let ledger = branch(&db, P, &tip).unwrap();
+            pool.revalidate(&ledger);
+            let height = tip.header.block_height;
+            assert_eq!(pool.contains(&stale.txid()), ledger.contains_anchor(&anchor), "at {height}");
+            if left_at.is_none() && !pool.contains(&stale.txid()) {
+                left_at = Some(height);
+            }
+        }
+        assert_eq!(left_at, Some(6 + ANCHOR_WINDOW as u64));
+        assert!(pool.is_empty());
+
+        // A version 3 proof for block 106: the last block that takes one is
+        // 107 (`PROOF_V3_GRACE` blocks after the switch to version 4).
+        assert!(proof_version_allowed(3, last_v3, PROOF_V3));
+        assert!(!proof_version_allowed(3, last_v3 + 1, PROOF_V3));
+        let old = spend(&tip, &paid[2], PROOF_V3);
+        admit(&mut pool, &tip, &old);
+        tip = next(&tip, vec![]);
+        pool.revalidate(&branch(&db, P, &tip).unwrap());
+        assert!(pool.contains(&old.txid()), "block {} still takes it", last_v3);
+        tip = next(&tip, vec![]);
+        pool.revalidate(&branch(&db, P, &tip).unwrap());
+        assert!(!pool.contains(&old.txid()), "block {} no longer does", last_v3 + 1);
+        assert!(pool.is_empty());
     }
 }
