@@ -1609,3 +1609,212 @@ mod tests {
         assert_eq!(commitment::STATE_PREFIX, PREFIX);
     }
 }
+
+/// Pruebas de la revisión final antes del génesis
+/// (`docs/REVISION-FINAL-MAINNET.md`). Cada una afirma lo que debería pasar
+/// y hoy falla, por eso van con `#[ignore]`: se corren con
+/// `cargo test --features quantic-pq --lib revision_final -- --ignored`.
+#[cfg(test)]
+mod revision_final {
+    use super::*;
+    use crate::checkpoint_authority::{accept_signed_checkpoint, AuthorityKeys, SignedCheckpoint};
+    use crate::state::chain::{
+        apply_block, apply_block_with_expected_difficulty, validate_mainnet_checkpoint_history,
+        ChainError,
+    };
+    use protocol::wallet::Account;
+
+    const P: Profile = Profile::REGTEST;
+    const CHAIN: &str = P.chain_id;
+    const T0: u64 = 1_700_000_000;
+
+    /// Blocks 1..=`len` mined and applied on `db`, two minutes apart.
+    fn chain(db: &RocksDbStorage, len: u64, to: &Address) -> Vec<Block> {
+        let mut blocks: Vec<Block> = Vec::new();
+        for height in 1..=len {
+            let parent = blocks.last().cloned().unwrap_or_else(|| P.genesis_parent());
+            let block = mine(db, P, &parent, to, vec![], T0 + 120 * height).unwrap();
+            apply_block(db, CHAIN, &block).unwrap();
+            blocks.push(block);
+        }
+        blocks
+    }
+
+    /// The latest checkpoint at `block`, accepted as a node accepts one.
+    fn checkpoint_at(db: &RocksDbStorage, block: &Block) {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let checkpoint =
+            SignedCheckpoint::sign(&key, CHAIN, block.header.block_height, &block.header.hash);
+        accept_signed_checkpoint(db, CHAIN, &checkpoint, &AuthorityKeys::ed25519_only(key.verifying_key()))
+            .unwrap();
+    }
+
+    /// R1. A heavier branch that forks below the latest checkpoint and stays
+    /// under its height reorganizes the node below the checkpoint. ASERT lets
+    /// a miner with more hashrate than the rest build such a branch (blocks
+    /// dated close together are harder); here the forced difficulty that the
+    /// tests use stands in for that.
+    #[test]
+    #[ignore = "R1: hoy el nodo se reorganiza por debajo del checkpoint"]
+    fn a_heavier_branch_below_the_checkpoint_does_not_reorganize_the_node() {
+        // On the mainnet's ASERT, 20 blocks dated a second apart carry more
+        // work than 24 on schedule: the honest tip with its checkpoint 3
+        // blocks under it can be outweighed by a shorter branch.
+        {
+            use super::super::difficulty::{
+                asert_target, halflife_secs, initial_difficulty_bits, target_for_bits,
+                work_for_target,
+            };
+            use zoka_quantic::Network;
+            let initial = target_for_bits(initial_difficulty_bits(Network::Mainnet));
+            let halflife = halflife_secs(Network::Mainnet);
+            let honest: u128 = (0..24)
+                .map(|k| work_for_target(&asert_target(&initial, 120 * k, k, halflife)))
+                .sum();
+            let squeezed: u128 = (0..20)
+                .map(|k| work_for_target(&asert_target(&initial, k, k, halflife)))
+                .sum();
+            assert!(squeezed > honest, "{squeezed} <= {honest}");
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let alice = Account::from_seed(&[71; 32], 3, 0).unwrap().address();
+        let mallory = Account::from_seed(&[72; 32], 3, 0).unwrap().address();
+        let a = chain(&db, 8, &alice);
+        // The checkpoint 3 blocks under the tip, as the authority signs it.
+        checkpoint_at(&db, &a[4]);
+        assert_eq!(a[4].header.block_height, 5);
+
+        // Mallory forks at block 2 with one block of more work, height 3.
+        let harder = super::super::difficulty::to_compact(
+            &super::super::difficulty::target_for_bits(14),
+        );
+        let mut b3 = template(&db, P, &a[1], &mallory, vec![], a[1].header.timestamp + 1).unwrap();
+        super::super::solve_pow(CHAIN, &mut b3, harder).unwrap();
+        let applied = apply_block_with_expected_difficulty(&db, CHAIN, &b3, harder);
+
+        // Today: the node takes it, its tip is block 3 of Mallory's branch,
+        // block 5 (the checkpoint) is no longer canonical, and the history
+        // check sees nothing wrong because the chain is under its height.
+        let tip = db.get_last_block_hash().unwrap();
+        let height = db.get_chain_height().unwrap();
+        let history = validate_mainnet_checkpoint_history(&db, CHAIN);
+        // And then: miners extend Mallory's branch up to block 4, and the
+        // template for block 5 contradicts the checkpoint, so every node that
+        // took the branch pauses mining with nothing heavier to go back to.
+        let halted = if tip == b3.header.hash {
+            let b4 = mine(&db, P, &b3, &alice, vec![], b3.header.timestamp + 1).unwrap();
+            apply_block(&db, CHAIN, &b4).unwrap();
+            template(&db, P, &b4, &alice, vec![], b4.header.timestamp + 1).err()
+        } else {
+            None
+        };
+        assert!(
+            applied.is_err() && tip == a[7].header.hash,
+            "reorganized below the checkpoint at 5: {applied:?}, tip height {height}, \
+             history check {history:?}, then block 5: {halted:?}"
+        );
+    }
+
+    /// R2. A lighter side block that forks below the latest checkpoint is
+    /// validated and stored, though no node will ever follow it: at the
+    /// minimum difficulty (12 bits on the mainnet) anyone fills a node's disk
+    /// with them, and each one walks its branch down to the fork.
+    #[test]
+    #[ignore = "R2: hoy se guarda una rama lateral por debajo del checkpoint"]
+    fn a_side_block_below_the_checkpoint_is_refused_without_storing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let alice = Account::from_seed(&[73; 32], 3, 0).unwrap().address();
+        let mallory = Account::from_seed(&[74; 32], 3, 0).unwrap().address();
+        let a = chain(&db, 8, &alice);
+        checkpoint_at(&db, &a[4]);
+        let b3 = mine(&db, P, &a[1], &mallory, vec![], a[1].header.timestamp + 1).unwrap();
+        let applied = apply_block(&db, CHAIN, &b3);
+        let stored = db.block_exists(&b3.header.hash).unwrap();
+        assert!(
+            !stored && !matches!(applied, Err(ChainError::SideBranchNotHeavier { .. })),
+            "stored a side block under the checkpoint: {applied:?}"
+        );
+    }
+
+    /// R3. Extending the tip writes the block, its canonical index, its
+    /// metadata, its nullifiers and the head one after another. A node that
+    /// stops after the first two (a crash, a kill, a power cut) never moves
+    /// again: the block is "already known" and its child has no parent
+    /// metadata.
+    #[test]
+    #[ignore = "R3: hoy un corte entre escrituras deja al nodo trabado"]
+    fn a_node_cut_halfway_through_a_block_follows_the_chain_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let alice = Account::from_seed(&[75; 32], 3, 0).unwrap().address();
+        let a = chain(&db, 2, &alice);
+        let b3 = mine(&db, P, &a[1], &alice, vec![], T0 + 360).unwrap();
+        // What `apply_block` writes first for a block that extends the tip:
+        // its STARK record and meta, then the body and the height index.
+        let validated = validate(&db, P, &b3, &a[1]).unwrap();
+        store(&db, &b3, &validated).unwrap();
+        db.save_block(&b3).unwrap();
+        // ...and the process stops there. After the restart:
+        let again = apply_block(&db, CHAIN, &b3);
+        let b4 = mine(&db, P, &b3, &alice, vec![], T0 + 480).unwrap();
+        let child = apply_block(&db, CHAIN, &b4);
+        assert!(
+            child.is_ok() || again.is_ok(),
+            "stuck at height {}: block 3 {again:?}, block 4 {child:?}",
+            db.get_chain_height().unwrap()
+        );
+    }
+
+    /// R4. A node that held a heavier branch before the checkpoint ruled it
+    /// out goes to the signed branch with the next block of it, as it should;
+    /// but when someone sends it the tip of the old branch again, the known
+    /// block is promoted by work alone, without looking at the checkpoint.
+    #[test]
+    #[ignore = "R4: hoy un bloque ya guardado vuelve a promoverse contra el checkpoint"]
+    fn a_known_branch_that_contradicts_the_checkpoint_is_not_promoted_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let alice = Account::from_seed(&[76; 32], 3, 0).unwrap().address();
+        let mallory = Account::from_seed(&[77; 32], 3, 0).unwrap().address();
+        let common = chain(&db, 2, &alice);
+
+        // Mallory's branch, blocks 3 to 7: the node's chain for now.
+        let mut theirs = vec![common[1].clone()];
+        for k in 1..=5u64 {
+            let parent = theirs.last().unwrap().clone();
+            let block = mine(&db, P, &parent, &mallory, vec![], T0 + 240 + 120 * k).unwrap();
+            apply_block(&db, CHAIN, &block).unwrap();
+            theirs.push(block);
+        }
+        // The branch everyone else follows, blocks 3 to 5, lighter: kept aside.
+        let mut ours = vec![common[1].clone()];
+        for k in 1..=3u64 {
+            let parent = ours.last().unwrap().clone();
+            let block = mine(&db, P, &parent, &alice, vec![], T0 + 241 + 120 * k).unwrap();
+            let side = apply_block(&db, CHAIN, &block);
+            assert!(matches!(side, Err(ChainError::SideBranchNotHeavier { .. })), "{side:?}");
+            ours.push(block);
+        }
+
+        // The authority signs block 4 of that branch; the node's chain
+        // contradicts it, and the next block of the signed branch moves it.
+        checkpoint_at(&db, &ours[2]);
+        assert!(validate_mainnet_checkpoint_history(&db, CHAIN).is_err());
+        let six = mine(&db, P, &ours[3], &alice, vec![], T0 + 241 + 120 * 4).unwrap();
+        apply_block(&db, CHAIN, &six).unwrap();
+        assert_eq!(db.get_last_block_hash().unwrap(), six.header.hash);
+        validate_mainnet_checkpoint_history(&db, CHAIN).unwrap();
+
+        // Mallory sends the tip of her branch again.
+        let again = apply_block(&db, CHAIN, theirs.last().unwrap());
+        let tip = db.get_last_block_hash().unwrap();
+        let history = validate_mainnet_checkpoint_history(&db, CHAIN);
+        assert!(
+            tip == six.header.hash,
+            "back on the branch the checkpoint rules out: {again:?}, history check {history:?}"
+        );
+    }
+}
