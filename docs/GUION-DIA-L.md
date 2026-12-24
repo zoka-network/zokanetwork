@@ -207,6 +207,12 @@ confirme cada uno (el vuelto paga el siguiente):
 - 1.000.000 a Comunidad;
 - 500.000 a Operaciones.
 
+El destino se pega como clave de pago completa (`ZQKEY…`, la del archivo de la
+tesorería), no como dirección corta: la corta se resuelve en el directorio y
+las billeteras creadas sin conexión no están publicadas. En el ensayo 4 el
+primer pago a la corta falló con «neither this node nor its peers know that
+short address» hasta publicarlas.
+
 Mientras un pago no se mina, el saldo dice «In a payment not yet mined» y lo
 gastable puede marcar 0: es el vuelto en camino, no una pérdida.
 
@@ -214,6 +220,20 @@ gastable puede marcar 0: es el vuelto en camino, no una pérdida.
 
 - La dificultad estable.
 - La página Tesorería con los tres movimientos y el circulante.
+
+## Ensayo 4 (24/12, con T1)
+
+Binario de la rama t1-gastos-a-la-vista (prueba v5 y clave de nullifiers),
+bloque 1 581a7f48…, apertura 1798084800, carpeta `C:\tmp\zoka-ensayo4`.
+
+- El reparto del premine, de a uno: bloques 2, 3 y 4.
+- Un gasto no declarado a propósito (Comunidad, 7 ZOKA, `send --undeclared`,
+  que solo existe antes del génesis): `/treasury` lo da con `declared:false`
+  y montos exactos, y ZokaScan lo marca «Undeclared».
+- ZSilent Mainnet 5.5.1, ZKAPriv Mainnet (motor armv7 con T1) y la billetera
+  web restauran o reciben, envían con prueba v5 y se ven entre ellas.
+- El kit de exchanges: depósito con código 42 finalizado por checkpoint y
+  retiro idempotente por `request_id`.
 
 ## Pruebas contra el ensayo 3 (se repiten con el código congelado)
 
