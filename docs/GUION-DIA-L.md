@@ -24,10 +24,12 @@ de apertura anunciada.
   - la clave de la PC, cifrada.
   Las palabras de las billeteras van a papel, y los respaldos cifrados y las
   contraseñas, a dos pendrives separados. En la PC no queda ninguna copia.
-- El código congelado (T−7) y probado contra el ensayo 3: binarios, MSI de
-  ZSilent y APK de ZKAPriv.
-- **El ensayo 3 apagado y limpio** (ver al final): si queda algo, choca con
-  la mainnet real.
+- El código congelado y probado contra el ensayo: binarios, MSI de ZSilent y
+  APK de ZKAPriv. Se adelantó al 24/12 contra el ensayo 4 (tabla de abajo).
+  En T−7 se confirma que `main` sigue en el commit congelado; si cambió algo,
+  se repite la tabla.
+- **El ensayo apagado y limpio** (ver al final): si queda algo, choca con la
+  mainnet real.
 - TA elegida y el anuncio aprobado. Desde el 23/12 los decido yo; TA se
   anuncia una semana antes.
 
@@ -95,8 +97,11 @@ python scripts/mainnet-genesis.py --zoka target\release\zoka.exe --to ZQKEY… -
    Arma el WASM desde este repo, ya con el génesis, compila las dos en modo
    mainnet y revisa la CSP, el no-transform y el génesis en la billetera. El
    cambio de `src/wasm` de la billetera va en el commit del día. Se prueba
-   con `E2E_NETWORK=mainnet E2E_URL=<copia local> node scripts/e2e-browser.mjs`
-   en la billetera (contra el ensayo 3 pasó el 23/12).
+   con `E2E_NETWORK=mainnet node scripts/e2e-browser.mjs` en la billetera,
+   que la sirve con `vite preview` y las cabeceras de su `dist/_headers`
+   (contra el ensayo 3 pasó el 23/12 y contra el ensayo 4, el 24/12). Antes
+   de zokawallet a7281d4 `vite preview` mandaba la CSP de la testnet y la
+   página quedaba «Offline».
 
 Cada binario se prueba con su suma contra el ensayo de importación del
 bloque 1 en una base nueva. El MSI y el APK se instalan en la PC y en el
@@ -268,25 +273,31 @@ bloque 1 581a7f48…, apertura 1798084800, carpeta `C:\tmp\zoka-ensayo4`.
 - El kit de exchanges: depósito con código 42 finalizado por checkpoint y
   retiro idempotente por `request_id`.
 
-## Pruebas contra el ensayo 3 (se repiten con el código congelado)
+## Pruebas contra el ensayo (se repiten si cambia el código congelado)
 
-Hechas el 23/12 con la 5.5.1 publicada. En T−7 se repiten con los binarios del
-código congelado, antes de apagar el ensayo. Todo lo de prueba queda en
-`C:\tmp\zoka-ensayo3\prueba-*` y `kit-minero-prueba`.
+La primera vuelta, el 23/12 con la 5.5.1 publicada y el ensayo 3. La segunda,
+el 24/12 con el código congelado (nodo `main` b42af67c, ya con las claves de la
+ceremonia) contra el ensayo 4: era lo de T−7, adelantado. En T−7 se confirma
+que `main` no cambió; si cambió, se repite la tabla antes de apagar el ensayo.
 
-| Qué | Cómo | 23/12 |
-| --- | --- | --- |
-| Nodo de Windows desde cero | `serve --network mainnet --pre-genesis yes --seeds manifiesto.json` con la autoridad y la apertura del ensayo, base e identidad nuevas, API y `--bind` en 127.0.0.1 (sin la alerta del firewall) | baja el bloque 1 de las semillas, llega a la altura de la red en menos de 45 s y acepta el checkpoint; 10 de 10 hashes iguales a los de api.zoka.network |
-| Nodo de Linux desde cero | lo mismo en el Debian de WSL (`wsl --exec bash <script>`: sin `--exec`, wsl pasa el comando por otro shell y las variables llegan vacías) | 8 de 8 hashes iguales |
-| Minero CLI de Windows y de Linux | `build-cli-miner.ps1 -Network mainnet` y `build-cli-miner-linux.sh … mainnet`; una billetera con su `zoka` y `zoka-miner address` | arman, las sumas dan y la dirección es una `ZQ…` de 63 |
-| Servidor RPC de los exchanges | `quantic-pq-wallet-rpc --network mainnet` contra ese nodo | `get_info` dice `zoka-quantic-mainnet` y 5.5.1, sincronizado; `validate_address`, `make_integrated_address` y `get_balance` responden |
-| Billetera web y ZokaScan | `scripts/mainnet-sitios.py compilar --ensayo-genesis … --ensayo-autoridad …` y la prueba del navegador con `E2E_NETWORK=mainnet` | pasa entera; la tesorería se ve con su circulante |
+| Qué | Cómo | 23/12 (ensayo 3) | 24/12 (código congelado, ensayo 4) |
+| --- | --- | --- | --- |
+| Nodo de Windows desde cero | `serve --network mainnet --pre-genesis yes --seeds manifiesto.json` con la autoridad y la apertura del ensayo, base e identidad nuevas, API y `--bind` en 127.0.0.1 (sin la alerta del firewall) | baja el bloque 1 de las semillas, llega a la altura de la red en menos de 45 s y acepta el checkpoint; 10 de 10 hashes iguales a los de api.zoka.network | 15 de 15 hashes iguales, la altura de la red y el checkpoint al día |
+| Nodo de Linux desde cero | lo mismo en el Debian de WSL (`wsl --exec bash <script>`: sin `--exec`, wsl pasa el comando por otro shell y las variables llegan vacías; desde Git Bash, con `MSYS_NO_PATHCONV=1`) | 8 de 8 hashes iguales | 12 de 12 hashes iguales y el checkpoint al día |
+| Minero CLI de Windows y de Linux | `build-cli-miner.ps1 -Network mainnet` y `build-cli-miner-linux.sh … mainnet`; una billetera con su `zoka` y `zoka-miner address` | arman, las sumas dan y la dirección es una `ZQ…` de 63 | lo mismo: 16 de 16 sumas en el de Windows y una `ZQ…` de 63 en los dos |
+| Servidor RPC de los exchanges | `quantic-pq-wallet-rpc --network mainnet` contra ese nodo | `get_info` dice `zoka-quantic-mainnet` y 5.5.1, sincronizado; `validate_address`, `make_integrated_address` y `get_balance` responden | lo mismo, con la altura y el checkpoint de la red; `validate_address` da válidas la corta y la de depósito (código 42) |
+| Billetera web y ZokaScan | `scripts/mainnet-sitios.py compilar --ensayo-genesis … --ensayo-autoridad …` y la prueba del navegador con `E2E_NETWORK=mainnet` | pasa entera; la tesorería se ve con su circulante | pasa entera, solo contacta a api.zoka.network y ningún pedido lleva las palabras; «Check it yourself» de Comunidad en `/treasury` da la entrada, la salida y el gasto no declarado |
+| ZSilent Mainnet (MSI) | `gradlew packageMsi -Pzsilent.network=mainnet` con el `zoka.exe` congelado; instalar, abrir contra el ensayo y recorrer las pantallas | — | el `zoka.exe` de adentro es el congelado; nodo a la altura de la red, checkpoint, saldo y envíos. Se arreglaron cuatro cosas de pantalla (ZSilent `mainnet-apps-550`): el candado decía TESTNET, las pistas del minero eran las de la testnet, el panel de emisión no aparecía y sus cifras se cortaban con «…» |
+| ZKAPriv Mainnet (APK) | motor armeabi-v7a desde el código congelado y el APK de ensayo (`com.zoka.zkapriv.mainnet.benchmark`) en el teléfono de 32 bits | — | abre con sus datos, «MAINNET» y ningún texto de la testnet; lee 27 de 27 bloques de api.zoka.network, «Verified through block 24»; un envío con prueba v5 hecha en el teléfono (6,2 s) entra en el bloque 28 y el checkpoint lo sigue. Una dirección corta que nunca se publicó en el directorio da «Could not resolve the recipient»: es lo esperado |
 
 `build-cli-miner.ps1` suma su línea al `SHA256SUMS.txt` de
 `target\cli-miner\<versión>`: en un ensayo, guardar antes una copia de ese
 archivo y devolverla después.
 
-## Apagar el ensayo 3 (antes del día L)
+## Apagar el ensayo (antes del día L)
+
+El servicio `zoka-mainnet-ensayo` de los VPS es uno solo: hoy corre el
+ensayo 4.
 
 - En los VPS: `-Paso ensayo-apagar` en los dos. La carpeta de la base
   (`/var/lib/zoka-mainnet-ensayo`) la borra el usuario a mano.
@@ -295,7 +306,8 @@ archivo y devolverla después.
   - desinstalar ZSilent Mainnet de ensayo. Comparte el código de
     actualización con la real: si queda instalada con la misma versión, el
     MSI del día L no la reemplaza;
-  - borrar `C:\tmp\zoka-ensayo3` (billeteras y claves descartables).
+  - borrar `C:\tmp\zoka-ensayo3`, `C:\tmp\zoka-ensayo4` y
+    `C:\tmp\zoka-congelado` (billeteras y claves descartables).
 - En el teléfono: desinstalar la app de ensayo
   (`com.zoka.zkapriv.mainnet.benchmark`). Nunca las otras.
 - El CNAME api.zoka.network queda: el día L sirve la mainnet real.
