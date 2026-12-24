@@ -26,8 +26,11 @@
 # descartables; zoka-mainnet y su clave real no se tocan:
 #   -Paso ensayo-clave      la clave de ensayo de cada VPS; deja las entradas
 #                           publicas en scripts\autoridad-ensayo-publicas.json
+#   -Paso ensayo-binario    -Binary <zoka de Linux>: el binario del ensayo, aparte
+#                           del de zoka-mainnet (/usr/local/bin/zoka-mainnet-ensayo)
 #   -Paso ensayo-encender   -AuthorityFile <autoridad.json> -Manifest <manifiesto>
 #                           -Opening <hora Unix> -Genesis <genesis-block.json>
+#                           [-Base db4]: un ensayo nuevo en otra base, sin borrar la vieja
 #   -Paso ensayo-tesoreria  -Treasury <archivo .json>   (solo el VPS 1)
 #   -Paso ensayo-apagar     apaga, borra el servicio y la clave de ensayo
 #
@@ -35,7 +38,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('preparar', 'clave', 'respaldo', 'tesoreria', 'tunel', 'encender', 'estado',
-        'ensayo-clave', 'ensayo-encender', 'ensayo-tesoreria', 'ensayo-apagar')]
+        'ensayo-clave', 'ensayo-binario', 'ensayo-encender', 'ensayo-tesoreria', 'ensayo-apagar')]
     [string]$Paso,
     [string]$Binary = '',
     [string]$Genesis = '',
@@ -46,6 +49,7 @@ param(
     [string]$AuthorityFile = '',
     [string]$Manifest = '',
     [string]$Opening = '',
+    [string]$Base = '',
     [string]$Destino = '',
     [string]$DestinoClave = '',
     [string]$LabelPrefix = 'zoka-',
@@ -221,11 +225,26 @@ switch ($Paso) {
         ConvertTo-Json -InputObject $entries -Depth 3 | Set-Content -Path $outFile -Encoding ascii
         Write-Output "Listo. Entradas publicas de ensayo en $outFile (claves descartables)."
     }
+    'ensayo-binario' {
+        if (-not $Binary) { throw 'falta -Binary (el zoka de Linux del ensayo)' }
+        $Binary = (Resolve-Path $Binary).Path
+        $sha = (Get-FileHash -Algorithm SHA256 $Binary).Hash.ToLower()
+        Write-Output "Binario del ensayo: $Binary"
+        Write-Output "SHA-256: $sha"
+        foreach ($t in $targets) {
+            Write-Output "== $($t.ip)"
+            Send-Kit $t.ip
+            Send-File $t.ip $Binary "$remoteDir/zoka-ensayo.new"
+            Invoke-Remote $t.ip "echo '$sha  $remoteDir/zoka-ensayo.new' | sha256sum -c -" | Write-Output
+            Invoke-Remote $t.ip "bash $remoteDir/mainnet-vps.sh ensayo-binario $remoteDir/zoka-ensayo.new && rm -f $remoteDir/zoka-ensayo.new" | Write-Output
+        }
+    }
     'ensayo-encender' {
         if (-not $AuthorityFile -or -not $Manifest -or -not $Opening -or -not $Genesis) {
             throw 'faltan -AuthorityFile, -Manifest, -Opening y -Genesis'
         }
         if ($Opening -notmatch '^[0-9]{10}$') { throw '-Opening es una hora Unix en segundos' }
+        if ($Base -and $Base -notmatch '^db[a-z0-9-]*$') { throw '-Base se llama db, db4 o parecido' }
         $g = (Resolve-Path $Genesis).Path
         Write-Output "Bloque 1 del ensayo: SHA-256 $((Get-FileHash -Algorithm SHA256 $g).Hash.ToLower())"
         foreach ($t in $targets) {
@@ -234,7 +253,7 @@ switch ($Paso) {
             Send-File $t.ip (Resolve-Path $AuthorityFile).Path "$remoteDir/ensayo-autoridad.json"
             Send-File $t.ip (Resolve-Path $Manifest).Path "$remoteDir/ensayo-manifiesto.json"
             Send-File $t.ip $g "$remoteDir/ensayo-genesis-block.json"
-            Invoke-Remote $t.ip "bash $remoteDir/mainnet-vps.sh ensayo-encender $remoteDir/ensayo-autoridad.json $remoteDir/ensayo-manifiesto.json $Opening $remoteDir/ensayo-genesis-block.json" | Write-Output
+            Invoke-Remote $t.ip "bash $remoteDir/mainnet-vps.sh ensayo-encender $remoteDir/ensayo-autoridad.json $remoteDir/ensayo-manifiesto.json $Opening $remoteDir/ensayo-genesis-block.json $Base" | Write-Output
         }
     }
     'ensayo-tesoreria' {
