@@ -92,7 +92,8 @@ mucho (en la testnet, cuatro veces).
 | Ventana de anclas | 30 bloques (un pago vence si su ancla sale de la ventana) | `ledger::ANCHOR_WINDOW` |
 | Maduración de la coinbase | 60 bloques | `ledger::maturity` |
 | Salidas de la coinbase | Hasta 64 desde el bloque 2 (el 1, el premine, paga a una sola dirección). Si son varias, cada una vale algo. Así un pool les paga a sus mineros en el bloque mismo (decidido el 10/12) | `ledger::coinbase_outputs_allowed`, `model::MAX_COINBASE_OUTPUTS` |
-| Prueba | Versión 4 (la angosta) desde el bloque 1; la versión 3 nunca vale | `ledger::proof_v4_height` |
+| Prueba | Versión 5 desde el bloque 1: la angosta de la testnet con el nullifier sacado de la clave de nullifier, `H(nk ‖ rho)` con `nk = H(clave de gasto)`. Las versiones 3 y 4 nunca valen ([T1-GASTOS-A-LA-VISTA.md](T1-GASTOS-A-LA-VISTA.md), decidido el 23/12) | `ledger::proof_version_allowed`, `model::keyed_nullifiers` |
+| Clave de vista completa | `zqview2…` con la clave de nullifier adentro (contenido versión 2): ve cada gasto de la billetera por su nullifier, se haya declarado o no. La entrante, `zqviewin2…`, no la lleva | `wallet::ViewKey`, `scan::Viewer::add_page2` |
 | Cifrado de las notas | X-Wing (ML-KEM-768 + X25519) | `zoka-pq-pool` |
 
 ## Emisión (decisión D1)

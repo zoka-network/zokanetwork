@@ -4,12 +4,16 @@
 //! bytes to a [`Scanner`]; the key stays in this module's memory and is wiped
 //! when the scanner is freed. The node only ever sees requests for pages that
 //! every visitor downloads alike.
+//!
+//! A full view key of the mainnet carries the nullifier key and reads the
+//! `/scan2` pages instead, the ones with nullifiers: it sees every spend of
+//! its wallet, declared or not ([`Scanner::pages`]).
 #![forbid(unsafe_code)]
 use wasm_bindgen::prelude::*;
 use zeroize::Zeroizing;
 use zoka_pq_pool::{
     integrated::{zoka_id_input, IntegratedAddress},
-    scan::{IncomingViewer, ScanPage, Viewer},
+    scan::{IncomingViewer, ScanPage, ScanPage2, Viewer},
     wallet::{Address, IncomingViewKey, ShortAddress, ViewKey},
 };
 
@@ -109,6 +113,23 @@ impl Scanner {
         .map_err(|e| JsError::new(&e.to_string()))
     }
 
+    /// Which pages it reads: `"scan2"` for a full view key that sees every
+    /// spend (the mainnet's), `"scan"` otherwise. Ask for `/<pages>?from=…`
+    /// and hand them to [`Scanner::add_page2`] or [`Scanner::add_page`].
+    pub fn pages(&self) -> String {
+        match &self.viewer {
+            Reader::Full(viewer) if viewer.sees_spends() => "scan2",
+            _ => "scan",
+        }
+        .into()
+    }
+
+    /// Whether the balance counts every spend, declared or not.
+    #[wasm_bindgen(js_name = seesEverySpend)]
+    pub fn sees_every_spend(&self) -> bool {
+        matches!(&self.viewer, Reader::Full(viewer) if viewer.sees_spends())
+    }
+
     /// The height of the next block it needs: ask for `/scan?from=<next>`.
     pub fn next(&self) -> u32 {
         match &self.viewer {
@@ -120,11 +141,28 @@ impl Scanner {
     /// Read one page (it has to start at [`Scanner::next`]); returns the tip
     /// the node had when it served it.
     pub fn add_page(&mut self, bytes: &[u8]) -> Result<u32, JsError> {
+        if self.pages() != "scan" {
+            return Err(JsError::new("this key reads /scan2 pages"));
+        }
         let page = ScanPage::decode(bytes)
             .map_err(|_| JsError::new("the node sent an unreadable page"))?;
         match &mut self.viewer {
             Reader::Full(viewer) => viewer.add_page(&page),
             Reader::Incoming(viewer) => viewer.add_page(&page),
+        }
+        .map_err(|_| JsError::new("that page does not follow the last one read"))?;
+        Ok(page.tip)
+    }
+
+    /// Read one `/scan2` page (it has to start at [`Scanner::next`]); returns
+    /// the tip the node had when it served it.
+    #[wasm_bindgen(js_name = addPage2)]
+    pub fn add_page2(&mut self, bytes: &[u8]) -> Result<u32, JsError> {
+        let page = ScanPage2::decode(bytes)
+            .map_err(|_| JsError::new("the node sent an unreadable page"))?;
+        match &mut self.viewer {
+            Reader::Full(viewer) => viewer.add_page2(&page),
+            Reader::Incoming(viewer) => viewer.add_page(&page.view()),
         }
         .map_err(|_| JsError::new("that page does not follow the last one read"))?;
         Ok(page.tip)
@@ -166,6 +204,23 @@ mod tests {
         assert_eq!(zoka_id_input_of(MAINNET_TAG_42, 1), MAINNET_TAG_42);
         assert_eq!(address_kind(MAINNET, 2), "");
         assert_eq!(ticker(1), "ZOKA");
+    }
+
+    /// A full view key of the mainnet reads `/scan2`; one of the testnet and
+    /// every incoming key read `/scan`, as before.
+    #[test]
+    fn a_mainnet_full_key_reads_the_pages_with_nullifiers() {
+        use zoka_pq_pool::wallet::Account;
+        let mainnet = Account::from_seed(&[5; 32], 1, 0).unwrap();
+        let testnet = Account::from_seed(&[5; 32], 2, 0).unwrap();
+        let full = Scanner::new(mainnet.view_key().unwrap().encode(), 1).unwrap();
+        assert_eq!(full.pages(), "scan2");
+        assert!(full.sees_every_spend());
+        let incoming = Scanner::new(mainnet.incoming_view_key().unwrap().encode(), 1).unwrap();
+        assert_eq!(incoming.pages(), "scan");
+        assert!(!incoming.sees_every_spend());
+        let old = Scanner::new(testnet.view_key().unwrap().encode(), 2).unwrap();
+        assert_eq!(old.pages(), "scan");
     }
 
     #[test]

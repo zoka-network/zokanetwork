@@ -6,6 +6,12 @@
 //! transfer is also sealed with its sender's outgoing key, so the key also
 //! recognises the wallet's own transfers: what they spent is their outputs
 //! plus their fee, and the balance is exact without the spending key.
+//!
+//! That outgoing envelope is the spender's to seal: a wallet that does not
+//! seal it spends unseen by the key. On a network with keyed nullifiers (the
+//! mainnet) the key carries the nullifier key instead, and a [`Viewer`] reads
+//! the pages with nullifiers ([`ScanPage2`]): it knows each note it received
+//! by its nullifier and sees it go, whatever the envelopes say.
 use crate::{
     crypto::Digest,
     ledger::maturity,
@@ -215,6 +221,10 @@ pub struct Sent {
     pub paid: u64,
     pub change: u64,
     pub fee: u64,
+    /// Whether the spender sealed its outgoing envelope for this key. A key
+    /// with the nullifier key sees the transfer either way, by its
+    /// nullifiers; without one, only declared transfers are seen at all.
+    pub declared: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -235,6 +245,9 @@ pub struct Viewer {
     next: u32,
     received: Vec<Received>,
     sent: Vec<Sent>,
+    /// With the nullifier key: the nullifier of each note received and not
+    /// yet seen spent, and its value.
+    unspent: std::collections::HashMap<Digest, u64>,
 }
 impl Viewer {
     pub fn new(key: ViewKey) -> Self {
@@ -243,7 +256,13 @@ impl Viewer {
             next: 1,
             received: Vec::new(),
             sent: Vec::new(),
+            unspent: std::collections::HashMap::new(),
         }
+    }
+    /// Whether it sees every spend (its key has the nullifier key): then it
+    /// reads [`ScanPage2`] with [`Viewer::add_page2`], never [`ScanPage`].
+    pub fn sees_spends(&self) -> bool {
+        self.key.nullifier_key().is_some()
     }
     pub fn key(&self) -> &ViewKey {
         &self.key
@@ -262,7 +281,81 @@ impl Viewer {
         }
         Ok(())
     }
+    /// Read a page with nullifiers; it has to start where the previous one
+    /// ended. The only pages a key with the nullifier key reads.
+    pub fn add_page2(&mut self, page: &ScanPage2) -> Result<(), Error> {
+        if page.network != self.key.network || page.from != self.next {
+            return Err(Error::Network);
+        }
+        for block in &page.blocks {
+            self.add2(block)?;
+        }
+        Ok(())
+    }
+    /// A block without nullifiers: only for a key without the nullifier key,
+    /// which could not use them. A key with it would miss what the spender
+    /// did not declare, so it refuses.
     pub fn add(&mut self, block: &ScanBlock) -> Result<(), Error> {
+        if self.sees_spends() {
+            return Err(Error::Shape);
+        }
+        self.add_declared(block)
+    }
+    /// A block with its nullifiers.
+    pub fn add2(&mut self, block: &ScanBlock2) -> Result<(), Error> {
+        let Some(nk) = self.key.nullifier_key().copied() else {
+            return self.add_declared(&block.view());
+        };
+        if block.height != self.next {
+            return Err(Error::Shape);
+        }
+        let network = self.key.network;
+        for tx in &block.transactions {
+            // What of the wallet this transfer consumed, found by nullifier.
+            let spent = tx
+                .nullifiers
+                .iter()
+                .filter_map(|nf| self.unspent.remove(nf))
+                .fold(0u64, u64::saturating_add);
+            let mut change = 0u64;
+            let mut declared = false;
+            for output in &tx.outputs {
+                if let Ok((note, memo)) = self.key.receive(output.commitment, &output.envelope) {
+                    self.unspent
+                        .insert(note.keyed_nullifier(&nk, network)?, note.value);
+                    if spent > 0 {
+                        change = change.saturating_add(note.value);
+                    }
+                    self.received.push(Received {
+                        height: block.height,
+                        txid: tx.txid,
+                        coinbase: tx.coinbase(),
+                        value: note.value,
+                        memo: memo_text(&memo),
+                    });
+                }
+                if !tx.coinbase() && self.key.recover_sent(output.commitment, &output.envelope).is_ok() {
+                    declared = true;
+                }
+            }
+            if spent > 0 {
+                self.sent.push(Sent {
+                    height: block.height,
+                    txid: tx.txid,
+                    spent,
+                    paid: spent.saturating_sub(change).saturating_sub(tx.fee),
+                    change,
+                    fee: tx.fee,
+                    declared,
+                });
+            }
+        }
+        self.next = block.height.checked_add(1).ok_or(Error::Shape)?;
+        Ok(())
+    }
+    /// What a key without the nullifier key sees: the transfers whose
+    /// outgoing envelope the wallet sealed for itself.
+    fn add_declared(&mut self, block: &ScanBlock) -> Result<(), Error> {
         if block.height != self.next {
             return Err(Error::Shape);
         }
@@ -302,6 +395,7 @@ impl Viewer {
                     paid,
                     change,
                     fee: tx.fee,
+                    declared: true,
                 });
             }
         }
@@ -611,6 +705,111 @@ mod tests {
         other.network = 3;
         assert!(viewer.add_page(&other).is_err());
         assert!(ScanPage::decode(&[page.encode().unwrap(), vec![0]].concat()).is_err());
+    }
+
+    /// The mainnet's view key carries the nullifier key: it sees a spend of
+    /// its wallet that the spender did not declare (no outgoing envelope for
+    /// the key), by the nullifier on the chain. What T1 of the final review
+    /// asked for (`docs/T1-GASTOS-A-LA-VISTA.md`).
+    #[test]
+    fn a_mainnet_view_key_sees_spends_nobody_declared() {
+        let treasury = Account::from_seed(&[21; 32], 1, 0).unwrap();
+        let bob = Account::from_seed(&[22; 32], 1, 0).unwrap();
+        let note_of = |to: &Account, value: u64, from: Option<&Account>, rho: u32| {
+            let (note, envelope) =
+                encrypt_note(&to.address(), value, &[0; MEMO_BYTES], from, Digest([rho; WORDS])).unwrap();
+            let output = ScanOutput {
+                commitment: note.commitment(1).unwrap(),
+                envelope,
+            };
+            (note, output)
+        };
+        let block2 = |height: u32, transactions: Vec<ScanTransaction2>| ScanBlock2 {
+            height,
+            hash: format!("{height:064x}"),
+            prev_hash: format!("{:064x}", height - 1),
+            merkle_root: String::new(),
+            state_root: String::new(),
+            nonce: 0,
+            timestamp: 1_000 + u64::from(height) * 120,
+            transactions,
+        };
+        let (premine, premine_out) = note_of(&treasury, 1_000, None, 1);
+        // Block 2: the treasury pays bob 600 with no outgoing envelope for
+        // itself, and its change of 399 comes back without one either.
+        let (change, change_out) = note_of(&treasury, 399, None, 2);
+        let (_, to_bob) = note_of(&bob, 600, None, 3);
+        let undeclared = ScanTransaction2 {
+            txid: [2; 32],
+            nullifiers: vec![
+                premine.nullifier(&treasury.spend, 1).unwrap(),
+                Digest([77; WORDS]),
+            ],
+            fee: 1,
+            outputs: vec![to_bob, change_out],
+        };
+        // Block 3: then it spends the change, declared this time, 300 to bob.
+        let (_, declared_bob) = note_of(&bob, 300, Some(&treasury), 4);
+        let (_, declared_change) = note_of(&treasury, 98, Some(&treasury), 5);
+        let declared = ScanTransaction2 {
+            txid: [3; 32],
+            nullifiers: vec![change.nullifier(&treasury.spend, 1).unwrap(), Digest([78; WORDS])],
+            fee: 1,
+            outputs: vec![declared_bob, declared_change],
+        };
+        // Someone else's transfer: nullifiers that are not the treasury's.
+        let (_, elsewhere) = note_of(&bob, 5, None, 6);
+        let other = ScanTransaction2 {
+            txid: [4; 32],
+            nullifiers: vec![Digest([79; WORDS]), Digest([80; WORDS])],
+            fee: 1,
+            outputs: vec![elsewhere],
+        };
+        let page = ScanPage2 {
+            network: 1,
+            tip: 3,
+            from: 1,
+            blocks: vec![
+                block2(
+                    1,
+                    vec![ScanTransaction2 {
+                        txid: [1; 32],
+                        nullifiers: vec![],
+                        fee: 0,
+                        outputs: vec![premine_out],
+                    }],
+                ),
+                block2(2, vec![undeclared, other]),
+                block2(3, vec![declared]),
+            ],
+        };
+        let page = ScanPage2::decode(&page.encode().unwrap()).unwrap();
+
+        let key = treasury.view_key().unwrap();
+        assert!(key.nullifier_key().is_some());
+        let mut viewer = Viewer::new(key);
+        assert!(viewer.sees_spends());
+        // Pages without nullifiers would hide the undeclared spend: refused.
+        assert!(viewer.add_page(&page.view()).is_err());
+        viewer.add_page2(&page).unwrap();
+        let seen = viewer.balance();
+        assert_eq!(seen.received_atoms, 1_000 + 399 + 98);
+        assert_eq!(seen.sent_atoms, 1_000 + 399);
+        assert_eq!(seen.balance_atoms, 98);
+        assert_eq!(seen.sent.len(), 2);
+        let first = &seen.sent[0];
+        assert_eq!((first.spent, first.paid, first.change, first.fee), (1_000, 600, 399, 1));
+        assert!(!first.declared, "nobody declared the first spend");
+        let second = &seen.sent[1];
+        assert_eq!((second.spent, second.paid, second.change, second.fee), (399, 300, 98, 1));
+        assert!(second.declared);
+
+        // The key survives its text, nullifier key included.
+        let text = treasury.view_key().unwrap().encode();
+        assert!(text.starts_with("zqview2"));
+        let decoded = ViewKey::decode(&text, 1).unwrap();
+        assert_eq!(decoded.nullifier_key(), treasury.view_key().unwrap().nullifier_key());
+        assert_eq!(decoded.encode(), text);
     }
 
     /// The change of `owner`, marked as [`crate::transaction::transfer`]

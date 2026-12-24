@@ -23,8 +23,12 @@ use p3_field::PrimeField32;
 /// proves. Some unrelated notes come first, so the paths are not those of an
 /// empty tree. Two outputs, as every transfer has.
 pub(super) fn shape(real: usize, inputs: usize) -> (Statement, Witness) {
+    shape_on(3, real, inputs)
+}
+
+/// The same transfer on `network`: on the mainnet its nullifiers are keyed.
+pub(super) fn shape_on(network: u8, real: usize, inputs: usize) -> (Statement, Witness) {
     let (n, m, shape) = (real, TRANSFER_OUTPUTS, inputs);
-    let network = 3;
     let key = SpendKey::from_seed(&[7; 32], network, 0).unwrap();
     let mut tree = NoteTree::new(network).unwrap();
     for other in 0..5 {
@@ -128,9 +132,16 @@ fn intended(program: &Program, r: &[F], public: &[F]) -> Result<(), String> {
             return Err(format!("input {i}: the owner is not its key's"));
         }
         let commitment = note.commitment(network).map_err(|e| e.to_string())?;
-        let mut fields = key.to_vec();
-        fields.extend(note.rho.fields().map_err(|e| e.to_string())?);
-        let nullifier = crypto::hash(crypto::NULLIFIER, network, &fields);
+        let rho = note.rho.fields().map_err(|e| e.to_string())?;
+        let nullifier = if crate::model::keyed_nullifiers(network) {
+            let mut fields = crypto::hash(crypto::NULLIFIER_KEY, network, &key).0.map(F::from_u32).to_vec();
+            fields.extend(rho);
+            crypto::hash(crypto::KEYED_NULLIFIER, network, &fields)
+        } else {
+            let mut fields = key.to_vec();
+            fields.extend(rho);
+            crypto::hash(crypto::NULLIFIER, network, &fields)
+        };
         if nullifier != published(26 + i * WORDS) {
             return Err(format!(
                 "input {i}: the published nullifier is not its note's"
@@ -348,6 +359,51 @@ fn every_change_the_circuit_accepts_is_still_a_legitimate_transfer() {
             "{n}x{m}"
         );
     }
+}
+
+/// The same sweep on the relation of version 5, the mainnet's: its nullifier
+/// is `H(nk ‖ rho)` with `nk = H(key)`, two jobs where version 4 has one.
+#[test]
+fn every_change_the_keyed_circuit_accepts_is_still_a_legitimate_transfer() {
+    for (real, n) in [(1, 2), (2, 2), (3, 4)] {
+        let m = TRANSFER_OUTPUTS;
+        let (statement, witness) = shape_on(1, real, n);
+        let air = TransferAir::keyed(n, m);
+        let at = registers(&air.program);
+        let outcome = sweep(&air, &statement, &witness, &at);
+        eprintln!(
+            "keyed {n}x{m} ({real} real): {} registers, {} changes, {} accepted (all legitimate), {} rejected",
+            at.len(),
+            outcome.tried,
+            outcome.accepted,
+            outcome.rejected
+        );
+        assert!(
+            outcome.unsound.is_empty(),
+            "keyed {n}x{m}: the circuit accepted what is not a transfer:\n{}",
+            outcome.unsound.join("\n")
+        );
+        assert!(outcome.accepted > 100 && outcome.rejected > 1_000, "keyed {n}x{m}");
+    }
+}
+
+/// The keyed circuit without the job that derives `nk` from the key: the
+/// prover picks `nk`, so a note could be spent under many nullifiers. The
+/// sweep has to notice.
+#[test]
+fn the_sweep_finds_a_missing_nullifier_key_derivation() {
+    let (statement, witness) = shape_on(1, 1, 2);
+    let mut air = TransferAir::keyed(2, 2);
+    let nk = air.program.inputs[0].nk.expect("a keyed program has nk");
+    air.program.jobs.retain(|job| job.result != nk);
+    let outcome = sweep(&air, &statement, &witness, &(nk..nk + WORDS).collect::<Vec<_>>());
+    assert!(
+        outcome
+            .unsound
+            .iter()
+            .any(|why| why.contains("published nullifier is not its note's")),
+        "the missing nullifier key derivation went unnoticed"
+    );
 }
 
 /// The sweep has to notice a constraint that went missing. Three circuits,

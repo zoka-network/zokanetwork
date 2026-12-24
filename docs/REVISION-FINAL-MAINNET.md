@@ -50,7 +50,7 @@ ningún código de producción.
 | ID | Severidad | Qué | Consenso | Antes del génesis | Evidencia |
 | --- | --- | --- | --- | --- | --- |
 | R1 | Alto | Una rama más pesada que no llega a la altura del checkpoint reorganiza el nodo por debajo de él, y después la red entera deja de minar | No (elección de cadena local) | Sí | Prueba |
-| T1 | Alto (diseño) | La clave de vista completa no ve los gastos que el dueño no declara: `/treasury` y el circulante pueden mostrar como guardado lo que ya se gastó | Solo el arreglo de fondo | Sí, decidir | Lectura directa |
+| T1 | Alto (diseño) | La clave de vista completa no ve los gastos que el dueño no declara: `/treasury` y el circulante pueden mostrar como guardado lo que ya se gastó | Solo el arreglo de fondo | Arreglado: opción A, decidida el 23/12 ([T1-GASTOS-A-LA-VISTA.md](T1-GASTOS-A-LA-VISTA.md)) | Lectura directa y prueba |
 | R4 | Medio | Un bloque ya guardado de una rama que el checkpoint descarta se vuelve a promover por trabajo, sin mirar el checkpoint | No | Sí | Prueba |
 | R2 | Medio | Los bloques laterales que bifurcan por debajo del checkpoint se validan y se guardan: disco y CPU gratis para un atacante | No | Sí | Prueba |
 | R3 | Medio | Agregar un bloque a la punta no es atómico: un corte entre dos escrituras deja al nodo sin poder seguir a la red | No | Conviene | Prueba |

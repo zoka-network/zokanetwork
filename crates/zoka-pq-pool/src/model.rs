@@ -32,6 +32,22 @@ pub fn transfer_inputs(spent: usize) -> Option<usize> {
         .find(|&inputs| inputs >= spent.max(1))
 }
 
+/// Whether a note's nullifier on `network` comes from the nullifier key
+/// `nk = H(spending key)`, which a full view key carries
+/// ([`crate::wallet::ViewKey`]), instead of from the spending key itself.
+///
+/// With it, a full view key sees every spend of the wallet: it computes the
+/// nullifier of each note it received and finds it on the chain, whatever
+/// the spender put in the outgoing envelope. Spending still needs the
+/// spending key: the circuit proves `owner = H(spending key)` and computes
+/// `nk` from it. Only the mainnet, which has it from its first block: a chain
+/// whose notes were already spent with the other nullifier cannot switch
+/// without letting each of them be spent again (proof version 5,
+/// `docs/T1-GASTOS-A-LA-VISTA.md`).
+pub fn keyed_nullifiers(network: u8) -> bool {
+    network == 1
+}
+
 /// A spending secret has no curve-based public key. The owner tag is a hash.
 /// Its debug representation deliberately contains no witness data.
 pub struct SpendKey(Zeroizing<[u32; WORDS]>);
@@ -61,6 +77,11 @@ impl SpendKey {
     }
     pub fn owner(&self, network: u8) -> Digest {
         crypto::hash(crypto::OWNER, network, &self.fields())
+    }
+    /// `nk = H(spending key)`: what a full view key needs to compute the
+    /// nullifiers of a network with [`keyed_nullifiers`]. It cannot spend.
+    pub fn nullifier_key(&self, network: u8) -> Digest {
+        crypto::hash(crypto::NULLIFIER_KEY, network, &self.fields())
     }
 }
 impl std::fmt::Debug for SpendKey {
@@ -92,10 +113,26 @@ impl Note {
     pub fn commitment(&self, network: u8) -> Result<Digest, Error> {
         commit(network, self.rho, self.value, self.hide(network)?)
     }
+    /// The nullifier that spending this note publishes on `network`:
+    /// `H(spending key ‖ rho)`, or `H(nk ‖ rho)` on a network with
+    /// [`keyed_nullifiers`].
     pub fn nullifier(&self, key: &SpendKey, network: u8) -> Result<Digest, Error> {
+        if keyed_nullifiers(network) {
+            return self.keyed_nullifier(&key.nullifier_key(network), network);
+        }
         let mut fields = key.fields().to_vec();
         fields.extend(self.rho.fields()?);
         Ok(crypto::hash(crypto::NULLIFIER, network, &fields))
+    }
+    /// `H(nk ‖ rho)`: the nullifier on a network with [`keyed_nullifiers`],
+    /// from the nullifier key alone. What a full view key computes.
+    pub fn keyed_nullifier(&self, nk: &Digest, network: u8) -> Result<Digest, Error> {
+        if !keyed_nullifiers(network) {
+            return Err(Error::Network);
+        }
+        let mut fields = nk.fields()?.to_vec();
+        fields.extend(self.rho.fields()?);
+        Ok(crypto::hash(crypto::KEYED_NULLIFIER, network, &fields))
     }
 }
 
