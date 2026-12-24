@@ -5,8 +5,9 @@ Lo manda el usuario; nada de esto se envió.
 
 - **CoinGecko y CoinMarketCap** no listan una testnet: el formulario se llena
   con la mainnet en línea. Los campos de abajo son los que piden los dos.
-  Hasta entonces faltan los que dependen de los servidores (D4): el API y el
-  explorador de la mainnet.
+  Las direcciones de la mainnet ya están decididas: el API en
+  api.zoka.network (18/12), el explorador en explorer.zoka.network y la
+  billetera web en app.zoka.network (23/12).
 - **Blockspot** ya lista «Zoka Quantic (ZKA)». El borrador le avisa que ZKA
   es la moneda de la testnet y que la de la mainnet se llama ZOKA. Se puede
   mandar ya o con el lanzamiento: decide el usuario.
@@ -34,22 +35,23 @@ Max supply:          23,000,000 ZOKA (fixed)
 Premine:             5,000,000 ZOKA in block 1: Development 2,500,000 (500,000 free at launch,
                      2,000,000 released in 24 monthly steps), Liquidity 1,500,000,
                      Community 1,000,000. The treasury wallets' full view keys are public:
-                     anyone can read their balance and movements (<mainnet explorer>/treasury)
+                     anyone can read their balance and movements (https://explorer.zoka.network/treasury)
 Emission:            12 ZOKA per block for blocks 2 to 1,051,201 (about 4 years),
                      then 6 ZOKA per block to block 1,948,801 (about 3.4 years), then fees only
 Circulating supply:  Issued coins minus what the treasury wallets hold
-Supply endpoints:    <mainnet API>/supply/total        issued so far, in ZOKA, plain text
-                     <mainnet API>/supply/circulating  issued minus what the treasury holds
-                     <mainnet API>/treasury            the treasury wallets, as JSON
-Mining API:          <mainnet API>/mining  difficulty, hashrate, block reward and block time
+Supply endpoints:    https://api.zoka.network/supply/total        issued so far, in ZOKA, plain text
+                     https://api.zoka.network/supply/circulating  issued minus what the treasury holds
+                     https://api.zoka.network/treasury            the treasury wallets, as JSON
+Mining API:          https://api.zoka.network/mining  difficulty, hashrate, block reward and block time
 API reference:       https://github.com/zoka-network/zokanetwork/blob/main/docs/API.md
-                     <mainnet API>/supply/max          23000000
+                     https://api.zoka.network/supply/max          23000000
 Mainnet launch:      Q1 2027 (exact date announced a week before)
 Website:             https://zoka.network
-Explorer:            <mainnet explorer>  (testnet: https://zokascan.cc)
+Explorer:            https://explorer.zoka.network  (testnet: https://zokascan.cc)
 Whitepaper:          https://zoka.network/ZOKA_Quantic_Whitepaper.pdf
 Source code:         https://github.com/zoka-network (mirror: https://gitlab.com/zokanetwork)
-Wallets:             ZSilent (Windows), ZKAPriv (Android), web wallet (https://wallet.zoka.network)
+Wallets:             ZSilent (Windows), ZKAPriv (Android), web wallet (https://app.zoka.network;
+                     testnet: https://wallet.zoka.network)
 X:                   https://x.com/zokanetwork
 Discord:             https://discord.gg/uZRPcNb3m7
 Contact:             zokanetwork@proton.me
@@ -69,12 +71,13 @@ Liquidity:          1,500,000 ZOKA  released as it is used for exchange markets;
 Community:          1,000,000 ZOKA  released as it is paid out (bug rewards, grants); no fixed dates
 Until released, these coins sit in the treasury wallets, whose view keys are
 public; the circulating supply leaves them out.
-Live check: <mainnet explorer>/treasury and <mainnet API>/supply/circulating
+Live check: https://explorer.zoka.network/treasury and https://api.zoka.network/supply/circulating
 ```
 
 Antes de mandarla:
 
-- Cambiar `<mainnet API>` y `<mainnet explorer>` por las direcciones reales.
+- Las direcciones ya son las de la mainnet. Antes de mandarla, abrir
+  https://explorer.zoka.network/treasury para ver que responde.
 - Confirmar que los tres `/supply/…` contestan en la mainnet. En la testnet ya
   andan, por ejemplo <https://api.zokascan.cc/supply/circulating>.
 - El premine: los formularios preguntan a quién va y si está bloqueado. Desde

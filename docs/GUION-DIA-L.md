@@ -69,8 +69,9 @@ python scripts/mainnet-genesis.py --zoka target\release\zoka.exe --to ZQKEY… -
    ([MAINNET-GENESIS.md](MAINNET-GENESIS.md), pasos 3 y 4).
 2. Nodo de Linux en el Debian 11 de WSL.
 3. Motor del teléfono (`zkapriv/native/build-android.ps1`) y APK de la
-   mainnet firmado con su clave: `-Pzkapriv.network=mainnet`, la API y el
-   explorador en https, y `-Pzkapriv.checkpointGenesis=<hash del bloque 1>`
+   mainnet firmado con su clave: `-Pzkapriv.network=mainnet`, la API
+   (`https://api.zoka.network`), el explorador (`https://explorer.zoka.network`)
+   y `-Pzkapriv.checkpointGenesis=<hash del bloque 1>`
    (la build lo exige; el motor usa el que trae compilado). Nunca
    `checkpointAuthority`, que es solo de ensayo.
 4. MSI de ZSilent (`-Pzsilent.network=mainnet`, con el `zoka.exe` nuevo).
@@ -78,8 +79,12 @@ python scripts/mainnet-genesis.py --zoka target\release\zoka.exe --to ZQKEY… -
 
    ```text
    python scripts/mainnet-sitios.py compilar --billetera <zokawallet> --explorador <zokaexplorer> ^
-       --url-billetera https://<billetera> --url-explorador https://<explorador> --salida C:\tmp\zoka-dia-l\sitios
+       --salida C:\tmp\zoka-dia-l\sitios
    ```
+
+   Los nombres son los que eligió el usuario el 23/12 y el script los trae
+   por omisión: la billetera en `https://app.zoka.network` y ZokaScan en
+   `https://explorer.zoka.network`.
 
    Arma el WASM desde este repo, ya con el génesis, compila las dos en modo
    mainnet y revisa la CSP, el no-transform y el génesis en la billetera. El
@@ -128,13 +133,17 @@ app.
 
 ### T0 + 3 h 15: sitios y avisos (yo)
 
-- La billetera web y ZokaScan de la mainnet, con los nombres que eligió el
-  usuario. Primero el plan y después `--hacer`:
+- La billetera web en `app.zoka.network` y ZokaScan en
+  `explorer.zoka.network` (elegidos el 23/12). Primero el plan y después
+  `--hacer`:
 
   ```text
-  python scripts/mainnet-sitios.py publicar --salida C:\tmp\zoka-dia-l\sitios ^
-      --dominio-billetera <billetera> --dominio-explorador <explorador> [--dominio-explorador www.<explorador>]
+  python scripts/mainnet-sitios.py publicar --salida C:\tmp\zoka-dia-l\sitios
   ```
+
+  Sin `--dominio-…`, ata cada sitio al nombre con que se compiló. Sin `www.`:
+  el certificado gratis de Cloudflare cubre `*.zoka.network`, pero no
+  `www.explorer.zoka.network`.
 
   Con `CLOUDFLARE_API_TOKEN` (el de `.cloudflare-zoka.env`, que maneja el DNS
   de zoka.network) y `CLOUDFLARE_ACCOUNT_ID` en el entorno, y `wrangler login`
@@ -142,22 +151,19 @@ app.
   proyectos `zokawallet-mainnet` y `zokascan-mainnet`, sube, crea los CNAME,
   ata los dominios y espera a que sirvan lo compilado. Medido el 23/12 con
   dominios de prueba: **71 s** por dominio nuevo.
-- Si la mainnet toma un nombre que hoy usa la testnet, va con `--mudar`: Pages
-  no deja un dominio en dos proyectos, así que se saca del de la testnet y
-  queda **cerca de 1 minuto sin responder** (error 522). Antes, la testnet
-  tiene que estar compilada y publicada en sus nombres nuevos. Ojo: ZKAPriv
-  Testnet abre cada pago en `zokascan.cc/tx/…`, así que con esa opción las
-  apps instaladas mandarían sus pagos al explorador de la mainnet.
-- El token no maneja el DNS de zokascan.cc: si cambia un nombre ahí, el script
-  dice qué CNAME crear a mano en el panel y espera, o se le suma esa zona al
-  token antes del día.
+- La testnet no cambia de nombres (zokascan.cc y wallet.zoka.network), así
+  que no hace falta `--mudar` y nada de la testnet deja de responder. Los dos
+  nombres nuevos están en zoka.network, cuyo DNS maneja el token: el script
+  crea los CNAME solo. `--mudar` queda para mover un dominio que ya esté en
+  otro proyecto (cerca de 1 minuto sin responder, error 522).
 - La mainnet en `NETWORKS` de las alertas por correo: en
   `tools/alerts-worker/wrangler.toml` se suma
-  `{"name":"Zoka Quantic Mainnet","api":"https://api.zoka.network","explorer":"<ZokaScan de la mainnet>"}`
+  `{"name":"Zoka Quantic Mainnet","api":"https://api.zoka.network","explorer":"https://explorer.zoka.network"}`
   y se despliega con `npx wrangler deploy` en la cuenta de Zoka (la que
   publica zoka.network). La primera revisión llega a los 10 min y no tiene que
   mandar correo.
-- zoka.network con los enlaces de descarga.
+- zoka.network con los enlaces de descarga y los de `explorer.zoka.network` y
+  `app.zoka.network` (la sección de la mainnet ya los nombra).
 - El anuncio en Discord, a la hora que diga el usuario.
 
 ### TA − 30 min

@@ -178,7 +178,7 @@ pares y los mineros conectados.
 
 **`show-view-key.cmd`** (Windows) o `./zoka-miner.sh view-key` (Linux) muestra la
 **clave de vista** de tu wallet (`zqview2…`). Pegala en la página **My wallet**
-del explorador de la mainnet (zoka.network tiene el enlace): el explorador baja
+del explorador de la mainnet (https://explorer.zoka.network/wallet): el explorador baja
 las salidas cifradas de la cadena y las abre adentro de tu navegador, así que te
 muestra el saldo y cada pago sin que la clave salga de la página.
 

@@ -5,12 +5,14 @@ Día L (docs/GUION-DIA-L.md): `compilar` en T0 + 10 min, con el génesis ya
 fijado en este repo por mainnet-genesis.py; `publicar` en T0 + 3 h 15.
 
   python scripts/mainnet-sitios.py compilar --billetera <repo zokawallet> \
-      --explorador <repo zokaexplorer> --url-billetera https://<billetera> \
-      --url-explorador https://<explorador> --salida <carpeta nueva>
+      --explorador <repo zokaexplorer> --salida <carpeta nueva>
 
-  python scripts/mainnet-sitios.py publicar --salida <la misma carpeta> \
-      --dominio-billetera <billetera> --dominio-explorador <explorador> \
-      [--dominio-explorador www.<explorador>] [--mudar] [--hacer]
+  python scripts/mainnet-sitios.py publicar --salida <la misma carpeta> [--hacer]
+
+Los nombres los eligió el usuario el 23/12: la billetera en app.zoka.network
+y ZokaScan en explorer.zoka.network (los de la testnet no cambian). Son los
+valores por omisión de --url-billetera y --url-explorador, y `publicar` ata
+cada sitio al nombre con que se compiló si no se le dan dominios.
 
 `compilar`:
 - arma el WASM de la billetera desde este repo (wasm-pack) y lo copia a la
@@ -66,6 +68,8 @@ HASH = re.compile(r"^[0-9a-f]{64}$")
 URL = re.compile(r"^https://[a-z0-9.-]+(:\d+)?$")
 DOMINIO = re.compile(r"^(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$")
 API_TESTNET = "https://api.zokascan.cc"
+# Los nombres de la mainnet, elegidos el 23/12.
+NOMBRES = {"billetera": "https://app.zoka.network", "explorador": "https://explorer.zoka.network"}
 CF = "https://api.cloudflare.com/client/v4"
 PROYECTOS = {"billetera": "zokawallet-mainnet", "explorador": "zokascan-mainnet"}
 
@@ -297,7 +301,11 @@ def plan_y_hacer(args):
         fallar("falta CLOUDFLARE_ACCOUNT_ID en el entorno")
     salida = Path(args.salida)
     sitios = json.loads((salida / "sitios.json").read_text(encoding="utf-8"))
-    dominios = {"billetera": args.dominio_billetera or [], "explorador": args.dominio_explorador or []}
+    dados = {"billetera": args.dominio_billetera, "explorador": args.dominio_explorador}
+    if sitios.get("ensayo") and not all(dados.values()):
+        # Que un ensayo nunca termine en los nombres de la mainnet por olvido.
+        fallar("una salida de ensayo se publica solo en dominios dados a mano: --dominio-billetera y --dominio-explorador")
+    dominios = {n: d or [urllib.parse.urlsplit(sitios["sitios"][n]["url"]).hostname] for n, d in dados.items()}
     proyectos = {"billetera": args.proyecto_billetera, "explorador": args.proyecto_explorador}
     for nombre, lista in dominios.items():
         for dominio in lista:
@@ -422,16 +430,16 @@ def main():
     c = sub.add_parser("compilar", help="WASM con el génesis, las dos webs en modo mainnet y su revisión")
     c.add_argument("--billetera", required=True, help="repo zokawallet")
     c.add_argument("--explorador", required=True, help="repo zokaexplorer")
-    c.add_argument("--url-billetera", required=True)
-    c.add_argument("--url-explorador", required=True)
+    c.add_argument("--url-billetera", default=NOMBRES["billetera"])
+    c.add_argument("--url-explorador", default=NOMBRES["explorador"])
     c.add_argument("--api", default="https://api.zoka.network")
     c.add_argument("--salida", required=True, help="carpeta nueva para lo compilado")
     c.add_argument("--ensayo-genesis", help="solo para un ensayo: el hash de su bloque 1")
     c.add_argument("--ensayo-autoridad", help="solo para un ensayo: su archivo de autoridad")
     p = sub.add_parser("publicar", help="proyectos de Pages, subida, DNS y dominios")
     p.add_argument("--salida", required=True)
-    p.add_argument("--dominio-billetera", action="append", help="se puede repetir")
-    p.add_argument("--dominio-explorador", action="append", help="se puede repetir (por ejemplo, con www.)")
+    p.add_argument("--dominio-billetera", action="append", help="se puede repetir; si no, el nombre con que se compiló")
+    p.add_argument("--dominio-explorador", action="append", help="se puede repetir; si no, el nombre con que se compiló")
     p.add_argument("--proyecto-billetera", default=PROYECTOS["billetera"])
     p.add_argument("--proyecto-explorador", default=PROYECTOS["explorador"])
     p.add_argument("--mudar", action="store_true", help="mover un dominio que está en otro proyecto")
