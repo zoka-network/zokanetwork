@@ -93,6 +93,27 @@ contenido (unos 270 caracteres en vez de 185).
   nullifier `H(nk ‖ rho)`, y el mismo gasto otra vez rechazado.
 - El lector: un gasto de la tesorería sin sobre `outgoing` se ve, con
   `declared: false`, y el saldo da exacto.
+- Lo mismo sobre un libro mayor de verdad: un pago v5 hecho con
+  `transaction::transfer_undeclared` (sin nada para la clave de salida) es
+  válido, y la clave de vista completa lo ve con `declared: false`
+  (`an_undeclared_mainnet_payment_is_valid_and_its_view_key_sees_it`).
+
+### El gasto no declarado del ensayo
+
+Para probarlo en una cadena real, `quantic-pq-wallet send` acepta
+`--undeclared`: el pago sale sin sobre para la clave de salida de la propia
+billetera, como lo armaría un software modificado. Vale **solo en la mainnet
+y solo mientras el binario no tiene el génesis**, igual que las variables de
+la autoridad del ensayo. En la testnet, en regtest o con el génesis fijo, se
+rechaza (`an_undeclared_payment_is_only_for_a_mainnet_rehearsal`). No
+aparece en la ayuda.
+
+```text
+zoka quantic-pq-wallet send --network mainnet --dir <carpeta> --name comunidad --password-file <archivo> --to <ZQ…> --amount 7 --undeclared
+```
+
+Después, la página Tesorería del explorador del ensayo tiene que mostrar ese
+pago como «Undeclared», con el monto exacto.
 - El ensayo 4 de la mainnet en los VPS con los binarios nuevos: ZSilent
   Mainnet, ZKAPriv Mainnet, la billetera web, Bitnex y la tesorería con un
   gasto no declarado a propósito.
