@@ -170,7 +170,8 @@ contraseñas, y nunca muestra un secreto.
 | `encender -Genesis <genesis-block.json>` | día L | VPS 1: importa el bloque 1 y enciende. VPS 2: enciende y lo baja del VPS 1. Si el binario no tiene el génesis, apaga y avisa. Espera a que cada nodo se anuncie como autoridad. |
 | `estado` | siempre | Ninguno: solo lee. |
 | `ensayo-clave` | ensayo 3 | Crea una clave de autoridad **descartable** en `/var/lib/zoka-mainnet-ensayo/authority`, cifrada con una contraseña al azar (`/etc/zoka-mainnet/ensayo-authority.env`). Deja las entradas públicas en `scripts\autoridad-ensayo-publicas.json`. |
-| `ensayo-encender -AuthorityFile … -Manifest … -Opening … -Genesis …` | ensayo 3 | Escribe y enciende `zoka-mainnet-ensayo`, sin habilitarlo. Importa el bloque 1 del ensayo en su propia base (`/var/lib/zoka-mainnet-ensayo/db`). Se niega si `zoka-mainnet` está andando. |
+| `ensayo-binario -Binary …` | ensayo 4 | Instala el binario del ensayo en `/usr/local/bin/zoka-mainnet-ensayo`, aparte del de `zoka-mainnet`, que no se toca. Desde ahí el servicio del ensayo usa ese. |
+| `ensayo-encender -AuthorityFile … -Manifest … -Opening … -Genesis … [-Base db4]` | ensayo 3 y 4 | Escribe y enciende `zoka-mainnet-ensayo`, sin habilitarlo. Importa el bloque 1 del ensayo en su propia base (`/var/lib/zoka-mainnet-ensayo/db`, o la que diga `-Base`). Un ensayo nuevo usa otra base, así que la vieja no se borra: queda para borrarla a mano. Se niega si `zoka-mainnet` está andando. |
 | `ensayo-tesoreria -Treasury …` | ensayo 3 | VPS 1: la tesorería de las billeteras de ensayo. |
 | `ensayo-apagar` | al terminar el ensayo | Apaga y borra el servicio, y borra con `shred` la clave de ensayo y su contraseña. La carpeta del ensayo (la base) se borra a mano. |
 
