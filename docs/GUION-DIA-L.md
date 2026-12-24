@@ -28,7 +28,8 @@ de apertura anunciada.
   ZSilent y APK de ZKAPriv.
 - **El ensayo 3 apagado y limpio** (ver al final): si queda algo, choca con
   la mainnet real.
-- El usuario eligió TA y aprobó el anuncio.
+- TA elegida y el anuncio aprobado. Desde el 23/12 los decido yo; TA se
+  anuncia una semana antes.
 
 ## Cuánto tarda cada cosa (medido en la PC, 4 núcleos)
 
@@ -113,12 +114,13 @@ En el orden de [MAINNET-VPS.md](MAINNET-VPS.md), sección 8:
 
 1. `preparar -Binary <zoka de Linux nuevo>` en los dos VPS.
 2. `encender -Genesis genesis-block.json`: primero el VPS 1, después el VPS 2.
-3. `tesoreria` en el VPS 1, con el archivo de la ceremonia.
+3. La tesorería del VPS 1 ya está instalada desde el 24/12 (paso
+   `tesoreria`): se comprueba que `GET /treasury` dé las tres billeteras.
 4. El túnel de api.zoka.network ya está; se comprueba que responda la
    mainnet real.
 5. El pool en el VPS 2 ([POOL-SERVIDOR.md](POOL-SERVIDOR.md), decisión del
-   23/12): `pool -FeeTo <ZQKEY… de la billetera del pool>` si no se hizo
-   antes, y `pool-encender` cuando la semilla ya anda. Después:
+   23/12). `pool -FeeTo` ya se hizo el 24/12 con `pool.zqkey`; queda
+   `pool-encender` cuando la semilla ya anda. Después:
    - la ruta `pool-api.zoka.network` → `http://127.0.0.1:9251` en el túnel
      del VPS 2 y su CNAME, y el A `stratum.pool.zoka.network` →
      13.140.206.11 sin proxy (el token de `.cloudflare-zoka.env` puede las
@@ -132,15 +134,41 @@ En el orden de [MAINNET-VPS.md](MAINNET-VPS.md), sección 8:
 
 ### T0 + 3 h: la tercera autoridad en la PC (yo)
 
-ZSilent Mainnet busca la clave de la PC solo si se lo dice una variable:
+La clave de la PC salió de la ceremonia cifrada con contraseña. ZSilent
+Mainnet la abre una vez con esa contraseña y la pasa a la protección de la
+cuenta de Windows (`--authority-protection windows-user`). Desde ahí no la
+pide más. Probado el 24/12 en el ensayo 4 con una clave descartable, cifrada
+igual: la primera vez convirtió los dos archivos
+(`zoka-authority-windows-user-v1`) y firmó el checkpoint 18. Reabierta sin
+la contraseña, firmó el 22 y el 24.
 
-```text
-setx ZSILENT_CHECKPOINT_AUTHORITY_DIR C:\zoka-autoridad-mainnet
-```
+1. Copiar los dos archivos cifrados de la clave de la PC a una carpeta nueva
+   solo para ZSilent. La conversión reescribe los archivos de esa carpeta, y
+   después solo se abren con esta cuenta de Windows. Los respaldos siguen
+   cifrados con contraseña.
+2. Decirle a ZSilent dónde está:
 
-Después se instala el MSI nuevo y se abre. En el panel del nodo tiene que
-decir que esta PC firma los checkpoints. Con la autoridad, el modo Tor queda
-bloqueado.
+   ```text
+   setx ZSILENT_CHECKPOINT_AUTHORITY_DIR <carpeta nueva>
+   ```
+
+3. Instalar el MSI nuevo y abrirlo **la primera vez** desde un `.cmd` que
+   ponga la contraseña solo en su entorno, sin `setx`:
+
+   ```text
+   set /p ZOKA_AUTHORITY_PASSWORD=<archivo de la contraseña, en el pendrive>
+   start "" "%LOCALAPPDATA%\ZSilent\ZSilent.exe"
+   ```
+
+4. Comprobar que en la carpeta los dos archivos dicen
+   `zoka-authority-windows-user-v1`, y que en `GET /checkpoint` aparece la
+   firma de la PC. Cerrar ZSilent y abrirlo de nuevo de la forma normal
+   (`explorer.exe`), ya sin la contraseña.
+
+En el panel del nodo tiene que decir que esta PC firma los checkpoints. Con
+la autoridad, el modo Tor queda bloqueado. Si ZSilent queda abierto con otra
+instancia que se está cerrando, la nueva no arranca: hay que esperar a que no
+quede ningún `ZSilent.exe`.
 
 La primera vez que corre un `zoka.exe` nuevo, Windows puede abrir la
 «Alerta de seguridad de Windows» del firewall. La decide el usuario, y no hace

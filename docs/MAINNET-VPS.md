@@ -220,9 +220,11 @@ primera firma como en la testnet:
    - `authority-backup` recién acepta la clave cuando está en una release,
      así que se hace después del día L
      ([MAINNET-GENESIS.md](MAINNET-GENESIS.md), ceremonia).
-   - Cómo la toma ZSilent Mainnet (con la protección de la cuenta de Windows,
-     como en la testnet, o con la contraseña) se prueba antes, en el ensayo,
-     con una clave de ensayo (punto 7).
+   - ZSilent Mainnet la abre una vez con la contraseña y la pasa a la
+     protección de la cuenta de Windows, como en la testnet. Probado el 24/12
+     en el ensayo 4 con una clave descartable: firmó con la contraseña y,
+     reabierta sin ella, siguió firmando. El paso a paso está en
+     [GUION-DIA-L.md](GUION-DIA-L.md) (T0 + 3 h).
 4. **`respaldo`**, con dos pendrives: en uno los archivos cifrados de los dos
    VPS y de la PC, en el otro las contraseñas. Los dos se guardan aparte y
    sin conexión. No va solo al disco D:.
