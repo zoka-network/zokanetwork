@@ -366,15 +366,25 @@ base_ensayo() {
     if [ -s "$ENSAYO/base" ]; then cat "$ENSAYO/base"; else echo db; fi
 }
 
+# La tesorería de cada base: la del ensayo 3 tiene claves de vista sin la
+# clave de nullifiers, que el binario de T1 no acepta, así que una base nueva
+# arranca sin tesorería hasta el paso ensayo-tesoreria.
+tesoreria_ensayo() {
+    local base
+    base="$(base_ensayo)"
+    if [ "$base" = db ]; then echo "$ENSAYO/treasury.json"; else echo "$ENSAYO/treasury-$base.json"; fi
+}
+
 escribir_unidad_ensayo() {
-    local rol extra="" bin base
+    local rol extra="" bin base tesoreria
     rol="$(cat "$ETC/rol")"
     bin="$(bin_ensayo)"
     base="$(base_ensayo)"
+    tesoreria="$(tesoreria_ensayo)"
     if [ "$rol" = explorador ]; then
         extra="--public-api $PUBLIC_API --tx-index yes"
-        if [ -s "$ENSAYO/treasury.json" ]; then
-            extra="$extra --treasury $ENSAYO/treasury.json"
+        if [ -s "$tesoreria" ]; then
+            extra="$extra --treasury $tesoreria"
         fi
     fi
     cat > "$ENSAYO_UNIT" << EOF
@@ -505,7 +515,7 @@ assert d.get("chain_id") == "zoka-quantic-mainnet", "chain_id"
 labels = [w["label"] for w in d["wallets"]]
 assert len(labels) == 3 and len(set(labels)) == 3, "tres billeteras distintas"
 EOF
-    install -o root -g "$USR" -m 0644 "$src" "$ENSAYO/treasury.json"
+    install -o root -g "$USR" -m 0644 "$src" "$(tesoreria_ensayo)"
     escribir_unidad_ensayo
     systemctl restart zoka-mainnet-ensayo
     sleep 8
