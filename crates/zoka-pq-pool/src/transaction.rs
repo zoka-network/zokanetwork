@@ -189,10 +189,39 @@ fn padding(network: u8) -> Result<Input, Error> {
 pub fn transfer(
     sender: &Account,
     anchor: Digest,
+    inputs: Vec<Input>,
+    payments: Vec<Payment>,
+    fee: u64,
+    version: u32,
+) -> Result<Transaction, Error> {
+    build_transfer(sender, anchor, inputs, payments, fee, version, true)
+}
+
+/// [`transfer`] whose outputs carry no record for the sender's outgoing key,
+/// as software that hides a payment from its own view key would build. The
+/// chain accepts it like any other. On the mainnet the full view key still
+/// sees it, by the nullifiers of the notes it spends
+/// (docs/T1-GASTOS-A-LA-VISTA.md); a rehearsal before the genesis uses it to
+/// prove that on a real chain.
+pub fn transfer_undeclared(
+    sender: &Account,
+    anchor: Digest,
+    inputs: Vec<Input>,
+    payments: Vec<Payment>,
+    fee: u64,
+    version: u32,
+) -> Result<Transaction, Error> {
+    build_transfer(sender, anchor, inputs, payments, fee, version, false)
+}
+
+fn build_transfer(
+    sender: &Account,
+    anchor: Digest,
     mut inputs: Vec<Input>,
     payments: Vec<Payment>,
     fee: u64,
     version: u32,
+    declared: bool,
 ) -> Result<Transaction, Error> {
     let network = sender.network;
     if inputs.is_empty() || payments.len() != TRANSFER_OUTPUTS {
@@ -218,7 +247,8 @@ pub fn transfer(
         } else {
             payment.memo
         };
-        let (note, envelope) = encrypt_note(&payment.to, payment.value, &memo, Some(sender), rho)?;
+        let from = declared.then_some(sender);
+        let (note, envelope) = encrypt_note(&payment.to, payment.value, &memo, from, rho)?;
         outputs.push(note);
         envelopes.push(envelope);
     }

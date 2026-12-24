@@ -724,6 +724,12 @@ fn resolve(text: &str, profile: Profile, api: &str) -> Result<(Address, Option<u
     Ok((full, tag))
 }
 
+/// Whether `send --undeclared` may run on `network`: only the mainnet, and only
+/// while the binary has no genesis, like the rehearsal's authority variables.
+fn undeclared_allowed(network: u8) -> bool {
+    network == 1 && crate::economics::QUANTIC_PQ_MAINNET_GENESIS.is_none()
+}
+
 /// What kind of address `text` is, without a node: full, short or
 /// integrated (with its tag). `None` if it is none of them on `profile`.
 fn parse_address(text: &str, profile: Profile) -> Option<Value> {
@@ -1087,6 +1093,14 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
         "send" => {
             let (name, path) = store.select(args)?;
             let password = required_password(args)?;
+            // Only a mainnet rehearsal before the genesis: a payment that leaves
+            // no record for this wallet's own view key, to check that the full
+            // view key sees it anyway (docs/T1-GASTOS-A-LA-VISTA.md). Once the
+            // genesis is in the binary, and on any other network, it is refused.
+            let undeclared = flag(args, "--undeclared");
+            if undeclared && !undeclared_allowed(profile.network) {
+                return Err("--undeclared is only for a mainnet rehearsal before the genesis".into());
+            }
             let amount = parse_zka_amount(required(args, "--amount")?)?;
             if amount == 0 {
                 return Err("--amount must be positive".into());
@@ -1128,7 +1142,12 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
                         None => error(reason),
                     })?;
                 let fee = plan.fee;
-                let tx = plan.prove_for(&light.accounts).map_err(error)?;
+                let tx = if undeclared {
+                    plan.prove_undeclared_for(&light.accounts)
+                } else {
+                    plan.prove_for(&light.accounts)
+                }
+                .map_err(error)?;
                 // Held before it leaves: a cut leaves its notes reserved, and
                 // the engine frees them when it is mined or expires.
                 light.wallet.reserve(&tx).map_err(error)?;
@@ -1907,6 +1926,18 @@ mod tests {
             Duration::from_secs(1)
         )
         .is_err());
+    }
+
+    /// `send --undeclared` is for a mainnet rehearsal only: never the testnet
+    /// or a local network, and never once the genesis is in the binary.
+    #[test]
+    fn an_undeclared_payment_is_only_for_a_mainnet_rehearsal() {
+        assert!(!super::undeclared_allowed(2));
+        assert!(!super::undeclared_allowed(3));
+        assert_eq!(
+            super::undeclared_allowed(1),
+            crate::economics::QUANTIC_PQ_MAINNET_GENESIS.is_none()
+        );
     }
 
     #[test]

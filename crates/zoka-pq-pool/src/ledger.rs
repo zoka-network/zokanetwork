@@ -760,6 +760,74 @@ mod tests {
         assert!(ledger.check_transfer(&pay(&ledger, PROOF_V5).unwrap()).is_err());
     }
 
+    /// T1 on a real ledger: a payment that leaves nothing for the treasury's
+    /// outgoing key is valid, and the treasury's full view key sees it anyway,
+    /// by its nullifier, as a spend nobody declared.
+    #[test]
+    fn an_undeclared_mainnet_payment_is_valid_and_its_view_key_sees_it() {
+        use crate::{
+            model::Input,
+            scan::{ScanBlock2, ScanPage2, ScanTransaction2, Viewer},
+            transaction::{self, Payment},
+            wallet::Account,
+            PROOF_V5,
+        };
+        let treasury = Account::from_seed(&[13; 32], 1, 0).unwrap();
+        let bob = Account::from_seed(&[14; 32], 1, 0).unwrap();
+        let mut ledger = Ledger::new(1).unwrap();
+        let genesis = transaction::coinbase(&treasury.address(), PREMINE, 1).unwrap();
+        ledger.apply(&genesis, &[]).unwrap();
+        let (note, _) = treasury
+            .receive(genesis.statement.commitments[0], &genesis.envelopes[0])
+            .unwrap();
+        let fee = conventional_fee(1, 2);
+        let tx = transaction::transfer_undeclared(
+            &treasury,
+            ledger.tree.root(),
+            vec![Input {
+                key: treasury.spend.clone(),
+                note,
+                path: ledger.tree.path(0).unwrap(),
+            }],
+            vec![
+                Payment::new(bob.address(), 7 * ATOMS),
+                Payment::new(treasury.address(), PREMINE - 7 * ATOMS - fee),
+            ],
+            fee,
+            PROOF_V5,
+        )
+        .unwrap();
+        ledger.check_transfer(&tx).unwrap();
+        let reward = transaction::coinbase(&bob.address(), subsidy(2) + fee, 2).unwrap();
+        ledger.apply(&reward, &[tx.clone()]).unwrap();
+
+        let block = |height: u32, transactions: Vec<&crate::transaction::Transaction>| ScanBlock2 {
+            height,
+            hash: format!("{height:064x}"),
+            prev_hash: format!("{:064x}", height - 1),
+            merkle_root: String::new(),
+            state_root: String::new(),
+            nonce: 0,
+            timestamp: 1_000 + u64::from(height) * 120,
+            transactions: transactions.into_iter().map(ScanTransaction2::of).collect(),
+        };
+        let page = ScanPage2 {
+            network: 1,
+            tip: 2,
+            from: 1,
+            blocks: vec![block(1, vec![&genesis]), block(2, vec![&reward, &tx])],
+        };
+        let page = ScanPage2::decode(&page.encode().unwrap()).unwrap();
+        let mut viewer = Viewer::new(treasury.view_key().unwrap());
+        viewer.add_page2(&page).unwrap();
+        let seen = viewer.balance();
+        assert_eq!(seen.balance_atoms, PREMINE - 7 * ATOMS - fee);
+        assert_eq!(seen.sent.len(), 1);
+        let spend = &seen.sent[0];
+        assert_eq!((spend.spent, spend.paid, spend.fee), (PREMINE, 7 * ATOMS, fee));
+        assert!(!spend.declared, "the payment left no record for the treasury's key");
+    }
+
     #[test]
     fn the_proof_version_follows_the_upgrade_height() {
         use crate::{

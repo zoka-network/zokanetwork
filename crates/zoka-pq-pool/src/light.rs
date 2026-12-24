@@ -967,6 +967,15 @@ impl Plan {
     /// [`Self::prove`] with the wallet's addresses: each input is spent with
     /// the key of the address it came to.
     pub fn prove_for(self, accounts: &[Account]) -> Result<Transaction, Error> {
+        self.prove_with(accounts, true)
+    }
+    /// [`Self::prove_for`] with no record for the wallet's own outgoing key
+    /// ([`transaction::transfer_undeclared`]): for a mainnet rehearsal that
+    /// checks the full view key still sees the spend.
+    pub fn prove_undeclared_for(self, accounts: &[Account]) -> Result<Transaction, Error> {
+        self.prove_with(accounts, false)
+    }
+    fn prove_with(self, accounts: &[Account], declared: bool) -> Result<Transaction, Error> {
         let sender = accounts.first().ok_or(Error::Shape)?;
         let inputs = self
             .inputs
@@ -984,14 +993,12 @@ impl Plan {
                 })
             })
             .collect::<Result<Vec<_>, Error>>()?;
-        transaction::transfer(
-            sender,
-            self.anchor,
-            inputs,
-            self.payments,
-            self.fee,
-            self.version,
-        )
+        let build = if declared {
+            transaction::transfer
+        } else {
+            transaction::transfer_undeclared
+        };
+        build(sender, self.anchor, inputs, self.payments, self.fee, self.version)
     }
 }
 
