@@ -15,7 +15,8 @@ mod transfer;
 pub mod vectors;
 pub mod wallet;
 pub use transfer::{
-    prove_transfer, prove_transfer_as, verify_transfer, ProofEnvelope, PROOF_V3, PROOF_V4,
+    proof_fits_network, prove_transfer, prove_transfer_as, verify_transfer, ProofEnvelope,
+    PROOF_V3, PROOF_V4, PROOF_V5,
 };
 
 #[derive(Debug, thiserror::Error)]

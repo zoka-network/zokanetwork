@@ -23,6 +23,11 @@ pub const HIDE: u32 = 5;
 pub const RHO: u32 = 6;
 /// The `rho` of a coinbase output, from its block height.
 pub const COINBASE_RHO: u32 = 7;
+/// `nk = H(spending key)`: the nullifier key of a network whose nullifiers
+/// a full view key can compute ([`crate::model::keyed_nullifiers`]).
+pub const NULLIFIER_KEY: u32 = 8;
+/// `nf = H(nk ‖ rho)`: the nullifier on such a network.
+pub const KEYED_NULLIFIER: u32 = 9;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Digest(pub [u32; WORDS]);

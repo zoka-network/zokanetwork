@@ -4,6 +4,11 @@
 //! the published keys; the node only does the reading for the explorer and
 //! for the circulating supply that listing sites ask for.
 //!
+//! It reads the pages with nullifiers (`/scan2`): on the mainnet a full view
+//! key carries the nullifier key, so a spend of a treasury wallet shows
+//! whether or not the spender declared it in an outgoing envelope (T1 of the
+//! final review, `docs/T1-GASTOS-A-LA-VISTA.md`).
+//!
 //! The node that serves the explorer reads a treasury file
 //! (`serve --treasury FILE`):
 //!
@@ -19,7 +24,7 @@ use serde::Deserialize;
 use super::stark::{
     protocol::{
         ledger::subsidy,
-        scan::{ScanPage, Viewer, MAX_SCAN_BLOCKS},
+        scan::{ScanPage2, Viewer, MAX_SCAN_BLOCKS},
         wallet::ViewKey,
     },
     Profile,
@@ -147,9 +152,9 @@ impl Treasury {
         Ok(())
     }
 
-    fn add_page(&mut self, page: &ScanPage) -> Result<(), String> {
+    fn add_page(&mut self, page: &ScanPage2) -> Result<(), String> {
         for wallet in &mut self.wallets {
-            wallet.viewer.add_page(page).map_err(|e| e.to_string())?;
+            wallet.viewer.add_page2(page).map_err(|e| e.to_string())?;
         }
         for block in &page.blocks {
             self.issued = self.issued.saturating_add(subsidy(block.height));
@@ -177,14 +182,15 @@ impl Treasury {
                     .chain(balance.sent.iter().map(|s| {
                         serde_json::json!({"height":s.height,"txid":hex::encode(s.txid),
                             "direction":"out","atoms":s.spent,"paid_atoms":s.paid,
-                            "change_atoms":s.change,"fee_atoms":s.fee})
+                            "change_atoms":s.change,"fee_atoms":s.fee,"declared":s.declared})
                     }))
                     .collect();
                 movements.sort_by_key(|m| std::cmp::Reverse(m["height"].as_u64().unwrap_or(0)));
                 movements.truncate(RECENT);
                 serde_json::json!({
                     "label":wallet.label,"note":wallet.note,"address":wallet.address,
-                    "view_key":wallet.view_key,"balance_atoms":balance.balance_atoms,
+                    "view_key":wallet.view_key,"sees_every_spend":wallet.viewer.sees_spends(),
+                    "balance_atoms":balance.balance_atoms,
                     "received_atoms":balance.received_atoms,"sent_atoms":balance.sent_atoms,
                     "change_atoms":balance.sent.iter().map(|s| s.change).sum::<u64>(),
                     "recent":movements,
@@ -247,7 +253,7 @@ pub fn catch_up(state: &NodeState) -> Result<bool, String> {
     };
     let mut treasury = cell.reader.lock().map_err(|_| "treasury lock poisoned")?;
     if let Some((height, hash)) = treasury.last.clone() {
-        let (page, _) = stark_api::scan_page_of(state, Some(height), Some(1))?;
+        let (page, _) = stark_api::page2(state, Some(height), Some(1))?;
         if page.blocks.first().map(|block| &block.hash) != Some(&hash) {
             treasury.restart()?;
         }
@@ -255,7 +261,7 @@ pub fn catch_up(state: &NodeState) -> Result<bool, String> {
     let mut caught_up = false;
     for _ in 0..PAGES_PER_TURN {
         let from = treasury.height() + 1;
-        let (mut page, _) = stark_api::scan_page_of(state, Some(from), Some(MAX_SCAN_BLOCKS))?;
+        let (mut page, _) = stark_api::page2(state, Some(from), Some(MAX_SCAN_BLOCKS))?;
         let until = page.tip.saturating_sub(TREASURY_DEPTH);
         page.blocks.retain(|block| block.height <= until);
         if page.blocks.is_empty() {

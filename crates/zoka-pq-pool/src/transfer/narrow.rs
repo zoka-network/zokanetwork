@@ -30,6 +30,11 @@ use super::*;
 pub const PROOF_VERSION: u32 = 4;
 /// The transcript of a version 4 proof starts from this: never one of v3.
 const TRANSCRIPT_DOMAIN: &[u8] = b"ZOKA QUANTIC transfer proof v4";
+/// The same circuit with keyed nullifiers, `H(nk ‖ rho)`
+/// ([`crate::model::keyed_nullifiers`]): version 5.
+pub const KEYED_PROOF_VERSION: u32 = 5;
+/// Its transcript: a version 5 proof is never one of version 4.
+const KEYED_TRANSCRIPT_DOMAIN: &[u8] = b"ZOKA QUANTIC transfer proof v5";
 /// The running sums of the balance, one per 16-bit limb.
 const LIMBS: usize = 4;
 
@@ -374,7 +379,13 @@ pub(super) struct NarrowAir {
 
 impl NarrowAir {
     pub(super) fn new(n: usize, m: usize) -> Self {
-        let program = Program::new(n, m);
+        Self::of(Program::new(n, m))
+    }
+    /// The circuit of version 5: nullifiers from the nullifier key.
+    pub(super) fn keyed(n: usize, m: usize) -> Self {
+        Self::of(Program::with_nullifiers(n, m, true))
+    }
+    fn of(program: Program) -> Self {
         let layout = Layout::new(&program);
         let mut owner = vec![None; program.registers];
         for (j, job) in program.jobs.iter().enumerate() {
@@ -629,34 +640,69 @@ pub(super) fn config() -> Result<Config, Error> {
     config_with(TRANSCRIPT_DOMAIN)
 }
 
+pub(super) fn keyed_config() -> Result<Config, Error> {
+    config_with(KEYED_TRANSCRIPT_DOMAIN)
+}
+
+/// A version 4 proof.
 pub fn prove(statement: &Statement, witness: &Witness) -> Result<ProofEnvelope, Error> {
+    prove_with(statement, witness, false)
+}
+
+/// A version 5 proof: the nullifiers from the nullifier key.
+pub fn prove_keyed(statement: &Statement, witness: &Witness) -> Result<ProofEnvelope, Error> {
+    prove_with(statement, witness, true)
+}
+
+fn prove_with(statement: &Statement, witness: &Witness, keyed: bool) -> Result<ProofEnvelope, Error> {
     let public = statement.public_values()?;
     if statement.nullifiers.is_empty() {
         return Err(Error::Shape);
     }
-    let air = NarrowAir::new(statement.nullifiers.len(), statement.commitments.len());
+    let (n, m) = (statement.nullifiers.len(), statement.commitments.len());
+    let (air, config, version) = if keyed {
+        (NarrowAir::keyed(n, m), keyed_config()?, KEYED_PROOF_VERSION)
+    } else {
+        (NarrowAir::new(n, m), config()?, PROOF_VERSION)
+    };
     let trace = air.trace(statement, witness)?;
-    let proof = p3_uni_stark::prove(&config()?, &air, trace, &public)
+    let proof = p3_uni_stark::prove(&config, &air, trace, &public)
         .map_err(|e| Error::Proof(format!("{e:?}")))?;
     let bytes = postcard::to_allocvec(&proof).map_err(|e| Error::Proof(e.to_string()))?;
     if bytes.len() > MAX_PROOF_BYTES {
         return Err(Error::Proof("proof exceeds protocol limit".into()));
     }
     Ok(ProofEnvelope {
-        version: PROOF_VERSION,
+        version,
         proof: bytes,
     })
 }
 
+/// Check a version 4 proof.
 pub fn verify(statement: &Statement, envelope: &ProofEnvelope) -> Result<(), Error> {
+    verify_with(statement, envelope, false)
+}
+
+/// Check a version 5 proof.
+pub fn verify_keyed(statement: &Statement, envelope: &ProofEnvelope) -> Result<(), Error> {
+    verify_with(statement, envelope, true)
+}
+
+fn verify_with(statement: &Statement, envelope: &ProofEnvelope, keyed: bool) -> Result<(), Error> {
     let public = statement.public_values()?;
-    if envelope.version != PROOF_VERSION || envelope.proof.len() > MAX_PROOF_BYTES {
+    let version = if keyed { KEYED_PROOF_VERSION } else { PROOF_VERSION };
+    if envelope.version != version || envelope.proof.len() > MAX_PROOF_BYTES {
         return Err(Error::Encoding);
     }
     if statement.nullifiers.is_empty() {
         return Err(Error::Shape);
     }
-    let air = NarrowAir::new(statement.nullifiers.len(), statement.commitments.len());
+    let (n, m) = (statement.nullifiers.len(), statement.commitments.len());
+    let (air, config) = if keyed {
+        (NarrowAir::keyed(n, m), keyed_config()?)
+    } else {
+        (NarrowAir::new(n, m), config()?)
+    };
     guarded(|| {
         let (proof, rest): (Proof<Config>, &[u8]) =
             postcard::take_from_bytes(&envelope.proof).map_err(|_| Error::Encoding)?;
@@ -669,7 +715,7 @@ pub fn verify(statement: &Statement, envelope: &ProofEnvelope) -> Result<(), Err
         if proof.degree_bits != air.layout.rows.ilog2() as usize + 1 {
             return Err(Error::Shape);
         }
-        p3_uni_stark::verify(&config()?, &air, &proof, &public)
+        p3_uni_stark::verify(&config, &air, &proof, &public)
             .map_err(|e| Error::Proof(format!("{e:?}")))
     })
 }

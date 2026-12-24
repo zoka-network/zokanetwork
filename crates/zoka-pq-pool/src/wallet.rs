@@ -1,7 +1,7 @@
 //! Curve-free ownership tags and hybrid-encrypted, fixed-size note envelopes.
 use crate::{
     crypto::Digest,
-    model::{check_network, Note, SpendKey},
+    model::{check_network, keyed_nullifiers, Note, SpendKey},
     Error,
 };
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit};
@@ -296,6 +296,7 @@ impl Account {
             self.spend.owner(self.network),
             *self.view_seed,
             *self.outgoing,
+            keyed_nullifiers(self.network).then(|| self.spend.nullifier_key(self.network)),
         )
     }
     /// What this account can show of what it receives: see
@@ -391,6 +392,8 @@ pub fn view_key_prefix(network: u8) -> &'static str {
 }
 
 const VIEW_KEY_BYTES: usize = 2 + 64 + 32 + 32;
+/// A view key of a network with keyed nullifiers also carries `nk`.
+const KEYED_VIEW_KEY_BYTES: usize = VIEW_KEY_BYTES + 64;
 
 /// What a wallet can show without being able to spend: the notes it received
 /// (its X-Wing key), the ones it sent, change included (its outgoing key), and
@@ -398,12 +401,18 @@ const VIEW_KEY_BYTES: usize = 2 + 64 + 32 + 32;
 /// both, a scanner finds the wallet's transactions and their totals, so its
 /// balance. Whoever holds it sees the wallet's whole history; nobody can spend
 /// with it, because spending needs the spending key.
+///
+/// On a network with keyed nullifiers (the mainnet) it also carries the
+/// nullifier key `nk`: then a scanner sees every note the wallet spends by
+/// its nullifier on the chain, not only the transfers whose outgoing envelope
+/// the wallet sealed for itself (payload version 2; `docs/T1-GASTOS-A-LA-VISTA.md`).
 pub struct ViewKey {
     pub network: u8,
     pub owner: Digest,
     seed: Zeroizing<[u8; 32]>,
     view: XWingSecretKey,
     outgoing: Zeroizing<[u8; 32]>,
+    nullifier_key: Option<Digest>,
 }
 impl ViewKey {
     fn from_parts(
@@ -411,9 +420,18 @@ impl ViewKey {
         owner: Digest,
         seed: [u8; 32],
         outgoing: [u8; 32],
+        nullifier_key: Option<Digest>,
     ) -> Result<Self, Error> {
         check_network(network)?;
         let _ = owner.fields()?;
+        // Exactly the networks with keyed nullifiers carry nk.
+        match &nullifier_key {
+            Some(nk) if keyed_nullifiers(network) => {
+                let _ = nk.fields()?;
+            }
+            None if !keyed_nullifiers(network) => {}
+            _ => return Err(Error::Encoding),
+        }
         let seed = Zeroizing::new(seed);
         let view = XWingSecretKey::from_seed(seed.as_ref()).map_err(|_| Error::Encryption)?;
         Ok(Self {
@@ -422,17 +440,29 @@ impl ViewKey {
             seed,
             view,
             outgoing: Zeroizing::new(outgoing),
+            nullifier_key,
         })
+    }
+    /// `nk`, on a network with keyed nullifiers: what lets a scanner find
+    /// every spend of the wallet ([`crate::model::Note::keyed_nullifier`]).
+    pub fn nullifier_key(&self) -> Option<&Digest> {
+        self.nullifier_key.as_ref()
     }
     pub fn encode(&self) -> String {
         let prefix = view_key_prefix(self.network);
-        let mut payload = Zeroizing::new(Vec::with_capacity(VIEW_KEY_BYTES + 4));
-        payload.extend([1, self.network]);
+        let mut payload = Zeroizing::new(Vec::with_capacity(KEYED_VIEW_KEY_BYTES + 4));
+        let version = if self.nullifier_key.is_some() { 2 } else { 1 };
+        payload.extend([version, self.network]);
         for word in self.owner.0 {
             payload.extend(word.to_le_bytes());
         }
         payload.extend(self.seed.as_ref());
         payload.extend(self.outgoing.as_ref());
+        if let Some(nk) = &self.nullifier_key {
+            for word in nk.0 {
+                payload.extend(word.to_le_bytes());
+            }
+        }
         let check = digest(b"ZokaPQViewKeyC2_", &[prefix.as_bytes(), &payload]);
         payload.extend(&check[..4]);
         format!("{prefix}{}", bs58::encode(&payload[..]).into_string())
@@ -441,28 +471,35 @@ impl ViewKey {
         check_network(network)?;
         let prefix = view_key_prefix(network);
         let body = text.trim().strip_prefix(prefix).ok_or(Error::Network)?;
-        if body.len() > 260 {
+        if body.len() > 300 {
             return Err(Error::Encoding);
         }
         let raw = Zeroizing::new(bs58::decode(body).into_vec().map_err(|_| Error::Encoding)?);
-        if raw.len() != VIEW_KEY_BYTES + 4 || raw[..2] != [1, network] {
+        // Version 1 on a network without keyed nullifiers, version 2 (with
+        // nk) on one with them: never the other.
+        let (version, bytes) = if keyed_nullifiers(network) {
+            (2, KEYED_VIEW_KEY_BYTES)
+        } else {
+            (1, VIEW_KEY_BYTES)
+        };
+        if raw.len() != bytes + 4 || raw[..2] != [version, network] {
             return Err(Error::Encoding);
         }
-        let check = digest(
-            b"ZokaPQViewKeyC2_",
-            &[prefix.as_bytes(), &raw[..VIEW_KEY_BYTES]],
-        );
-        if raw[VIEW_KEY_BYTES..] != check[..4] {
+        let check = digest(b"ZokaPQViewKeyC2_", &[prefix.as_bytes(), &raw[..bytes]]);
+        if raw[bytes..] != check[..4] {
             return Err(Error::Encoding);
         }
-        let owner = Digest(std::array::from_fn(|i| {
-            u32::from_le_bytes(raw[2 + i * 4..6 + i * 4].try_into().unwrap())
-        }));
+        let digest_at = |at: usize| {
+            Digest(std::array::from_fn(|i| {
+                u32::from_le_bytes(raw[at + i * 4..at + 4 + i * 4].try_into().unwrap())
+            }))
+        };
         Self::from_parts(
             network,
-            owner,
+            digest_at(2),
             raw[66..98].try_into().unwrap(),
             raw[98..130].try_into().unwrap(),
+            (version == 2).then(|| digest_at(130)),
         )
     }
     /// The address whose payments this key sees.
@@ -832,6 +869,34 @@ mod tests {
             if last == 'a' { 'b' } else { 'a' }
         );
         assert!(ShortAddress::decode(&typo, 2).is_err());
+    }
+
+    /// The view key of each network: version 1 on the testnet and regtest,
+    /// as before (the published testnet keys keep working), and version 2
+    /// with the nullifier key on the mainnet; never one for the other.
+    #[test]
+    fn a_mainnet_view_key_carries_the_nullifier_key() {
+        for network in [2, 3] {
+            let key = Account::from_seed(&[1; 32], network, 0).unwrap().view_key().unwrap();
+            assert!(key.nullifier_key().is_none());
+        }
+        let account = Account::from_seed(&[1; 32], 1, 0).unwrap();
+        let key = account.view_key().unwrap();
+        assert_eq!(key.nullifier_key(), Some(&account.spend.nullifier_key(1)));
+        let text = key.encode();
+        let decoded = ViewKey::decode(&text, 1).unwrap();
+        assert_eq!(decoded.nullifier_key(), key.nullifier_key());
+        assert_eq!(decoded.address(), account.address());
+        // A version 1 payload under the mainnet prefix is refused.
+        let raw = bs58::decode(text.strip_prefix("zqview2").unwrap()).into_vec().unwrap();
+        let mut short = raw[..VIEW_KEY_BYTES].to_vec();
+        short[0] = 1;
+        let check = digest(b"ZokaPQViewKeyC2_", &[b"zqview2", &short]);
+        short.extend(&check[..4]);
+        let forged = format!("zqview2{}", bs58::encode(short).into_string());
+        assert!(ViewKey::decode(&forged, 1).is_err());
+        // The incoming view key has no nullifier key: it never sees spends.
+        assert!(IncomingViewKey::decode(&key.incoming().unwrap().encode(), 1).is_ok());
     }
 
     #[test]

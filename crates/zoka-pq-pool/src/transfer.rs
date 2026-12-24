@@ -147,6 +147,8 @@ struct NoteLayout {
 struct InputLayout {
     note: NoteLayout,
     key: usize,
+    /// The nullifier key `H(key)`, in a program with keyed nullifiers.
+    nk: Option<usize>,
     nullifier: usize,
     index: usize,
     siblings: usize,
@@ -217,6 +219,12 @@ impl Program {
     /// `n >= 1`: output `rho`s come from the first nullifier. A coinbase has
     /// no inputs and no proof (`transaction::Transaction::verify`).
     fn new(n: usize, m: usize) -> Self {
+        Self::with_nullifiers(n, m, false)
+    }
+    /// The program whose nullifiers are `H(spending key ‖ rho)` or, with
+    /// `keyed`, `H(nk ‖ rho)` with `nk = H(spending key)`
+    /// ([`crate::model::keyed_nullifiers`]): one job more per input.
+    fn with_nullifiers(n: usize, m: usize, keyed: bool) -> Self {
         assert!(n >= 1, "a proven transfer spends at least one note");
         let mut p = Self {
             registers: 0,
@@ -242,14 +250,36 @@ impl Program {
             );
             p.jobs.extend(note_jobs);
             let nullifier = p.alloc(WORDS);
-            p.hash(
-                crypto::NULLIFIER,
-                (key..key + WORDS)
-                    .chain(note.rho..note.rho + WORDS)
-                    .map(Source::Register)
-                    .collect(),
-                nullifier,
-            );
+            let mut nk_register = None;
+            if keyed {
+                // nk = H(key), then nf = H(nk ‖ rho): the same key that
+                // proves the owner makes the nullifier key, so a note has
+                // one nullifier, and a full view key that holds nk finds it.
+                let nk = p.alloc(WORDS);
+                nk_register = Some(nk);
+                p.hash(
+                    crypto::NULLIFIER_KEY,
+                    (key..key + WORDS).map(Source::Register).collect(),
+                    nk,
+                );
+                p.hash(
+                    crypto::KEYED_NULLIFIER,
+                    (nk..nk + WORDS)
+                        .chain(note.rho..note.rho + WORDS)
+                        .map(Source::Register)
+                        .collect(),
+                    nullifier,
+                );
+            } else {
+                p.hash(
+                    crypto::NULLIFIER,
+                    (key..key + WORDS)
+                        .chain(note.rho..note.rho + WORDS)
+                        .map(Source::Register)
+                        .collect(),
+                    nullifier,
+                );
+            }
             p.bindings
                 .extend((0..WORDS).map(|j| (nullifier + j, 26 + i * WORDS + j)));
             let index = p.bit_registers(DEPTH);
@@ -277,6 +307,7 @@ impl Program {
             p.inputs.push(InputLayout {
                 note,
                 key,
+                nk: nk_register,
                 nullifier,
                 index,
                 siblings,
@@ -341,6 +372,12 @@ impl Program {
             }
             note(&mut registers, &layout.note, &input.note)?;
             registers[layout.key..layout.key + WORDS].copy_from_slice(&input.key.fields());
+            // Its job recomputes it from the key; loaded here too, so that a
+            // test circuit without that job still starts from the honest one.
+            if let Some(nk) = layout.nk {
+                registers[nk..nk + WORDS]
+                    .copy_from_slice(&input.key.nullifier_key(s.network).fields()?);
+            }
             bits(
                 &mut registers,
                 layout.index,
@@ -501,8 +538,17 @@ struct TransferAir {
 }
 impl TransferAir {
     fn new(n: usize, m: usize) -> Self {
+        Self::of(Program::new(n, m))
+    }
+    /// The relation of version 5 on the wide trace: what the register sweep
+    /// of `mutations` checks. No proof of version 5 is ever wide.
+    #[cfg(test)]
+    fn keyed(n: usize, m: usize) -> Self {
+        Self::of(Program::with_nullifiers(n, m, true))
+    }
+    fn of(program: Program) -> Self {
         Self {
-            program: Program::new(n, m),
+            program,
             hash: HashAir::new(crypto::constants()),
         }
     }
@@ -663,26 +709,50 @@ pub fn prove_transfer(statement: &Statement, witness: &Witness) -> Result<ProofE
 pub const PROOF_V3: u32 = VERSION;
 /// The same relation on a narrow trace ([`narrow`]): much smaller proofs.
 pub const PROOF_V4: u32 = narrow::PROOF_VERSION;
+/// Version 4 with the nullifier from the nullifier key, `H(nk ‖ rho)`: the
+/// circuit of a network with [`crate::model::keyed_nullifiers`] (the
+/// mainnet), and only of one.
+pub const PROOF_V5: u32 = narrow::KEYED_PROOF_VERSION;
 
-/// A proof of `version` ([`PROOF_V3`] or [`PROOF_V4`]). Which one a block
-/// accepts is the chain's rule ([`crate::ledger`] callers), not this one's.
+/// Whether a proof of `version` computes the nullifiers `network` uses.
+/// Versions 3 and 4 never prove on a network with keyed nullifiers and
+/// version 5 only on one: each network has one nullifier per note.
+pub fn proof_fits_network(version: u32, network: u8) -> bool {
+    match version {
+        PROOF_V3 | PROOF_V4 => !crate::model::keyed_nullifiers(network),
+        PROOF_V5 => crate::model::keyed_nullifiers(network),
+        _ => false,
+    }
+}
+
+/// A proof of `version` ([`PROOF_V3`], [`PROOF_V4`] or [`PROOF_V5`]). Which
+/// one a block accepts is the chain's rule ([`crate::ledger`] callers), not
+/// this one's.
 pub fn prove_transfer_as(
     statement: &Statement,
     witness: &Witness,
     version: u32,
 ) -> Result<ProofEnvelope, Error> {
+    if !proof_fits_network(version, statement.network) {
+        return Err(Error::Network);
+    }
     match version {
         PROOF_V3 => prove_transfer(statement, witness),
         PROOF_V4 => narrow::prove(statement, witness),
+        PROOF_V5 => narrow::prove_keyed(statement, witness),
         _ => Err(Error::Encoding),
     }
 }
 
 /// Check `envelope` with the circuit of the version it declares.
 pub fn verify_transfer(statement: &Statement, envelope: &ProofEnvelope) -> Result<(), Error> {
+    if !proof_fits_network(envelope.version, statement.network) {
+        return Err(Error::Network);
+    }
     match envelope.version {
         PROOF_V3 => verify_wide(statement, envelope),
         PROOF_V4 => narrow::verify(statement, envelope),
+        PROOF_V5 => narrow::verify_keyed(statement, envelope),
         _ => Err(Error::Encoding),
     }
 }

@@ -19,8 +19,10 @@ fn rejects(air: &NarrowAir, trace: &RowMajorMatrix<F>, public: &[F]) -> bool {
 /// about the hash's whatever the number of inputs.
 #[test]
 fn every_value_lives_where_it_is_read() {
-    for (n, m) in shapes() {
-        let air = NarrowAir::new(n, m);
+    for (n, m, air) in shapes()
+        .into_iter()
+        .flat_map(|(n, m)| [(n, m, NarrowAir::new(n, m)), (n, m, NarrowAir::keyed(n, m))])
+    {
         let (program, layout) = (&air.program, &air.layout);
         let mut spans: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
         for interval in layout.place.iter().flatten().chain(&layout.worth) {
@@ -218,8 +220,10 @@ fn the_largest_shape_with_carries_in_every_limb_proves_and_verifies() {
 fn soundness_estimates_cover_every_shape() {
     use p3_field::coset::TwoAdicMultiplicativeCoset;
     use p3_uni_stark::{AirLayout, OpeningShape, ProvenSecurity, StarkSecurityParams};
-    for (n, m) in shapes() {
-        let air = NarrowAir::new(n, m);
+    for (n, m, air) in shapes()
+        .into_iter()
+        .flat_map(|(n, m)| [(n, m, NarrowAir::new(n, m)), (n, m, NarrowAir::keyed(n, m))])
+    {
         let fri = FriParameters::<()> {
             log_blowup: LOG_BLOWUP,
             log_final_poly_len: 0,
@@ -333,12 +337,13 @@ fn what_each_version_costs() {
     eprintln!("| --- | --- | ---: | ---: | ---: |");
     for inputs in TRANSFER_INPUTS {
         let (s, w) = super::super::mutations::shape(inputs.min(3), inputs);
-        for version in [PROOF_V3, PROOF_V4] {
+        let (mainnet, mw) = super::super::mutations::shape_on(1, inputs.min(3), inputs);
+        for (s, w, version) in [(&s, &w, PROOF_V3), (&s, &w, PROOF_V4), (&mainnet, &mw, PROOF_V5)] {
             let started = std::time::Instant::now();
-            let proof = prove_transfer_as(&s, &w, version).unwrap();
+            let proof = prove_transfer_as(s, w, version).unwrap();
             let proving = started.elapsed();
             let started = std::time::Instant::now();
-            verify_transfer(&s, &proof).unwrap();
+            verify_transfer(s, &proof).unwrap();
             let verifying = started.elapsed();
             eprintln!(
                 "| {inputs}x{} | {version} | {} | {:.2} s | {:.0} ms |",
@@ -376,4 +381,107 @@ fn what_a_full_block_costs() {
             verifying.as_secs_f64() * 1000.0 / block as f64
         );
     }
+}
+
+/// Version 5, the mainnet's: the payments of every shape on keyed
+/// nullifiers satisfy its circuit, and neither circuit takes the other's.
+#[test]
+fn a_valid_mainnet_payment_satisfies_the_keyed_air_in_every_shape() {
+    for (real, inputs) in [(1, 2), (2, 2), (3, 4), (5, 8)] {
+        let (s, w) = super::super::mutations::shape_on(1, real, inputs);
+        let air = NarrowAir::keyed(inputs, TRANSFER_OUTPUTS);
+        let public = s.public_values().unwrap();
+        let trace = air.trace(&s, &w).unwrap();
+        let checked = p3_air::check_all_constraints(&air, &trace, &public, Some(8));
+        assert!(checked.is_ok(), "{real} of {inputs}: {checked:?}");
+        // The mainnet's nullifiers are not version 4's...
+        assert!(NarrowAir::new(inputs, TRANSFER_OUTPUTS).trace(&s, &w).is_err());
+        // ...nor the testnet's version 5's.
+        let (testnet, tw) = super::super::mutations::shape_on(3, real, inputs);
+        assert!(air.trace(&testnet, &tw).is_err());
+    }
+}
+
+/// Every cell of the keyed circuit, `nk` included, changed alone is refused.
+#[test]
+fn every_live_cell_of_the_keyed_circuit_is_held() {
+    let (s, w) = super::super::mutations::shape_on(1, 1, 2);
+    let air = NarrowAir::keyed(2, 2);
+    let public = s.public_values().unwrap();
+    let trace = air.trace(&s, &w).unwrap();
+    assert!(!rejects(&air, &trace, &public));
+    let width = trace.width;
+    let mut cells: Vec<(usize, usize)> = Vec::new();
+    for interval in air.layout.place.iter().flatten().chain(&air.layout.worth) {
+        cells.push((interval.column, interval.from));
+        if interval.to > interval.from {
+            cells.push((interval.column, interval.to));
+        }
+    }
+    let nk = air.program.inputs[0].nk.unwrap();
+    assert!(air.layout.place[nk].is_some(), "nk lives on the trace");
+    for (column, row) in cells {
+        let mut forged = trace.clone();
+        forged.values[row * width + column] += F::ONE;
+        assert!(rejects(&air, &forged, &public), "column {column}, row {row}");
+    }
+}
+
+/// With every hash recomputed: another key (so another nk and another
+/// nullifier) is refused, because its owner is not the note's.
+#[test]
+fn the_keyed_circuit_refuses_another_key_even_with_every_hash_recomputed() {
+    let (s, w) = super::super::mutations::shape_on(1, 1, 2);
+    let air = NarrowAir::keyed(2, 2);
+    let public = s.public_values().unwrap();
+    let (registers, _) = air.program.witness(&s, &w).unwrap();
+    let forge = |change: &dyn Fn(&mut Vec<F>)| -> bool {
+        let mut registers = registers.clone();
+        change(&mut registers);
+        let mut inputs = air.program.run_jobs(&mut registers, &public);
+        let trace = air.lay_out(&registers, &mut inputs);
+        let mut public = public.clone();
+        for &(r, p) in &air.program.bindings {
+            public[p] = registers[r];
+        }
+        rejects(&air, &trace, &public)
+    };
+    let key = air.program.inputs[0].key;
+    assert!(forge(&|r| r[key] += F::ONE));
+    assert!(!forge(&|_| {}));
+}
+
+/// A proof of version 5 verifies as version 5 only, on the mainnet only; the
+/// mainnet takes no proof of version 3 or 4, and another network none of 5.
+#[test]
+fn a_keyed_proof_is_version_5_and_only_the_mainnets() {
+    let (s, w) = super::super::mutations::shape_on(1, 1, 2);
+    let proof = prove_transfer_as(&s, &w, PROOF_V5).unwrap();
+    assert_eq!(proof.version, PROOF_V5);
+    verify_transfer(&s, &proof).unwrap();
+    // The same bytes as version 4: refused, before and inside the circuit.
+    let mut as_v4 = proof.clone();
+    as_v4.version = PROOF_V4;
+    assert!(verify_transfer(&s, &as_v4).is_err());
+    assert!(verify(&s, &as_v4).is_err());
+    // The mainnet proves nothing with versions 3 or 4.
+    assert!(matches!(prove_transfer_as(&s, &w, PROOF_V4), Err(Error::Network)));
+    assert!(matches!(prove_transfer_as(&s, &w, PROOF_V3), Err(Error::Network)));
+    // Another nullifier in the statement: refused.
+    let mut other = s.clone();
+    other.nullifiers[1] = other.nullifiers[0];
+    other.nullifiers[0] = crate::crypto::Digest([5; WORDS]);
+    assert!(verify_transfer(&other, &proof).is_err());
+    // Regtest proves and accepts no version 5.
+    let (r, rw) = super::super::mutations::shape_on(3, 1, 2);
+    assert!(matches!(prove_transfer_as(&r, &rw, PROOF_V5), Err(Error::Network)));
+    let mut as_regtest = proof.clone();
+    as_regtest.version = PROOF_V5;
+    assert!(matches!(verify_transfer(&r, &as_regtest), Err(Error::Network)));
+    let v4 = prove_transfer_as(&r, &rw, PROOF_V4).unwrap();
+    eprintln!(
+        "1 of 2: {} bytes in version 4 (regtest), {} in version 5 (mainnet)",
+        v4.proof.len(),
+        proof.proof.len()
+    );
 }

@@ -239,7 +239,12 @@ pub fn proof_v4_height(network: u8) -> u32 {
 /// `version`: version 3 until [`PROOF_V3_GRACE`] blocks after the switch,
 /// version 4 from the switch on. The consensus rule of the upgrade. A
 /// network that starts on version 4 never had version 3, grace included.
+/// A network with keyed nullifiers (the mainnet) has version 5 from its
+/// first block and never another: its notes have one nullifier each.
 pub fn proof_version_allowed(network: u8, height: u32, version: u32) -> bool {
+    if crate::model::keyed_nullifiers(network) {
+        return version == crate::transfer::PROOF_V5 && height >= 1;
+    }
     let switch = proof_v4_height(network);
     match version {
         crate::transfer::PROOF_V3 => {
@@ -253,7 +258,9 @@ pub fn proof_version_allowed(network: u8, height: u32, version: u32) -> bool {
 /// The version a wallet proves a transfer for block `height` with: the
 /// newest one that block accepts.
 pub fn proof_version_for(network: u8, height: u32) -> u32 {
-    if height >= proof_v4_height(network) {
+    if crate::model::keyed_nullifiers(network) {
+        crate::transfer::PROOF_V5
+    } else if height >= proof_v4_height(network) {
         crate::transfer::PROOF_V4
     } else {
         crate::transfer::PROOF_V3
@@ -704,6 +711,55 @@ mod tests {
     /// version 4 is refused before the switch and accepted from it on; one
     /// of version 3 stays valid for the grace blocks and not after. Wallets
     /// prove with the version of the block they aim at.
+    /// The mainnet from its first transfer: version 5, keyed nullifiers. A
+    /// payment from the premine is accepted in block 2 and its nullifier is
+    /// the one a full view key computes; the same note spent again is not.
+    #[test]
+    fn the_mainnet_spends_with_version_5_and_keyed_nullifiers() {
+        use crate::{
+            model::Input,
+            transaction::{self, Payment},
+            wallet::Account,
+            PROOF_V4, PROOF_V5,
+        };
+        let treasury = Account::from_seed(&[11; 32], 1, 0).unwrap();
+        let bob = Account::from_seed(&[12; 32], 1, 0).unwrap();
+        let mut ledger = Ledger::new(1).unwrap();
+        let genesis = transaction::coinbase(&treasury.address(), PREMINE, 1).unwrap();
+        ledger.apply(&genesis, &[]).unwrap();
+        let (note, _) = treasury
+            .receive(genesis.statement.commitments[0], &genesis.envelopes[0])
+            .unwrap();
+        assert_eq!(proof_version_for(1, 2), PROOF_V5);
+        let fee = conventional_fee(1, 2);
+        let pay = |ledger: &Ledger, version: u32| {
+            transaction::transfer(
+                &treasury,
+                ledger.tree.root(),
+                vec![Input {
+                    key: treasury.spend.clone(),
+                    note: note.clone(),
+                    path: ledger.tree.path(0).unwrap(),
+                }],
+                vec![
+                    Payment::new(bob.address(), ATOMS),
+                    Payment::new(treasury.address(), PREMINE - ATOMS - fee),
+                ],
+                fee,
+                version,
+            )
+        };
+        assert!(pay(&ledger, PROOF_V4).is_err());
+        let tx = pay(&ledger, PROOF_V5).unwrap();
+        let nk = *treasury.view_key().unwrap().nullifier_key().unwrap();
+        assert_eq!(tx.statement.nullifiers[0], note.keyed_nullifier(&nk, 1).unwrap());
+        ledger.check_transfer(&tx).unwrap();
+        let reward = transaction::coinbase(&bob.address(), subsidy(2) + fee, 2).unwrap();
+        ledger.apply(&reward, &[tx.clone()]).unwrap();
+        // Spent: the same note again is a double spend.
+        assert!(ledger.check_transfer(&pay(&ledger, PROOF_V5).unwrap()).is_err());
+    }
+
     #[test]
     fn the_proof_version_follows_the_upgrade_height() {
         use crate::{
@@ -767,10 +823,12 @@ mod tests {
             ledger.check_transfer(&pay(&ledger, PROOF_V3)),
             Err(Error::Ledger("proof version"))
         ));
-        // No other version, ever; and a later network starts on version 4.
+        // No other version, ever; and the mainnet has version 5 alone.
         assert!(!proof_version_allowed(3, switch, 5));
+        assert!(!proof_version_allowed(2, TESTNET_PROOF_V4_HEIGHT + 1, 5));
         assert!(!proof_version_allowed(1, 1, PROOF_V3));
-        assert!(proof_version_allowed(1, 1, PROOF_V4));
+        assert!(!proof_version_allowed(1, 1, PROOF_V4));
+        assert!(proof_version_allowed(1, 1, 5));
         assert_eq!(proof_v4_height(2), TESTNET_PROOF_V4_HEIGHT);
     }
     /// A coinbase that pays several miners is refused before the upgrade,
