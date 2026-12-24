@@ -110,7 +110,9 @@ teléfono y se abren antes de publicar.
 ### T0 + 2 h: firmar y publicar (yo)
 
 - `zoka release sign` con la ruta completa de Windows.
-- Commit con el hash, etiqueta y push a GitHub y GitLab.
+- Commit con el hash, etiqueta y push a GitHub y GitLab. Las releases de la
+  mainnet van en los mismos repos con la etiqueta `mainnet-v<versión>` (el
+  nodo, zsilent-core y zkapriv): zoka.network enlaza esas páginas.
 - Las releases como borrador, y después se publican aparte.
 
 ### T0 + 2 h 30: servidores (yo)
@@ -213,8 +215,16 @@ app.
   y se despliega con `npx wrangler deploy` en la cuenta de Zoka (la que
   publica zoka.network). La primera revisión llega a los 10 min y no tiene que
   mandar correo.
-- zoka.network con los enlaces de descarga y los de `explorer.zoka.network` y
-  `app.zoka.network` (la sección de la mainnet ya los nombra).
+- zoka.network: la rama `dia-l-sitio` de zokaweb (sección de la mainnet,
+  papers 3.0 y el interruptor `MAINNET_LIVE`, armada el 24/12) a `main`. En
+  `src/components/zoka/links.ts` se llenan `MAINNET_NODE_VERSION`,
+  `MAINNET_ZSILENT_VERSION` y `MAINNET_ZKAPRIV_VERSION`, y en `network.ts`
+  `MAINNET_LIVE = true`. Una prueba no deja prenderlo con una versión vacía.
+  Con eso el menú Ecosystem pasa a tres columnas (Mainnet, Testnet y Build),
+  la portada dice «Quantic Mainnet live» y abre explorer.zoka.network, y las
+  tarjetas «At launch» de la sección abren las releases y los sitios. Se
+  publica solo cuando `api`, `app`, `explorer` y `pool.zoka.network`
+  responden.
 - El anuncio en Discord, a la hora que diga el usuario.
 
 ### TA − 30 min
@@ -289,6 +299,7 @@ que `main` no cambió; si cambió, se repite la tabla antes de apagar el ensayo.
 | Billetera web y ZokaScan | `scripts/mainnet-sitios.py compilar --ensayo-genesis … --ensayo-autoridad …` y la prueba del navegador con `E2E_NETWORK=mainnet` | pasa entera; la tesorería se ve con su circulante | pasa entera, solo contacta a api.zoka.network y ningún pedido lleva las palabras; «Check it yourself» de Comunidad en `/treasury` da la entrada, la salida y el gasto no declarado |
 | ZSilent Mainnet (MSI) | `gradlew packageMsi -Pzsilent.network=mainnet` con el `zoka.exe` congelado; instalar, abrir contra el ensayo y recorrer las pantallas | — | el `zoka.exe` de adentro es el congelado; nodo a la altura de la red, checkpoint, saldo y envíos. Se arreglaron cuatro cosas de pantalla (ZSilent `mainnet-apps-550`): el candado decía TESTNET, las pistas del minero eran las de la testnet, el panel de emisión no aparecía y sus cifras se cortaban con «…» |
 | ZKAPriv Mainnet (APK) | motor armeabi-v7a desde el código congelado y el APK de ensayo (`com.zoka.zkapriv.mainnet.benchmark`) en el teléfono de 32 bits | — | abre con sus datos, «MAINNET» y ningún texto de la testnet; lee 27 de 27 bloques de api.zoka.network, «Verified through block 24»; un envío con prueba v5 hecha en el teléfono (6,2 s) entra en el bloque 28 y el checkpoint lo sigue. Una dirección corta que nunca se publicó en el directorio da «Could not resolve the recipient»: es lo esperado |
+| Pool de la mainnet y pool.zoka.network | el nodo con `--pool --pool-fee 1` del binario congelado contra el ensayo, con la línea del servicio `zoka-pool-mainnet` (puertos de la PC en 127.0.0.1), dos XMRig, uno con una `ZQ…` corta y otro con una `ZQKEY…`; la web de zokapool con `VITE_NETWORK=mainnet` | — | entran los dos inicios de sesión; el pool encontró 7 bloques (32 a 38) y la red los aceptó (el checkpoint los siguió); cada coinbase paga 0,12 ZOKA de comisión (1 %) y 5,94 a cada minero. La compilación de producción (`VITE_POOL_API=https://pool-api.zoka.network`, `VITE_ZOKASCAN=https://explorer.zoka.network`) deja la CSP solo para pool-api; servida contra el pool de ensayo, el panel, los bloques y la página del minero muestran los datos de la red |
 
 `build-cli-miner.ps1` suma su línea al `SHA256SUMS.txt` de
 `target\cli-miner\<versión>`: en un ensayo, guardar antes una copia de ese
