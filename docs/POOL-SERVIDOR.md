@@ -1,5 +1,28 @@
 # Dónde corre el pool: el servidor
 
+> **Decisión del 23/12/2026: el VPS 2, sin gastar.** El pool de la mainnet va
+> al lado del de la testnet, que anda ahí desde el 18/12 (el usuario: «si no
+> nos cuesta, hacelo en la VPS de Contabo; yo luego hablo con ellos»).
+>
+> - **Servicio:** `zoka-pool-mainnet`, con usuario `zokapool-mainnet`, base
+>   `/var/lib/zoka-pool-mainnet`, `CPUWeight=50` y `MemoryMax=2560M`, como
+>   el de la testnet. Lo escribe el paso `pool` del kit
+>   (`scripts/vps-mainnet-instalar.ps1 -Paso pool -FeeTo <ZQKEY…>`) y se
+>   enciende el día L con `-Paso pool-encender`.
+> - **Puertos:** Stratum en el **4444** (el 3333 de esa IP es el de la
+>   testnet, y cambiarlo cortaría a sus mineros), P2P 4436/udp sin abrir,
+>   API 127.0.0.1:9250 y pública 9251.
+> - **Nombres:** Stratum `stratum.pool.zoka.network:4444` (A a 13.140.206.11,
+>   sin proxy), API `pool-api.zoka.network` por el túnel del VPS 2 y la web
+>   en `pool.zoka.network`.
+> - **Comisión:** 1 %, a la billetera del pool, que se crea sin conexión con
+>   las demás.
+> - **Memoria:** el VPS 2 usa hoy 1,7 GB de 7,75. Con el nodo y el pool de la
+>   mainnet llega a unos 4,5 GB.
+> - **Mudanza:** a un servidor propio si pasa los ~300 mineros o la mitad de
+>   la CPU, si atacan el puerto 4444 o si Contabo dice que no. La consulta
+>   del punto 3 la retoma el usuario cuando quiera.
+
 Escrito el 17/12/2026 para que decida el usuario. El diseño del pool (sin
 custodia, `serve --pool`, pago en el propio coinbase) está en
 `docs/QUANTIC-POOL-DE-MINERIA.md` de la rama `pool-sin-custodia`, que
@@ -20,7 +43,7 @@ reparte el bloque encontrado.
 | CPU | Un acierto cada ~15 s por minero (vardiff). En modo liviano, ~30 H/s por hilo: 100 mineros usan 0,25 núcleos, 300 usan 0,7 y 1.000 usan 2,2. En modo completo, 10 veces menos |
 | Disco | Una copia de la cadena (hoy, 13 a 27 MB por día en la testnet; en la mainnet, más las salidas del coinbase del pool: unos 42 KB por bloque con 16 salidas, ~30 MB por día) |
 | Red | Stratum: unos bytes por trabajo y por acierto. Con 1.000 mineros, del orden de 50 a 100 KB/s, más lo del nodo |
-| Puertos | Stratum en TCP público (3333 la mainnet, 13333 la testnet), sin Cloudflare en el medio; P2P del nodo del pool en UDP (4436 la mainnet, 4435 la testnet); la API del pool en 127.0.0.1 (9250 la mainnet, 9150 la testnet), por un túnel |
+| Puertos | Stratum en TCP público, sin Cloudflare en el medio: 3333 la testnet (en línea desde el 18/12) y 4444 la mainnet (decidido el 23/12). P2P del nodo del pool en UDP (4434 la testnet, 4436 la mainnet); la API del pool en 127.0.0.1 (9190/9191 la testnet, 9250/9251 la mainnet), por un túnel |
 
 **En los VPS de hoy entra:** el VPS 2, que no lleva ni el explorador ni el
 faucet, quedaría en unos 3,1 GB de 7,75 con la testnet, la mainnet y el pool
@@ -182,8 +205,9 @@ Precios leídos el 17/12/2026, sin impuestos salvo que se diga.
 ## 6. Nombres
 
 - **Web del pool:** `pool.zoka.network` (Pages).
-- **Stratum:** `stratum.pool.zoka.network:3333`, un registro A en modo «DNS
-  only», sin proxy, porque Cloudflare no pasa Stratum.
+- **Stratum:** `stratum.pool.zoka.network:4444`, un registro A en modo «DNS
+  only», sin proxy, porque Cloudflare no pasa Stratum. El de la testnet es
+  `stratum.testnet.pool.zoka.network:3333`, en la misma IP.
 - **API del pool**, por un túnel: tiene que ser un nombre de un solo nivel
   bajo la zona, como `pool-api.zoka.network` y `testnet-pool-api.zoka.network`.
   El certificado gratis de Cloudflare no cubre `api.pool.zoka.network`.

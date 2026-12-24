@@ -111,6 +111,19 @@ En el orden de [MAINNET-VPS.md](MAINNET-VPS.md), sección 8:
 3. `tesoreria` en el VPS 1, con el archivo de la ceremonia.
 4. El túnel de api.zoka.network ya está; se comprueba que responda la
    mainnet real.
+5. El pool en el VPS 2 ([POOL-SERVIDOR.md](POOL-SERVIDOR.md), decisión del
+   23/12): `pool -FeeTo <ZQKEY… de la billetera del pool>` si no se hizo
+   antes, y `pool-encender` cuando la semilla ya anda. Después:
+   - la ruta `pool-api.zoka.network` → `http://127.0.0.1:9251` en el túnel
+     del VPS 2 y su CNAME, y el A `stratum.pool.zoka.network` →
+     13.140.206.11 sin proxy (el token de `.cloudflare-zoka.env` puede las
+     dos cosas);
+   - la web `pool.zoka.network`: zokapool con `VITE_NETWORK=mainnet`,
+     `VITE_POOL_API=https://pool-api.zoka.network` y
+     `VITE_ZOKASCAN=https://explorer.zoka.network`, en un proyecto de Pages
+     propio (`zokapool-mainnet`);
+   - comprobar con XMRig: `-o stratum.pool.zoka.network:4444`. Hasta el
+     bloque 2 el pool contesta «mining paused», como las semillas.
 
 ### T0 + 3 h: la tercera autoridad en la PC (el usuario)
 

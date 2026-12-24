@@ -12,6 +12,8 @@
 #   mainnet-vps.sh tunel <credenciales .json> <id del túnel> <hostname>   (solo el explorador)
 #   mainnet-vps.sh encender [genesis-block.json]   (día L)
 #   mainnet-vps.sh estado                          (solo lee)
+#   mainnet-vps.sh pool <ZQKEY… de la billetera del pool>   (solo el VPS 2)
+#   mainnet-vps.sh pool-encender                   (día L, después de encender)
 #
 # El ensayo 3 (fase 5) corre en un servicio aparte, zoka-mainnet-ensayo, con
 # su base y una clave de autoridad descartable: zoka-mainnet, su base y su
@@ -44,6 +46,20 @@ TUNNEL_UNIT=/etc/systemd/system/zoka-mainnet-tunnel.service
 ENSAYO=/var/lib/zoka-mainnet-ensayo
 ENSAYO_UNIT=/etc/systemd/system/zoka-mainnet-ensayo.service
 ENSAYO_BIN=/usr/local/bin/zoka-mainnet-ensayo
+# El pool de la mainnet (docs/POOL-SERVIDOR.md, decisión del 23/12): en el
+# VPS 2, al lado del pool de la testnet, con usuario, base, puertos y servicio
+# propios. El Stratum va en el 4444 porque el 3333 de esta IP es el de la
+# testnet. No mina: arma plantillas y verifica los aciertos de los mineros.
+POOL_USR=zokapool-mainnet
+POOL_DATA=/var/lib/zoka-pool-mainnet
+POOL_ENV=/etc/zoka-pool-mainnet.env
+POOL_UNIT=/etc/systemd/system/zoka-pool-mainnet.service
+POOL_API=127.0.0.1:9250
+POOL_PUBLIC_API=127.0.0.1:9251
+POOL_P2P=4436
+POOL_STRATUM=0.0.0.0:4444
+POOL_STRATUM_NAME=stratum.pool.zoka.network:4444
+POOL_FEE=1
 # Puertos propios (la testnet usa 4433/udp, 9180, 9181, 9190 y 9444).
 API=127.0.0.1:9240
 PUBLIC_API=127.0.0.1:9241
@@ -512,12 +528,88 @@ ensayo_apagar() {
     return 0
 }
 
+# --- El pool de la mainnet --------------------------------------------------
+
+escribir_unidad_pool() {
+    local fee_to="$1"
+    cat > "$POOL_UNIT" << EOF
+[Unit]
+Description=Zoka Quantic Mainnet pool without custody (pool.zoka.network)
+After=network-online.target zoka-mainnet.service
+Wants=network-online.target
+
+[Service]
+User=$POOL_USR
+Group=$POOL_USR
+EnvironmentFile=$POOL_ENV
+ExecStart=$BIN quantic-pq-node serve --network mainnet --db $POOL_DATA/db --identity $POOL_DATA/node.identity --api $POOL_API --public-api $POOL_PUBLIC_API --bind 0.0.0.0:$POOL_P2P --stratum $POOL_STRATUM --pool --pool-fee $POOL_FEE --pool-fee-to $fee_to --pool-stratum $POOL_STRATUM_NAME
+Restart=always
+RestartSec=15
+KillSignal=SIGINT
+TimeoutStopSec=30
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=$POOL_DATA
+CPUWeight=50
+MemoryHigh=1536M
+MemoryMax=2560M
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload
+}
+
+pool() {
+    local fee_to="${1:?pool <ZQKEY… de la billetera del pool>}"
+    [ "$(cat "$ETC/rol" 2>/dev/null)" = semilla ] || die "el pool de la mainnet va en el VPS 2 (rol semilla)"
+    [ -x "$BIN" ] || die "primero el paso preparar"
+    # La dirección completa: anda sin el directorio de direcciones, y una con
+    # código de cliente no sirve (un coinbase no lleva memo).
+    "$BIN" quantic-pq-wallet parse-address --network mainnet --address "$fee_to" --json \
+        | grep -q '"kind":"full"' || die "la comisión va a la ZQKEY… completa de la billetera del pool"
+    systemctl is-active --quiet zoka-pool-mainnet && die "el pool de la mainnet ya anda: no se reescribe"
+    puerto_libre tcp "${POOL_STRATUM##*:}" || die "el puerto ${POOL_STRATUM##*:}/tcp ya está en uso"
+    puerto_libre tcp "${POOL_API##*:}" || die "el puerto ${POOL_API##*:}/tcp ya está en uso"
+    puerto_libre tcp "${POOL_PUBLIC_API##*:}" || die "el puerto ${POOL_PUBLIC_API##*:}/tcp ya está en uso"
+    puerto_libre udp "$POOL_P2P" || die "el puerto $POOL_P2P/udp ya está en uso"
+    id -u "$POOL_USR" > /dev/null 2>&1 \
+        || useradd --system --home-dir "$POOL_DATA" --create-home --shell /usr/sbin/nologin "$POOL_USR"
+    install -d -o "$POOL_USR" -g "$POOL_USR" -m 0700 "$POOL_DATA"
+    if [ ! -s "$POOL_ENV" ]; then
+        (umask 077; printf 'ZOKA_PQ_PASSWORD=%s\n' "$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')" > "$POOL_ENV")
+    fi
+    chmod 0600 "$POOL_ENV"
+    chown root:root "$POOL_ENV"
+    if [ ! -s "$POOL_DATA/node.identity" ]; then
+        (set -a; . "$POOL_ENV"; set +a; runuser -u "$POOL_USR" -w ZOKA_PQ_PASSWORD -- \
+            "$BIN" quantic-pq-node identity --network mainnet --identity "$POOL_DATA/node.identity" > /dev/null)
+        chmod 0600 "$POOL_DATA/node.identity"
+    fi
+    ufw allow "${POOL_STRATUM##*:}/tcp" comment 'zoka pool mainnet stratum' > /dev/null
+    escribir_unidad_pool "$fee_to"
+    echo "POOL=escrito y apagado; Stratum $POOL_STRATUM_NAME, comisión $POOL_FEE %, API pública $POOL_PUBLIC_API"
+}
+
+pool_encender() {
+    [ -s "$POOL_UNIT" ] || die "primero el paso pool"
+    systemctl is-active --quiet zoka-mainnet || die "primero el paso encender: el pool baja la cadena de la semilla"
+    systemctl enable --now zoka-pool-mainnet > /dev/null
+    sleep 10
+    echo "POOL=$(systemctl is-active zoka-pool-mainnet)"
+    curl -s --max-time 10 "http://$POOL_API/pool/stats" | head -c 300; echo
+}
+
 estado() {
     echo "HOST=$(hostname)"
     [ -x "$BIN" ] && echo "VERSION=$("$BIN" --version)" || echo "VERSION=no instalado"
     echo "ROL=$(cat "$ETC/rol" 2>/dev/null || echo -)"
     echo "SERVICIO=$(systemctl is-active zoka-mainnet 2>/dev/null || true) / $(systemctl is-enabled zoka-mainnet 2>/dev/null || true)"
     echo "TUNEL=$(systemctl is-active zoka-mainnet-tunnel 2>/dev/null || true)"
+    echo "POOL=$(systemctl is-active zoka-pool-mainnet 2>/dev/null || true) / $(systemctl is-enabled zoka-pool-mainnet 2>/dev/null || true)"
     echo "ENSAYO=$(systemctl is-active zoka-mainnet-ensayo 2>/dev/null || true) base $(base_ensayo) binario $("$(bin_ensayo)" --version 2>/dev/null || echo -)"
     clave_cifrada && echo "CLAVE=cifrada" || echo "CLAVE=no"
     [ -s "$ETC/semilla-publica.json" ] && echo "SEMILLA=$(cat "$ETC/semilla-publica.json")"
@@ -537,6 +629,8 @@ case "$paso" in
     tunel) tunel "$@" ;;
     encender) encender "$@" ;;
     estado) estado ;;
+    pool) pool "$@" ;;
+    pool-encender) pool_encender ;;
     ensayo-clave) ensayo_clave "$@" ;;
     ensayo-binario) ensayo_binario "$@" ;;
     ensayo-encender) ensayo_encender "$@" ;;
