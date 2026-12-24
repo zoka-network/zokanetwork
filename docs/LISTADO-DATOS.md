@@ -116,3 +116,76 @@ Contact: zokanetwork@proton.me
 Best regards,
 The Zoka team
 ```
+
+## Mensaje para SafeTrade (en inglés)
+
+Escrito el 23/12/2026; reemplaza el borrador del 27/11, que todavía hablaba de
+la mainnet en el cuarto trimestre de 2027 y de una revisión externa. Lo manda
+el usuario desde `zokanetwork@proton.me`, por su formulario de listado o por
+correo, cuando se anuncie el día L (una semana antes). Los dos lugares
+marcados con corchetes se llenan ese día.
+
+Lo que dice, en castellano: que la mainnet sale en el primer trimestre de 2027
+con la moneda ZOKA y la fecha exacta anunciada una semana antes; que la
+integración es la misma que probaron en la testnet, con `--network mainnet`;
+las tres cosas que cambian para su código (direcciones `ZQ…` de 63 caracteres
+que mezclan mayúsculas y minúsculas, la de depósito también es `ZQ…`, y la
+completa `ZQKEY…` de unos 1.760 caracteres); la finalidad, las comisiones,
+las releases firmadas y la tesorería a la vista; y pide la fecha en que
+pueden abrir los depósitos y qué necesitan de nosotros.
+
+```text
+Subject: Zoka Quantic Mainnet: ZOKA launches on [DATE], integration details
+
+Hello SafeTrade team,
+
+Zoka Quantic Mainnet launches on [DATE AND TIME UTC], with its own coin, ZOKA.
+It is the network we agreed to list at its launch; the testnet coin, ZKA, stays
+a test coin with no value.
+
+The integration is the one you can test on the testnet today: your own node
+(zoka quantic-pq-node) and our wallet server next to it (zoka
+quantic-pq-wallet-rpc, JSON-RPC 2.0), with --network mainnet. Nothing depends
+on our servers. Three things differ, and code written for the testnet should
+check them:
+
+- Addresses are ZQ..., always 63 characters, base58 with upper and lower case:
+  never change their case.
+- Deposit addresses are ZQ... too, with the customer code inside, so
+  customers cannot forget a memo. validate_address tells a deposit address
+  from a wallet's own.
+- A customer may paste the long form, ZQKEY... (about 1,760 characters), to
+  withdraw to it: a withdrawal field capped at a few hundred characters
+  refuses it.
+
+Finality: 120-second blocks. Two of three team keys sign a checkpoint for
+every block once three more are on top of it, so a payment is finalized about
+six minutes after its first block. Within six months a checkpoint needs four
+of six keys, three of them outside the team, from a height announced in
+advance. Fees are fixed per withdrawal: 0.0002, 0.0004 or 0.0008 ZOKA.
+1 ZOKA = 1,000,000 atoms.
+
+Supply: 23,000,000 ZOKA at most. 5,000,000 are a premine in block 1, held in
+three treasury wallets whose view keys are public; the circulating supply
+leaves them out.
+
+Links:
+- Integration guide, mainnet section: https://github.com/zoka-network/zokanetwork/blob/main/docs/EXCHANGE-INTEGRATION.md#9-on-the-mainnet
+- Release and its verification: [RELEASE LINK] and https://github.com/zoka-network/zokanetwork/blob/main/docs/release-verification.md
+- Explorer: https://explorer.zoka.network
+- Public API: https://api.zoka.network (total: /supply/total, circulating: /supply/circulating, max: /supply/max)
+- Treasury: https://explorer.zoka.network/treasury
+
+Could you tell us when you could open ZOKA deposits, and what else you need
+from us?
+
+Best regards,
+The Zoka team
+zokanetwork@proton.me
+```
+
+Antes de mandarlo:
+
+- Llenar la fecha y el enlace de la release.
+- Abrir los enlaces y ver que respondan en la mainnet.
+- El de la testnet (`safetrade-mensaje.md`, del 27/11) no se manda más.
