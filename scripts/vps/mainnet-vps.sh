@@ -448,6 +448,7 @@ ensayo_clave() {
 ensayo_binario() {
     local src="${1:?ensayo-binario <binario zoka para Linux>}"
     [ -s "$ETC/rol" ] || die "primero el paso preparar"
+    [ -x "$src" ] || chmod 0755 "$src"
     "$src" --version > /dev/null || die "el binario no arranca en este VPS"
     install -o root -g root -m 0755 "$src" "$ENSAYO_BIN.new"
     mv -f "$ENSAYO_BIN.new" "$ENSAYO_BIN"
