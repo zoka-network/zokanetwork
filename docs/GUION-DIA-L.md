@@ -96,7 +96,7 @@ Cada binario se prueba con su suma contra el ensayo de importación del
 bloque 1 en una base nueva. El MSI y el APK se instalan en la PC y en el
 teléfono y se abren antes de publicar.
 
-### T0 + 2 h: firmar y publicar (yo, con el OK del usuario)
+### T0 + 2 h: firmar y publicar (yo)
 
 - `zoka release sign` con la ruta completa de Windows.
 - Commit con el hash, etiqueta y push a GitHub y GitLab.
@@ -125,7 +125,7 @@ En el orden de [MAINNET-VPS.md](MAINNET-VPS.md), sección 8:
    - comprobar con XMRig: `-o stratum.pool.zoka.network:4444`. Hasta el
      bloque 2 el pool contesta «mining paused», como las semillas.
 
-### T0 + 3 h: la tercera autoridad en la PC (el usuario)
+### T0 + 3 h: la tercera autoridad en la PC (yo)
 
 ZSilent Mainnet busca la clave de la PC solo si se lo dice una variable:
 
@@ -197,9 +197,10 @@ TA. XMRig y ZSilent ya pueden minar.
 - ZokaScan al día; un primer pago entre billeteras.
 - Las alertas en silencio.
 
-### Desde TA: el reparto del premine (el usuario)
+### Desde TA: el reparto del premine (yo)
 
-Desde la billetera Desarrollo, tres pagos, de a uno, esperando que se
+Desarrollo se restaura en ZSilent Mainnet de la PC con su frase (la copia de
+D:, nunca en pantalla). Desde ahí, tres pagos, de a uno, esperando que se
 confirme cada uno (el vuelto paga el siguiente):
 
 - 1.500.000 a Liquidez;
