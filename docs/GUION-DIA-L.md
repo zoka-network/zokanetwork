@@ -12,13 +12,18 @@ de apertura anunciada.
 
 ## Lo que tiene que estar listo antes
 
-- La ceremonia hecha:
-  - las tres partes públicas de la autoridad en
-    `crates/zoka-light/authority/quantic-mainnet.json`
-    (`scripts/mainnet-ceremonia.py autoridad … --escribir`);
+- La ceremonia hecha (24/12):
+  - las tres partes públicas de la autoridad (zoka-pc, zoka-vps1 y
+    zoka-vps2, 2 de 3) en `crates/zoka-light/authority/quantic-mainnet.json`;
   - las semillas en el manifiesto (ya están desde el 23/12);
-  - el archivo de la tesorería (`scripts/mainnet-ceremonia.py tesoreria`);
-  - la dirección completa `ZQKEY…` de Desarrollo en un archivo.
+  - el archivo de la tesorería (`tesoreria-mainnet.json`, en la carpeta de
+    la ceremonia de la PC), ya cargado en el VPS 1 (paso `tesoreria`);
+  - la dirección completa `ZQKEY…` de Desarrollo en `desarrollo.zqkey`, en
+    la misma carpeta;
+  - el pool del VPS 2 escrito y apagado, con la comisión a `pool.zqkey`;
+  - la clave de la PC, cifrada.
+  Las palabras de las billeteras van a papel, y los respaldos cifrados y las
+  contraseñas, a dos pendrives separados. En la PC no queda ninguna copia.
 - El código congelado (T−7) y probado contra el ensayo 3: binarios, MSI de
   ZSilent y APK de ZKAPriv.
 - **El ensayo 3 apagado y limpio** (ver al final): si queda algo, choca con

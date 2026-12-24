@@ -32,10 +32,11 @@ fn a_changed_checkpoint_is_refused() {
     checkpoint.mldsa_signature = None;
     assert_eq!(checkpoint.verify_for_declared_chain(), Err(CheckpointError::Version(1)));
 
-    // Otra cadena: sin autoridad conocida.
+    // Otra cadena: la mainnet ya tiene las claves de la ceremonia, pero sus
+    // checkpoints firman el bloque 1, y hasta el génesis no hay bloque 1.
     let mut checkpoint = SignedCheckpoint::from_json(REAL).unwrap();
     checkpoint.chain_id = "zoka-quantic-mainnet".into();
-    assert!(matches!(checkpoint.verify_for_declared_chain(), Err(CheckpointError::NoAuthority(_))));
+    assert!(matches!(checkpoint.verify_for_declared_chain(), Err(CheckpointError::NoGenesis(_))));
 }
 
 #[test]
@@ -251,11 +252,9 @@ fn a_rehearsal_checkpoint_holds_over_its_own_authority_file() {
     assert_eq!(signed.verify_for_declared_chain_on_rehearsal(&b, &file), Err(CheckpointError::BadSignature));
     let plain = cosigned(&[(0, &keys[0]), (2, &keys[2])], None, 40);
     assert_eq!(plain.verify_for_declared_chain_on_rehearsal(&a, &file), Err(CheckpointError::BadSignature));
-    // Sin el archivo, la mainnet de hoy no tiene claves.
-    assert!(matches!(
-        signed.verify_for_declared_chain_on(Some(&a)),
-        Err(CheckpointError::NoAuthority(_))
-    ));
+    // Sin el archivo cuentan las claves de la ceremonia, y las del ensayo no
+    // son esas.
+    assert_eq!(signed.verify_for_declared_chain_on(Some(&a)), Err(CheckpointError::BadSignature));
     // Las claves de otro ensayo no lo firman.
     let others: Vec<TestKey> = (4..=6).map(TestKey::new).collect();
     assert_eq!(
