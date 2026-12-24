@@ -21,6 +21,10 @@
 #   -Paso encender  -Genesis <genesis-block.json>
 #         dia L: el VPS 1 importa el bloque 1 y enciende; el VPS 2 lo baja de el.
 #   -Paso estado    solo lee.
+#   -Paso pool -FeeTo <ZQKEY… de la billetera del pool>   (solo el VPS 2)
+#         el pool de la mainnet al lado del de la testnet: Stratum 4444, comision
+#         del 1 %, servicio zoka-pool-mainnet escrito y APAGADO.
+#   -Paso pool-encender   dia L, despues de encender las semillas.
 #
 # Ensayo 3 (fase 5), en un servicio aparte (zoka-mainnet-ensayo) con claves
 # descartables; zoka-mainnet y su clave real no se tocan:
@@ -38,6 +42,7 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet('preparar', 'clave', 'respaldo', 'tesoreria', 'tunel', 'encender', 'estado',
+        'pool', 'pool-encender',
         'ensayo-clave', 'ensayo-binario', 'ensayo-encender', 'ensayo-tesoreria', 'ensayo-apagar')]
     [string]$Paso,
     [string]$Binary = '',
@@ -50,6 +55,7 @@ param(
     [string]$Manifest = '',
     [string]$Opening = '',
     [string]$Base = '',
+    [string]$FeeTo = '',
     [string]$Destino = '',
     [string]$DestinoClave = '',
     [string]$LabelPrefix = 'zoka-',
@@ -209,6 +215,19 @@ switch ($Paso) {
             Send-Kit $t.ip
             Invoke-Remote $t.ip "bash $remoteDir/mainnet-vps.sh estado" | Write-Output
         }
+    }
+    'pool' {
+        if (-not $FeeTo.StartsWith('ZQKEY')) { throw 'falta -FeeTo: la ZQKEY completa de la billetera del pool' }
+        $t = $targets[1]
+        Write-Output "== $($t.ip) ($($t.rol))"
+        Send-Kit $t.ip
+        Invoke-Remote $t.ip "bash $remoteDir/mainnet-vps.sh pool $FeeTo" | Write-Output
+    }
+    'pool-encender' {
+        $t = $targets[1]
+        Write-Output "== $($t.ip) ($($t.rol))"
+        Send-Kit $t.ip
+        Invoke-Remote $t.ip "bash $remoteDir/mainnet-vps.sh pool-encender" | Write-Output
     }
     'ensayo-clave' {
         $entries = @()
