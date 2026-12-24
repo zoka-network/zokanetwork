@@ -69,7 +69,7 @@ is then compiled in. Parameters, with the code that sets each one, are in
 | --- | --- | --- |
 | Chain id, pool network | `zoka-quantic-mainnet`, network 1 | `src/economics.rs`, `src/quantic/stark.rs` (`Profile::MAINNET`) |
 | Coin, addresses | ZOKA; one public form `ZQ…` of 63 characters (digest of the full key plus an 8-byte client code), full key `ZQKEY…` | `crates/zoka-pq-pool/src/wallet.rs`, `integrated.rs` |
-| Proof | Version 4 from block 1; version 3 never valid | `ledger::proof_v4_height` |
+| Proof | Version 5 from block 1: the version 4 circuit with keyed nullifiers, `nf = H(KEYED_NULLIFIER, nk ‖ rho)` with `nk = H(NULLIFIER_KEY, sk)`; versions 3 and 4 never valid. The full view key carries `nk` and sees every spend ([T1-GASTOS-A-LA-VISTA.md](T1-GASTOS-A-LA-VISTA.md), Spanish) | `ledger::proof_version_allowed`, `model::keyed_nullifiers`, `transfer::proof_fits_network` |
 | Coinbase | One output in block 1 (the premine), up to 64 from block 2 | `ledger::coinbase_outputs_allowed` |
 | Premine | 5,000,000 ZOKA in block 1, split into three treasury wallets (Development, Liquidity, Community) whose full view keys are published; the circulating supply leaves out what they hold | [MAINNET-GENESIS.md](MAINNET-GENESIS.md) (Spanish), `src/quantic/stark_treasury.rs` |
 | Difficulty | ASERT anchored on block 2, so the genesis can be made ahead of the launch; 16 initial bits, 12 minimum | `src/quantic/difficulty.rs`, `quantic::asert_anchor_height` |

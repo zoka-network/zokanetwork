@@ -854,7 +854,9 @@ compilaciones: los tiempos son de una máquina cargada.
   - prueba v4 (160 consultas, blowup 8, Keccak en el Merkle de FRI y el
     transcript);
   - formas de pago 2, 4 y 8 → 2, con comisión exacta;
-  - la mainnet tiene la v4 desde el bloque 1 (`proof_v4_height`).
+  - la mainnet tiene la v5 desde el bloque 1: la v4 con nullifiers que salen
+    de una clave que lleva la clave de vista completa (T1, 23/12,
+    [T1-GASTOS-A-LA-VISTA.md](T1-GASTOS-A-LA-VISTA.md)).
 - **Cifrado y transporte postcuánticos:** notas con X-Wing y TLS del P2P con
   X25519MLKEM768.
 - **Checkpoints:** firmas híbridas (Ed25519 + ML-DSA-65), autoridad de k de n,
@@ -1054,7 +1056,8 @@ queda escrito con su valor y el lugar del código:
       emisión queda igual a la de la testnet hasta que el usuario decida D1.
       La ASERT quedó revisada el 14/12 (D14): vida media de 30 min, 16 bits
       iniciales y 30 min de hora adelantada como mucho.
-- [x] Prueba v4 desde el bloque 1 y regla de autoridad (híbrida, k de n).
+- [x] Prueba v5 desde el bloque 1 (la v4 con la clave de nullifiers, T1 del 23/12)
+      y regla de autoridad (híbrida, k de n).
 - [x] Coinbase de hasta 64 salidas desde el bloque 2 (decidido el 10/12, rama
       `coinbase-varias-salidas`). En la testnet, desde el bloque 25.000
       (`ledger::TESTNET_COINBASE_OUTPUTS_HEIGHT`), con el nodo 5.3.0.
