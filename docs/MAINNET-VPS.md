@@ -187,6 +187,21 @@ primera firma como en la testnet:
 
 ## 6. La ceremonia de claves (fase 4, la hace el usuario)
 
+**Hecha el 24/12** (pasos 2 a 6; el 1 y el 7 ya estaban del 23/12):
+
+- `clave` en los dos VPS: las claves cifradas en `/etc/zoka-mainnet/`, con la
+  contraseña en `authority.env` para systemd.
+- La clave de la PC, cifrada.
+- `respaldo`: los cifrados de los tres y las contraseñas van a dos pendrives
+  separados, y en la PC no queda ninguna copia.
+- Las tres entradas en `crates/zoka-light/authority/quantic-mainnet.json`,
+  2 de 3.
+- Las cinco billeteras (Desarrollo, Liquidez, Comunidad, Operaciones y la
+  del pool) hechas sin red, dentro de WSL con `unshare --net`. Sus palabras
+  van a papel.
+- `tesoreria` en el VPS 1 con `tesoreria-mainnet.json`, y `pool -FeeTo` en
+  el VPS 2 con `pool.zqkey` (escrito y apagado).
+
 1. **`preparar`** en los dos VPS con el binario publicado (5.4.1 o el
    último). Las dos entradas de `scripts\mainnet-semillas-publicas.json` van a
    `seed_nodes` de `docs/quantic-pq-mainnet-network.v1.json`, con el formato
