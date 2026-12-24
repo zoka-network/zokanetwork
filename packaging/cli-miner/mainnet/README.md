@@ -176,7 +176,7 @@ peers and the connected miners.
 
 **`show-view-key.cmd`** (Windows) or `./zoka-miner.sh view-key` (Linux) shows
 your wallet's **view key** (`zqview2…`). Paste it in the **My wallet** page of
-the mainnet explorer (zoka.network links to it): the explorer downloads the
+the mainnet explorer (https://explorer.zoka.network/wallet): the explorer downloads the
 chain's encrypted outputs and opens them inside your browser, so it shows your
 balance and every payment without the key ever leaving the page.
 
