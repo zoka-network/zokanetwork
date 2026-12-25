@@ -208,7 +208,9 @@ parecido.
 2. **El costo:**
    - pruebas de 2,1 a 2,2 veces más pesadas;
    - probar y verificar, entre 1,5 y 1,9 veces más lento;
-   - poca memoria extra en la PC.
+   - poca memoria extra en la PC y en el teléfono;
+   - en el teléfono de 32 bits, el pago común pasa de 6 a 10 s de prueba y
+     el más largo (8→2) de 28 a 43 s.
 3. **Cómo entraría:**
    - Como versión de prueba 6, activada por altura después del génesis y
      anunciada con una release, como la v4 en la testnet.
@@ -217,8 +219,9 @@ parecido.
      direcciones.
    - Nunca con un reinicio.
 4. **Antes de adoptarla:**
-   - Medir en el teléfono de 32 bits (armeabi-v7a) la forma 8→2: tiempo y
-     memoria (ver abajo).
+   - ~~Medir en el teléfono de 32 bits (armeabi-v7a) la forma 8→2: tiempo y
+     memoria.~~ Hecho el 25/12: entra, con 102 MB de pico y 43 s de prueba en
+     la 8→2 (ver «Lo que cuesta, medido en el teléfono»).
    - Revisar el ocultamiento con 16 palabras aleatorias y la sal de 16
      elementos.
    - Proponer el grado 16 a Plonky3 o fijar el parche.
@@ -226,21 +229,59 @@ parecido.
      alcanza con margen.
    - Recordar que la lectura cuántica es una orientación, no una medición.
 
-## El teléfono (paso siguiente)
+## Lo que cuesta, medido en el teléfono
 
-El ejemplo `prueba_v6` corre en el teléfono sin instalar ninguna app. Hay que
-compilarlo para `armv7-linux-androideabi` con el NDK, igual que el motor
-móvil. Después:
+25/12/2026, en el teléfono de prueba:
+- Samsung SM-A135M con Android 14, solo armeabi-v7a.
+- 8 núcleos y 3,7 GB de RAM, unos 1,2 GB libres.
 
-```text
-adb push prueba_v6 /data/local/tmp/
-adb shell /data/local/tmp/prueba_v6 v5 8
-adb shell /data/local/tmp/prueba_v6 v6 8
-```
+El ejemplo `prueba_v6` corrió fuera de la app, como binario de
+`armv7-linux-androideabi` hecho con el NDK 27.3 (ver «Cómo reproducir»). Las
+condiciones:
+- Un proceso por medición, en un solo hilo, igual que el motor de ZKAPriv.
+- Dos rondas: la segunda con el orden de las versiones al revés, y 15 s entre
+  medición y medición.
+- La batería al 100 % por USB y entre 32,5 y 32,7 °C toda la serie.
+- La segunda ronda dio lo mismo que la primera, así que no hubo freno por
+  calor.
 
-Fuera de Windows, el ejemplo lee la memoria pico de `/proc/self/status`
-(`VmHWM`). Si hace falta probarlo dentro de la app, se puede usar la variante
-de benchmark, que es la única que se puede reemplazar.
+Los tiempos son el promedio de las dos rondas. Los bytes cambian un poco de
+una prueba a otra por el ocultamiento, así que van como rango. La memoria es
+`VmHWM`, el pico del proceso entero.
+
+| Forma | Bytes v5 | Bytes v6 | Probar v5 | Probar v6 | Verificar v5 | Verificar v6 | Memoria v5 | Memoria v6 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2→2 | 733.626 a 737.565 | 1.567.485 a 1.576.379 | 5,92 s | 10,11 s | 386 ms | 718 ms | 29 MB | 41 MB |
+| 4→2 | 735.679 a 742.425 | 1.561.948 a 1.565.021 | 9,75 s | 13,85 s | 452 ms | 860 ms | 36 MB | 41 MB |
+| 8→2 | 791.285 a 793.706 | 1.723.354 a 1.734.319 | 28,2 s | 43,1 s | 647 ms | 1.301 ms | 99 MB | 102 MB |
+
+Comparado con la v5, en el teléfono la v6 cuesta:
+- **Probar:** 1,4 a 1,7 veces el tiempo (1,71 en la 2→2, 1,42 en la 4→2 y
+  1,53 en la 8→2).
+- **Verificar:** 1,9 a 2,0 veces el tiempo.
+- **Memoria:** entre 3 MB y 12 MB más.
+
+En la app, la v5 2→2 tarda 6,2 s («Proof took 6.2 s» en el envío del mismo
+día contra el ensayo 4). El ejemplo da 5,9 s, así que mide lo mismo que paga
+un usuario.
+
+**Contra la PC.** El teléfono es unas 6 veces más lento en las dos versiones:
+- v5: 5,9 a 6,9 veces.
+- v6: 5,8 a 6,2 veces.
+
+Keccak-512 trabaja con palabras de 64 bits. Aun así, la v6 no castiga más al
+procesador de 32 bits que la v5.
+
+**Conclusión.** La v6 entra en el teléfono de 32 bits:
+- **Memoria:** casi no crece. El pico de la 8→2 pasa de 99 a 102 MB, lejos de
+  lo que hay libre.
+- **El pago común (2→2):** pasa de 6 a 10 s de prueba.
+- **El caso más largo (8→2, cuando se juntan muchas notas chicas):** pasa de
+  28 a 43 s. Con la v6, la pantalla de envío tiene que dejar claro que sigue
+  trabajando durante todo ese tiempo.
+
+El teléfono no bloquea la v6. Lo que decide si se adopta es el resto de la
+lista de «Antes de adoptarla».
 
 ## Cómo reproducir
 
@@ -250,6 +291,24 @@ cargo test --release --features prueba-v6 --lib transfer::narrow::v6 -- --nocapt
 cargo test --release --features prueba-v6 --lib transfer::narrow::v6::tests::what_v6_costs -- --ignored --nocapture
 cargo run --release --features prueba-v6 --example prueba_v6 -- v6 8
 ```
+
+En el teléfono, desde Git Bash. El enlazador es el del NDK 27.3, como en el
+motor móvil (`zkapriv/native/build-android.ps1`):
+
+```text
+cd crates/zoka-pq-pool
+NDKBIN="$LOCALAPPDATA/Android/Sdk/ndk/27.3.13750724/toolchains/llvm/prebuilt/windows-x86_64/bin"
+export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$(cygpath -w "$NDKBIN/armv7a-linux-androideabi26-clang.cmd")"
+cargo build --release --features prueba-v6 --example prueba_v6 --target armv7-linux-androideabi
+adb push <target>/armv7-linux-androideabi/release/examples/prueba_v6 /data/local/tmp/
+adb shell /data/local/tmp/prueba_v6 v5 8
+adb shell /data/local/tmp/prueba_v6 v6 8
+adb shell rm /data/local/tmp/prueba_v6
+```
+
+El binario solo pide `libc.so` y `libdl.so`, así que no hace falta instalar
+ninguna app. Fuera de Windows, el ejemplo lee la memoria pico de
+`/proc/self/status` (`VmHWM`).
 
 ## Archivos
 
