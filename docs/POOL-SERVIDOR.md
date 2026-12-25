@@ -12,6 +12,9 @@
 > - **Puertos:** Stratum en el **4444** (el 3333 de esa IP es el de la
 >   testnet, y cambiarlo cortaría a sus mineros), P2P 4436/udp sin abrir,
 >   API 127.0.0.1:9250 y pública 9251.
+> - **Stratum con TLS (25/12):** el mismo Stratum cifrado en el **4445**
+>   (3335 la testnet), con `zoka-stratum-tls@mainnet`, escrito y apagado
+>   hasta el día L. Ver el punto 7.
 > - **Nombres:** Stratum `stratum.pool.zoka.network:4444` (A a 13.140.206.11,
 >   sin proxy), API `pool-api.zoka.network` por el túnel del VPS 2 y la web
 >   en `pool.zoka.network`.
@@ -213,3 +216,62 @@ Precios leídos el 17/12/2026, sin impuestos salvo que se diga.
   El certificado gratis de Cloudflare no cubre `api.pool.zoka.network`.
 - **Web de la testnet:** `testnet-pool.zoka.network`, decidido por el usuario
   el 18/12: un solo nivel bajo la zona, como la API.
+
+## 7. Stratum con TLS (25/12)
+
+XMRig habla Stratum en texto plano: cualquiera en el camino ve la dirección
+de cobro con que entra un minero y que su IP mina Zoka. Desde el 25/12 el
+mismo pool también se ofrece cifrado, en otro puerto, sin tocar el nodo
+(congelado) ni el Stratum de siempre.
+
+- **El programa:** `zoka-stratum-tls`, del repo zokapool (carpeta
+  `stratum-tls/`): Rust con tokio y rustls sobre aws-lc-rs. Escucha con TLS
+  y pasa los bytes tal cual al Stratum del mismo servidor.
+- **El intercambio de claves:** prefiere **X25519MLKEM768** (híbrido,
+  postcuántico) y acepta X25519, P-256 o P-384 si el minero no lo ofrece.
+  TLS 1.3 y 1.2. Probado el 25/12 con XMRig 6.25.0: ofrece solo X25519
+  (clásico), así que hoy los mineros con XMRig entran cifrados pero con
+  intercambio clásico; el híbrido queda listo para cuando XMRig traiga un
+  OpenSSL que lo ofrezca.
+- **El certificado:** propio, ECDSA P-256, de 10 años (vence el 22/12/2036),
+  creado en el VPS 2; su clave nunca salió de ahí. Los mineros lo fijan por
+  su huella, el SHA-256 del certificado en DER
+  (`openssl x509 -in cert.pem -outform DER | sha256sum`), con
+  `--tls-fingerprint` de XMRig:
+
+  | Red | Stratum con TLS | `--tls-fingerprint` |
+  |---|---|---|
+  | Testnet | `stratum.testnet.pool.zoka.network:3335` | `425b2914a95a46b23ec506306620cbf7bac085c9be9baebd7e3130a275a0e8b1` |
+  | Mainnet | `stratum.pool.zoka.network:4445` | `659f7a252a3b3fcccd0d409887ff081d4c7c020c5737fc5124d10a80630bd992` |
+
+  Las dos huellas están en la web del pool (`TLS_FINGERPRINT` de
+  `src/lib/config.ts` en zokapool). Si un certificado se renueva, la huella
+  cambia: hay que cambiarla ahí, publicar la web y avisar a los mineros.
+- **El servicio:** plantilla `zoka-stratum-tls@.service` en el VPS 2, con su
+  propio usuario sin privilegios (`zoka-stratum-tls`) y endurecida
+  (`systemd-analyze security` da 1,4, «OK»): sin capacidades,
+  `ProtectSystem=strict`, filtro de llamadas `@system-service`,
+  `MemoryMax=256M`. Cada instancia lee su `LISTEN` y su `UPSTREAM` de un
+  archivo de entorno:
+  - `@testnet`: 0.0.0.0:3335 → 127.0.0.1:3333, encendida desde el 25/12, con
+    `ufw allow 3335/tcp`;
+  - `@mainnet`: 0.0.0.0:4445 → 127.0.0.1:4444, escrita y **apagada**, sin
+    regla de ufw. Se enciende el día L después de `pool-encender`
+    ([GUION-DIA-L.md](GUION-DIA-L.md)).
+- **Topes:** 1.024 conexiones, 10 s para el saludo TLS y 600 s sin tráfico
+  cierran la conexión.
+- **El registro:** por conexión, la versión de TLS, el grupo de intercambio,
+  el cifrado, los bytes y los segundos. Nunca una IP ni lo que manda el
+  minero (ahí va la dirección de cobro). Se mira con
+  `journalctl -u zoka-stratum-tls@testnet`.
+- **El tope por IP del pool.** El Stratum del nodo acepta 16 conexiones por
+  IP (`POOL_MAX_PER_IP`, por /64 en IPv6). Detrás del proxy todos los
+  mineros llegarían desde 127.0.0.1 y entrarían 16 en total. Por eso el
+  proxy le da a cada IP de minero una dirección propia de 127.0.0.0/8, con
+  una clave que sortea al arrancar y no guarda: el pool sigue contando por
+  minero sin saber su IP. Hay 16,5 millones de direcciones; si dos mineros
+  caen en la misma, comparten sus 16 conexiones.
+- **Actualizarlo:** subir `stratum-tls/` al VPS 2, compilar con baja
+  prioridad (`systemd-run --wait --nice=19 -p CPUWeight=20 … cargo build
+  --release --locked -j 2`, unos 2 min 30 s), copiar el binario a
+  `/usr/local/bin/zoka-stratum-tls` y reiniciar las instancias encendidas.

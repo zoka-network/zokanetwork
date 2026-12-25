@@ -20,7 +20,9 @@ de apertura anunciada.
     la ceremonia de la PC), ya cargado en el VPS 1 (paso `tesoreria`);
   - la dirección completa `ZQKEY…` de Desarrollo en `desarrollo.zqkey`, en
     la misma carpeta;
-  - el pool del VPS 2 escrito y apagado, con la comisión a `pool.zqkey`;
+  - el pool del VPS 2 escrito y apagado, con la comisión a `pool.zqkey`, y
+    su Stratum con TLS (`zoka-stratum-tls@mainnet`, 4445) también escrito y
+    apagado desde el 25/12;
   - la clave de la PC, cifrada.
   Las palabras de las billeteras van a papel, y los respaldos cifrados y las
   contraseñas, a dos pendrives separados. En la PC no queda ninguna copia.
@@ -168,7 +170,20 @@ En el orden de [MAINNET-VPS.md](MAINNET-VPS.md), sección 8:
      sirven la página «Coming soon». Queda solo `npx wrangler pages deploy
      <build de zokapool> --project-name zokapool-mainnet --branch main`;
    - comprobar con XMRig: `-o stratum.pool.zoka.network:4444`. Hasta el
-     bloque 2 el pool contesta «mining paused», como las semillas.
+     bloque 2 el pool contesta «mining paused», como las semillas;
+   - el Stratum con TLS ([POOL-SERVIDOR.md](POOL-SERVIDOR.md), punto 7),
+     con el pool ya encendido. En el VPS 2:
+
+     ```text
+     systemctl enable --now zoka-stratum-tls@mainnet
+     ufw allow 4445/tcp comment 'zoka pool mainnet stratum tls'
+     ```
+
+     Y comprobarlo con XMRig: `-o stratum.pool.zoka.network:4445 --tls
+     --tls-fingerprint 659f7a252a3b3fcccd0d409887ff081d4c7c020c5737fc5124d10a80630bd992`.
+     `journalctl -u zoka-stratum-tls@mainnet` muestra la conexión con su
+     grupo (X25519 con XMRig 6.25.0). La web de la mainnet ya trae el 4445
+     y esa huella en /connect (zokapool desde `ff48b4a`).
 
 ### T0 + 3 h: la tercera autoridad en la PC (yo)
 
