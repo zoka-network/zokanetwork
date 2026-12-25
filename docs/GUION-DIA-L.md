@@ -30,6 +30,10 @@ de apertura anunciada.
   se repite la tabla.
 - **El ensayo apagado y limpio** (ver al final): si queda algo, choca con la
   mainnet real.
+- La clave SLH-DSA de las releases, creada el 25/12 con su copia aparte. En
+  T−7 se prueba: `-Huella` tiene que dar `cb389e36…4ac65bc7`, la de
+  `docs/release-slh-dsa.pub.pem`, y un archivo cualquiera se firma
+  (`-Firmar`) y se comprueba (`-Verificar`).
 - TA elegida y el anuncio aprobado. Desde el 23/12 los decido yo; TA se
   anuncia una semana antes.
 - **La cuenta regresiva, el día del anuncio (T−7).** Desde el 25/12,
@@ -122,7 +126,19 @@ teléfono y se abren antes de publicar.
 
 ### T0 + 2 h: firmar y publicar (yo)
 
-- `zoka release sign` con la ruta completa de Windows.
+- Cada `SHA256SUMS.txt` (el del nodo y el minero, el de zsilent-core y el de
+  zkapriv) se firma con las tres claves, con la ruta completa de Windows:
+  1. `zoka release sign`: Ed25519 y ML-DSA-65, en `SHA256SUMS.txt.sig`.
+  2. `.\scripts\release-slh-dsa.ps1 -Firmar`: SLH-DSA-SHA2-128s, en
+     `SHA256SUMS.txt.slh-dsa.sig`. El script está en la rama `firma-slh-dsa`
+     del nodo (worktree aparte) y entra a `main` después del génesis, porque
+     el control del código congelado mira `scripts/`. Pide OpenSSL 3.5 o más
+     nuevo; el de Git Bash es 3.5.6.
+  3. Las tres se comprueban con OpenSSL y las claves públicas del repo, con
+     los comandos de [release-verification.md](release-verification.md), y
+     la híbrida también con `zoka release verify`.
+- Cada release lleva `SHA256SUMS.txt`, `SHA256SUMS.txt.sig` y
+  `SHA256SUMS.txt.slh-dsa.sig`.
 - Commit con el hash, etiqueta y push a GitHub y GitLab. Las releases de la
   mainnet van en los mismos repos con la etiqueta `mainnet-v<versión>` (el
   nodo, zsilent-core y zkapriv): zoka.network enlaza esas páginas.
