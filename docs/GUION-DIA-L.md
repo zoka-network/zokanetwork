@@ -167,8 +167,9 @@ En el orden de [MAINNET-VPS.md](MAINNET-VPS.md), sección 8:
 2. `encender -Genesis genesis-block.json`: primero el VPS 1, después el VPS 2.
 3. La tesorería del VPS 1 ya está instalada desde el 24/12 (paso
    `tesoreria`): se comprueba que `GET /treasury` dé las tres billeteras.
-4. El túnel de api.zoka.network ya está; se comprueba que responda la
-   mainnet real.
+4. El túnel de api.zoka.network ya está, solo postcuántico; se comprueba
+   que responda la mainnet real y que `journalctl -u zoka-mainnet-tunnel`
+   muestre `key_exchange=X25519MLKEM768` y `signature_algorithm=ML-DSA-44`.
 5. El pool en el VPS 2 ([POOL-SERVIDOR.md](POOL-SERVIDOR.md), decisión del
    23/12). `pool -FeeTo` ya se hizo el 24/12 con `pool.zqkey`; queda
    `pool-encender` cuando la semilla ya anda. Después:

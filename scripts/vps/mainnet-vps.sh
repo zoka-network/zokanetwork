@@ -272,6 +272,12 @@ tunel() {
     [ "$(cat "$ETC/rol" 2>/dev/null)" = explorador ] || die "el túnel va solo en el nodo del explorador"
     command -v cloudflared > /dev/null || die "falta cloudflared (lo instaló la testnet en el VPS 1)"
     id -u cloudflared > /dev/null 2>&1 || die "falta el usuario cloudflared"
+    # --post-quantum: X25519MLKEM768 sin caída a lo clásico y, desde la
+    # 2026.12.2, el borde de Cloudflare autenticado con ML-DSA-44.
+    local cfv
+    cfv=$(cloudflared --version 2>/dev/null | grep -oE '[0-9]{4}\.[0-9]+\.[0-9]+' | head -1)
+    [ "$(printf '%s\n' 2026.12.2 "$cfv" | sort -V | head -1)" = 2026.12.2 ] \
+        || die "cloudflared $cfv: hace falta la 2026.12.2 o más nueva (apt-get install --only-upgrade cloudflared)"
     [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || die "el id del túnel no es un UUID"
     [[ "$host" =~ ^[a-z0-9.-]+$ ]] || die "hostname inválido"
     python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["TunnelID"]==sys.argv[2]' "$cred" "$id" \
@@ -301,7 +307,7 @@ Wants=network-online.target
 
 [Service]
 User=cloudflared
-ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --config /etc/cloudflared/mainnet.yml run
+ExecStart=/usr/bin/cloudflared tunnel --no-autoupdate --config /etc/cloudflared/mainnet.yml run --post-quantum
 Restart=always
 RestartSec=10
 MemoryMax=512M

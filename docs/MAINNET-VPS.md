@@ -88,7 +88,7 @@ ni cambió nada.
   - con un décimo de la capacidad, menos de 1 GB por día: más de 2 meses.
 
   El límite es el disco, como ya dice la hoja. Antes de que el uso suba
-  hacen falta la alerta de disco y la poda de pruebas (punto 10).
+  hacen falta la alerta de disco y la poda de pruebas (punto 11).
 - **Red:** un nodo que sigue bloques llenos baja unos 110 KB/s. Hoy cada VPS
   mueve 1,3 a 1,5 GB por día.
 
@@ -165,7 +165,7 @@ contraseñas, y nunca muestra un secreto.
 | `clave` | ceremonia | Crea la clave de autoridad del VPS (`authority-keygen`), la cifra con una contraseña al azar (`authority-encrypt`), borra con `shred` la copia en claro y suma `--authority` al servicio. Deja las entradas públicas en `scripts\autoridad-mainnet-publicas.json`. |
 | `respaldo -Destino <carpeta> -DestinoClave <carpeta>` | ceremonia | Ninguno: copia a la PC los dos archivos cifrados de cada VPS en una carpeta y su contraseña en otra, que tienen que estar en medios distintos. |
 | `tesoreria -Treasury <archivo>` | cuando estén las tres claves de vista | VPS 1: valida el archivo (esquema, red, tres billeteras) y lo suma con `--treasury`. |
-| `tunel -TunnelCredentials … -TunnelId … -ApiHostname …` | fase 5, para el ensayo 3 y la prueba de T−7 | VPS 1: segundo túnel de cloudflared, con su servicio y su configuración aparte (`/etc/cloudflared/mainnet.yml`). El de la testnet no se toca. |
+| `tunel -TunnelCredentials … -TunnelId … -ApiHostname …` | fase 5, para el ensayo 3 y la prueba de T−7 | VPS 1: segundo túnel de cloudflared, con su servicio y su configuración aparte (`/etc/cloudflared/mainnet.yml`), solo postcuántico (`--post-quantum`, punto 10). El de la testnet no se toca. |
 | `preparar -Binary <release del día L>` | día L | Cambia el binario de la mainnet por el que tiene el génesis. Con el nodo apagado, no toca nada más. |
 | `encender -Genesis <genesis-block.json>` | día L | VPS 1: importa el bloque 1 y enciende. VPS 2: enciende y lo baja del VPS 1. Si el binario no tiene el génesis, apaga y avisa. Espera a que cada nodo se anuncie como autoridad. |
 | `onion [-Destino <carpeta>]` | 25/12, una sola vez | Instala Tor si falta y suma a `/etc/tor/torrc` la onion de la mainnet (`/var/lib/tor/zoka-mainnet/`, puerto 9445 hacia `127.0.0.1:9445`), sin tocar la de la testnet. Anota la dirección en `/etc/zoka-mainnet/onion` y en `semilla-publica.json`, y desde ahí `zoka-mainnet` y `zoka-mainnet-ensayo` llevan `--stream-listen 127.0.0.1:9445 --stream-address <onion>:9445`. Reinicia solo los que estaban andando. Con `-Destino`, copia a la PC las claves de la onion de cada VPS. Deja las direcciones en `scripts\mainnet-onion-publicas.json`. |
@@ -350,7 +350,32 @@ encontraban ninguna semilla el día L: los dos usan solo semillas con
 - `ensayo-apagar` no las toca: son las mismas para el ensayo y la mainnet.
 - Probado contra el ensayo 4 (tabla de [GUION-DIA-L.md](GUION-DIA-L.md)).
 
-## 10. Lo que no está en el kit (pendiente)
+## 10. Túneles solo postcuánticos (25/12)
+
+Los tres túneles de Cloudflare corren cloudflared 2026.12.2 con
+`tunnel run --post-quantum`:
+
+- `zoka-mainnet-tunnel` (VPS 1, api.zoka.network): lo escribe así el paso
+  `tunel`, que se niega con un cloudflared más viejo;
+- `zokascan-tunnel` (VPS 1, api.zokascan.cc, el faucet y ZokaScan);
+- `cloudflared` (VPS 2, la API del pool).
+
+Cada conexión al borde registra `key_exchange=X25519MLKEM768` y
+`signature_algorithm=ML-DSA-44`: el intercambio es híbrido sin caída a lo
+clásico, y el borde se autentica con una firma postcuántica (beta de
+Cloudflare). Al arrancar, cloudflared baja su ancla ML-DSA de
+`api.cftunnel.com:443`, que tiene que estar alcanzable. Las unidades de antes
+están en `/root/*.antes-pq` de cada VPS: para volver atrás, se copian encima,
+`systemctl daemon-reload` y reiniciar.
+
+Del lado de los visitantes, zoka.network, wallet, app, explorer, pool,
+api.zoka.network, zokascan.cc, api.zokascan.cc, el faucet y los dos nombres
+del pool de la testnet negocian X25519MLKEM768
+(`openssl s_client -groups X25519MLKEM768`, OpenSSL 3.5). Los relays propios
+(relay1 y relay2) todavía usan X25519 en su HTTPS; lo que pasa por ellos ya
+va cifrado de punta a punta por el QUIC postcuántico de iroh.
+
+## 11. Lo que no está en el kit (pendiente)
 
 - **Actualizar el binario de la mainnet después del lanzamiento.**
   - `vps-actualizar-binario.ps1` está fijo en `zoka-seed` y
