@@ -199,8 +199,10 @@ escribe el anuncio y se aprueba.
    ```
 
 5. **Commit, sumas y releases.** Se hace un commit con el hash y el
-   manifiesto, y se firman las sumas con `zoka release sign`. Las releases se
-   publican con el OK del usuario.
+   manifiesto, y se firman las sumas con las tres claves: `zoka release sign`
+   (Ed25519 y ML-DSA-65) y `scripts/release-slh-dsa.ps1 -Firmar`
+   (SLH-DSA-SHA2-128s), como dice [GUION-DIA-L.md](GUION-DIA-L.md). Las
+   releases se publican con el OK del usuario.
 
 6. **Semillas y autoridad.**
    - La primera semilla importa `genesis-block.json` con `import-block` antes
