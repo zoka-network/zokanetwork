@@ -18,6 +18,10 @@ pub use transfer::{
     proof_fits_network, prove_transfer, prove_transfer_as, verify_transfer, ProofEnvelope,
     PROOF_V3, PROOF_V4, PROOF_V5,
 };
+/// Prueba v6 (investigation only, `docs/PRUEBA-V6-INVESTIGACION.md`): no
+/// network accepts its proofs.
+#[cfg(feature = "prueba-v6")]
+pub use transfer::narrow::v6 as prueba_v6;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
