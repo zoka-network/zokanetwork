@@ -88,7 +88,7 @@ ni cambió nada.
   - con un décimo de la capacidad, menos de 1 GB por día: más de 2 meses.
 
   El límite es el disco, como ya dice la hoja. Antes de que el uso suba
-  hacen falta la alerta de disco y la poda de pruebas (punto 9).
+  hacen falta la alerta de disco y la poda de pruebas (punto 10).
 - **Red:** un nodo que sigue bloques llenos baja unos 110 KB/s. Hoy cada VPS
   mueve 1,3 a 1,5 GB por día.
 
@@ -139,7 +139,7 @@ autoridad. Está todo en [POOL-SERVIDOR.md](POOL-SERVIDOR.md). En resumen:
 | API local | 9190 (VPS 1), 9180 (VPS 2) | **9240** (el puerto por defecto de la mainnet) |
 | API pública, para el túnel (VPS 1) | 9181 | **9241** |
 | Túnel (VPS 1) | `zokascan-tunnel`: api.zokascan.cc | `zoka-mainnet-tunnel`: un nombre nuevo, aparte |
-| Onion (VPS 1, opcional) | 9444 | 9445 si se quiere el Modo Tor (punto 9) |
+| Onion para el Modo Tor | 9444 (solo VPS 1) | **9445**, en los dos VPS (paso `onion`, 25/12) |
 | Memoria | sin límite | `MemoryHigh=2G`, `MemoryMax=3G` |
 
 - **VPS 1, el explorador:** suma `--public-api 127.0.0.1:9241`,
@@ -168,6 +168,7 @@ contraseñas, y nunca muestra un secreto.
 | `tunel -TunnelCredentials … -TunnelId … -ApiHostname …` | fase 5, para el ensayo 3 y la prueba de T−7 | VPS 1: segundo túnel de cloudflared, con su servicio y su configuración aparte (`/etc/cloudflared/mainnet.yml`). El de la testnet no se toca. |
 | `preparar -Binary <release del día L>` | día L | Cambia el binario de la mainnet por el que tiene el génesis. Con el nodo apagado, no toca nada más. |
 | `encender -Genesis <genesis-block.json>` | día L | VPS 1: importa el bloque 1 y enciende. VPS 2: enciende y lo baja del VPS 1. Si el binario no tiene el génesis, apaga y avisa. Espera a que cada nodo se anuncie como autoridad. |
+| `onion [-Destino <carpeta>]` | 25/12, una sola vez | Instala Tor si falta y suma a `/etc/tor/torrc` la onion de la mainnet (`/var/lib/tor/zoka-mainnet/`, puerto 9445 hacia `127.0.0.1:9445`), sin tocar la de la testnet. Anota la dirección en `/etc/zoka-mainnet/onion` y en `semilla-publica.json`, y desde ahí `zoka-mainnet` y `zoka-mainnet-ensayo` llevan `--stream-listen 127.0.0.1:9445 --stream-address <onion>:9445`. Reinicia solo los que estaban andando. Con `-Destino`, copia a la PC las claves de la onion de cada VPS. Deja las direcciones en `scripts\mainnet-onion-publicas.json`. |
 | `estado` | siempre | Ninguno: solo lee. |
 | `ensayo-clave` | ensayo 3 | Crea una clave de autoridad **descartable** en `/var/lib/zoka-mainnet-ensayo/authority`, cifrada con una contraseña al azar (`/etc/zoka-mainnet/ensayo-authority.env`). Deja las entradas públicas en `scripts\autoridad-ensayo-publicas.json`. |
 | `ensayo-binario -Binary …` | ensayo 4 | Instala el binario del ensayo en `/usr/local/bin/zoka-mainnet-ensayo`, aparte del de `zoka-mainnet`, que no se toca. Desde ahí el servicio del ensayo usa ese. |
@@ -329,11 +330,27 @@ firmar y publicar la release con el génesis:
 2. **`encender -Genesis <genesis-block.json>`**: primero el VPS 1, que
    importa el bloque 1, y después el VPS 2.
 3. **ZSilent Mainnet en la PC con su clave**, la tercera autoridad.
-4. Controles de T+1 h: `estado`; `GET /checkpoint` con 2 de 3; pares
-   externos; la API pública por el túnel.
+4. Controles de T+1 h: `estado` (con `ONION=` en los dos); `GET /checkpoint`
+   con 2 de 3; pares externos; la API pública por el túnel; un nodo en Modo
+   Tor (`serve --tor`, sin `--seeds`) baja la cadena solo por las onion.
 5. La mainnet en `NETWORKS` de `tools/alerts-worker` [publica].
 
-## 9. Lo que no está en el kit (pendiente)
+## 9. Las onion de la mainnet (25/12)
+
+Sin ellas, el Modo Tor de ZSilent Mainnet y el envío por Tor de ZKAPriv no
+encontraban ninguna semilla el día L: los dos usan solo semillas con
+`stream_address`.
+
+- El paso `onion` corrió en los dos VPS el 25/12. Las direcciones están en
+  el manifiesto (`stream_address`, puerto 9445) y entran al compilar el día
+  L, como el hash del bloque 1.
+- Las claves de las dos onion tienen su copia aparte, fuera de los VPS. Si
+  se pierden, cambia la dirección y hay que sacar otra release: hay que
+  cuidarlas como la identidad del nodo.
+- `ensayo-apagar` no las toca: son las mismas para el ensayo y la mainnet.
+- Probado contra el ensayo 4 (tabla de [GUION-DIA-L.md](GUION-DIA-L.md)).
+
+## 10. Lo que no está en el kit (pendiente)
 
 - **Actualizar el binario de la mainnet después del lanzamiento.**
   - `vps-actualizar-binario.ps1` está fijo en `zoka-seed` y
@@ -357,8 +374,5 @@ firmar y publicar la release con el génesis:
 - **Límite de memoria para la semilla de la testnet**, para que no pase de
   lo medido: un drop-in con `MemoryMax=3G`. Se toca solo con el OK del
   usuario.
-- **Modo Tor en la mainnet** (opcional): otra onion en `/etc/tor/torrc`
-  (`HiddenServiceDir /var/lib/tor/zoka-mainnet-seed/`, puerto 9445) y en el
-  nodo `--stream-listen 127.0.0.1:9445 --stream-address <onion>:9445`.
 - **Relays:** relay1 y relay2 sirven a las dos redes, porque no dependen de
   la cadena. Se confirma en el ensayo 3.

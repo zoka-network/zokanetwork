@@ -29,9 +29,22 @@ de apertura anunciada.
 - El código congelado y probado contra el ensayo: binarios, MSI de ZSilent y
   APK de ZKAPriv. Se adelantó al 24/12 contra el ensayo 4 (tabla de abajo).
   En T−7 se confirma que `main` sigue en el commit congelado; si cambió algo,
-  se repite la tabla.
+  se repite la tabla. El control es
+
+  ```text
+  git fetch origin
+  git diff --stat mainnet-congelado-2412 origin/main -- . ':!docs' ':!scripts/vps' ':!scripts/vps-mainnet-instalar.ps1'
+  ```
+
+  y tiene que salir vacío. Los scripts del kit de los VPS quedan afuera
+  porque no entran al binario: desde el 25/12 traen el paso `onion`.
 - **El ensayo apagado y limpio** (ver al final): si queda algo, choca con la
   mainnet real.
+- **Las dos semillas con su onion (25/12).** El paso `onion` del kit corrió
+  en los dos VPS ([MAINNET-VPS.md](MAINNET-VPS.md), punto 9), y el
+  manifiesto trae las dos `stream_address` (puerto 9445). Las claves de las
+  onion tienen su copia aparte. Sin esto, el Modo Tor de ZSilent y el envío
+  por Tor de ZKAPriv no encuentran ninguna semilla.
 - La clave SLH-DSA de las releases, creada el 25/12 con su copia aparte. En
   T−7 se prueba: `-Huella` tiene que dar `cb389e36…4ac65bc7`, la de
   `docs/release-slh-dsa.pub.pem`, y un archivo cualquiera se firma
@@ -291,6 +304,9 @@ TA. XMRig y ZSilent ya pueden minar.
 - Bloques cada unos 120 s.
 - `GET /checkpoint` con 2 de 3, un par de bloques debajo de la punta.
 - Pares externos en `GET /peers`.
+- `estado` de los dos VPS con `ONION=`, y un nodo en Modo Tor (`serve --tor`
+  con el `tor.exe` de `third_party/tor`, sin `--seeds`) que baja la cadena
+  solo por las onion.
 - ZokaScan al día; un primer pago entre billeteras.
 - Las alertas en silencio.
 
