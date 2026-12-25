@@ -92,6 +92,13 @@ impl Layout {
     }
 
     pub(super) fn new(program: &Program) -> Self {
+        Self::with_min_rows(program, 512)
+    }
+
+    /// The layout on a trace of at least `min_rows` rows (a power of two).
+    /// Versions 4 and 5 use 512; a configuration with more FRI queries than
+    /// the hiding budget of 512 rows allows needs a taller trace.
+    pub(super) fn with_min_rows(program: &Program, min_rows: usize) -> Self {
         // Every job takes one row per chunk of its message, in order.
         let mut jobs = Vec::with_capacity(program.jobs.len());
         let mut row = 0;
@@ -103,7 +110,7 @@ impl Layout {
         let last = row;
         // A row after the last job always exists: the balance row, and the
         // row the last job writes its result into.
-        let rows = (last + 1).max(512).next_power_of_two();
+        let rows = (last + 1).max(min_rows).next_power_of_two();
 
         let mut producer = vec![None; program.registers];
         for (j, job) in program.jobs.iter().enumerate() {
@@ -385,8 +392,18 @@ impl NarrowAir {
     pub(super) fn keyed(n: usize, m: usize) -> Self {
         Self::of(Program::with_nullifiers(n, m, true))
     }
+    /// The circuit of version 5 on a trace of at least `min_rows` rows.
+    #[cfg(feature = "prueba-v6")]
+    pub(super) fn keyed_with_rows(n: usize, m: usize, min_rows: usize) -> Self {
+        let program = Program::with_nullifiers(n, m, true);
+        let layout = Layout::with_min_rows(&program, min_rows);
+        Self::laid_out(program, layout)
+    }
     fn of(program: Program) -> Self {
         let layout = Layout::new(&program);
+        Self::laid_out(program, layout)
+    }
+    fn laid_out(program: Program, layout: Layout) -> Self {
         let mut owner = vec![None; program.registers];
         for (j, job) in program.jobs.iter().enumerate() {
             for word in 0..WORDS {
@@ -722,3 +739,8 @@ fn verify_with(statement: &Statement, envelope: &ProofEnvelope, keyed: bool) -> 
 
 #[cfg(test)]
 mod tests;
+
+/// Prueba v6 (investigation only): the circuit of version 5 under a larger
+/// challenge field and a wider hash. No network accepts it.
+#[cfg(feature = "prueba-v6")]
+pub mod v6;

@@ -10,11 +10,21 @@ license = "MIT OR Apache-2.0"
 # The entry points fuzzers call and their seeds (src/fuzzing). Off in every
 # build of a node or a wallet.
 fuzzing = []
+# Prueba v6 (investigation, docs/PRUEBA-V6-INVESTIGACION.md): the version 5
+# circuit under a degree-16 challenge field and Keccak with 512-bit digests.
+# Off in every build of a node or a wallet; no network accepts version 6.
+prueba-v6 = ["dep:tiny-keccak"]
 
 # Writes the seeds a libFuzzer run starts from (fuzz/ at the repository root).
 [[example]]
 name = "fuzz_seeds"
 required-features = ["fuzzing"]
+
+# One proof of one shape and version, with the process's peak memory: the
+# measurements of docs/PRUEBA-V6-INVESTIGACION.md, one process each.
+[[example]]
+name = "prueba_v6"
+required-features = ["prueba-v6"]
 
 [dependencies]
 p3-air = "=0.8.0"
@@ -42,6 +52,8 @@ bs58 = "0.5"
 # What a block header commits to (commitment.rs): the same hashes as the node.
 blake3 = "1.5"
 sha2 = "0.10"
+# The transcript hash of the prueba v6 (Keccak-512), only with that feature.
+tiny-keccak = { version = "2.0.2", features = ["keccak"], optional = true }
 
 [dev-dependencies]
 # The soundness estimator term by term (src/transfer/margin.rs). The same
@@ -50,3 +62,14 @@ p3-security = "=0.8.0"
 
 [profile.release]
 debug = false
+
+# Prueba v6 (investigation, docs/PRUEBA-V6-INVESTIGACION.md): the challenge
+# field of degree 16 needs three Plonky3 crates that assume at most 8 (the
+# field crates and the matrix's row-by-vector product).
+# Only a standalone build of this crate reads this table: a node, a wallet or
+# the phone's engine that depends on it ignores it, and the `prueba-v6`
+# feature, off by default, is the only code that uses degree 16.
+[patch.crates-io]
+p3-monty-31 = { path = "vendor/p3-monty-31" }
+p3-koala-bear = { path = "vendor/p3-koala-bear" }
+p3-matrix = { path = "vendor/p3-matrix" }
