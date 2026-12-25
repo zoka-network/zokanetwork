@@ -21,6 +21,11 @@
 #   -Paso encender  -Genesis <genesis-block.json>
 #         dia L: el VPS 1 importa el bloque 1 y enciende; el VPS 2 lo baja de el.
 #   -Paso estado    solo lee.
+#   -Paso onion  [-Destino <carpeta>]
+#         la .onion de cada semilla para el Modo Tor (docs/MODO-TOR.md): Tor
+#         reenvia <onion>:9445 al nodo. Deja en scripts\mainnet-onion-publicas.json
+#         las dos direcciones para stream_address del manifiesto. Con -Destino
+#         copia ahi las claves de las dos onion (sin conexion, como el respaldo).
 #   -Paso pool -FeeTo <ZQKEY… de la billetera del pool>   (solo el VPS 2)
 #         el pool de la mainnet al lado del de la testnet: Stratum 4444, comision
 #         del 1 %, servicio zoka-pool-mainnet escrito y APAGADO.
@@ -41,7 +46,7 @@
 #   powershell -ExecutionPolicy Bypass -File .\scripts\vps-mainnet-instalar.ps1 -Paso preparar -Binary <zoka de Linux>
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('preparar', 'clave', 'respaldo', 'tesoreria', 'tunel', 'encender', 'estado',
+    [ValidateSet('preparar', 'clave', 'respaldo', 'tesoreria', 'tunel', 'encender', 'estado', 'onion',
         'pool', 'pool-encender',
         'ensayo-clave', 'ensayo-binario', 'ensayo-encender', 'ensayo-tesoreria', 'ensayo-apagar')]
     [string]$Paso,
@@ -215,6 +220,32 @@ switch ($Paso) {
             Send-Kit $t.ip
             Invoke-Remote $t.ip "bash $remoteDir/mainnet-vps.sh estado" | Write-Output
         }
+    }
+    'onion' {
+        if ($Destino -and -not (Test-Path $Destino)) { throw "-Destino tiene que existir: $Destino" }
+        $onions = @()
+        foreach ($t in $targets) {
+            Write-Output "== $($t.ip) ($($t.rol))"
+            Send-Kit $t.ip
+            $out = Invoke-Remote $t.ip "bash $remoteDir/mainnet-vps.sh onion"
+            $out | Write-Output
+            $onion = Get-Value $out 'ONION'
+            if (-not $onion) { throw "no llego la onion de $($t.ip)" }
+            $onions += [ordered]@{ label = "mainnet-$($t.name)"; ip = $t.ip; stream_address = $onion }
+            if ($Destino) {
+                $dir = Join-Path (Resolve-Path $Destino).Path "mainnet-$($t.name)-onion"
+                New-Item -ItemType Directory -Force $dir | Out-Null
+                $src = '/var/lib/tor/zoka-mainnet'
+                & scp @scp "root@$($t.ip):$src/hs_ed25519_secret_key" "root@$($t.ip):$src/hs_ed25519_public_key" "root@$($t.ip):$src/hostname" $dir
+                if ($LASTEXITCODE -ne 0) { throw "no se pudieron copiar las claves de la onion de $($t.ip)" }
+                Get-ChildItem $dir | ForEach-Object { Write-Output "  $($_.Name)  $((Get-FileHash -Algorithm SHA256 $_.FullName).Hash.ToLower())" }
+            }
+        }
+        $outFile = Join-Path $here 'mainnet-onion-publicas.json'
+        ConvertTo-Json -InputObject $onions -Depth 3 | Set-Content -Path $outFile -Encoding ascii
+        Write-Output ''
+        Write-Output "Listo. Las direcciones (publicas) para stream_address quedaron en $outFile."
+        if (-not $Destino) { Write-Output 'Las claves de las onion no se copiaron: correr de nuevo con -Destino para el respaldo.' }
     }
     'pool' {
         if (-not $FeeTo.StartsWith('ZQKEY')) { throw 'falta -FeeTo: la ZQKEY completa de la billetera del pool' }

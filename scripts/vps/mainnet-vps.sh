@@ -12,6 +12,7 @@
 #   mainnet-vps.sh tunel <credenciales .json> <id del túnel> <hostname>   (solo el explorador)
 #   mainnet-vps.sh encender [genesis-block.json]   (día L)
 #   mainnet-vps.sh estado                          (solo lee)
+#   mainnet-vps.sh onion                           (la .onion de la semilla, para el Modo Tor)
 #   mainnet-vps.sh pool <ZQKEY… de la billetera del pool>   (solo el VPS 2)
 #   mainnet-vps.sh pool-encender                   (día L, después de encender)
 #
@@ -64,6 +65,11 @@ POOL_FEE=1
 API=127.0.0.1:9240
 PUBLIC_API=127.0.0.1:9241
 P2P_PORT=4435   # 4433 = semilla de la testnet; 4434 = pool de la testnet en el VPS 2
+# La .onion de la semilla (docs/MODO-TOR.md): Tor reenvía <onion>:9445 al
+# transporte de flujos del nodo, que escucha solo en el loopback. Es lo que
+# marcan un nodo en Modo Tor y ZKAPriv por Tor. La testnet usa el 9444.
+ONION_DIR=/var/lib/tor/zoka-mainnet
+ONION_PORT=9445
 # Límites de memoria: medido el 17/12, la semilla de la testnet usa 0,8-1 GB
 # de RSS y su cgroup llegó a 2,5-2,7 GB (con la caché de archivos) al
 # convertir la base a la 5.4.1. El kernel libera primero la caché.
@@ -93,6 +99,13 @@ puerto_libre() {
     return 1
 }
 
+# Las opciones del transporte de flujos, si la semilla ya tiene su .onion
+# (paso onion). Las usan el nodo real y el del ensayo: nunca andan a la vez.
+flujo_onion() {
+    [ -s "$ETC/onion" ] || return 0
+    echo "--stream-listen 127.0.0.1:$ONION_PORT --stream-address $(cat "$ETC/onion")"
+}
+
 # El servicio sale de lo que hay: el rol, la clave cifrada y el archivo de la
 # tesorería. Se escribe de nuevo en cada paso, nunca se habilita solo.
 escribir_unidad() {
@@ -108,6 +121,7 @@ escribir_unidad() {
         extra="$extra --authority $AUTH"
         authority_env="EnvironmentFile=$ETC/authority.env"
     fi
+    extra="$extra $(flujo_onion)"
     cat > "$UNIT" << EOF
 [Unit]
 Description=Zoka Quantic Mainnet seed ($rol)
@@ -341,6 +355,73 @@ encender() {
     curl -s --max-time 10 "http://$API/status" | head -c 300; echo
 }
 
+# --- La .onion de la semilla (Modo Tor) ---------------------------------------
+# Un servicio onion de Tor que manda al transporte de flujos del nodo. Lo usan
+# los nodos en Modo Tor (ZSilent) y ZKAPriv por Tor, que solo marcan semillas
+# con .onion. Su dirección va al manifiesto de la mainnet (stream_address).
+# Suma la onion sin tocar las que ya hubiera (la de la testnet en el VPS 1).
+onion() {
+    [ -s "$ETC/rol" ] && [ -s "$DATA/node.identity" ] || die "primero el paso preparar"
+    if ! command -v tor > /dev/null; then
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tor > /dev/null
+    fi
+    command -v tor > /dev/null || die "no se pudo instalar tor"
+    puerto_libre tcp "$ONION_PORT" || die "el puerto $ONION_PORT/tcp ya está en uso"
+    local torrc=/etc/tor/torrc
+    [ -e "$torrc.antes-onion-mainnet" ] || cp -p "$torrc" "$torrc.antes-onion-mainnet"
+    if ! grep -q "^HiddenServiceDir $ONION_DIR/*$" "$torrc"; then
+        # Tor como servicio onion, sin puerto SOCKS para esta máquina (salvo
+        # que el torrc ya diga otra cosa).
+        grep -q '^SocksPort' "$torrc" || printf '\nSocksPort 0\n' >> "$torrc"
+        cat >> "$torrc" << EOF
+
+# Zoka Quantic Mainnet: la .onion de la semilla (mainnet-vps.sh onion).
+HiddenServiceDir $ONION_DIR/
+HiddenServicePort $ONION_PORT 127.0.0.1:$ONION_PORT
+EOF
+    fi
+    # La recarga de tor@default verifica el torrc antes de aplicarlo y no
+    # corta las onion que ya andan; si no estaba encendido, se enciende.
+    if systemctl is-active --quiet tor@default; then
+        systemctl reload tor@default || die "tor no aceptó el torrc nuevo (la copia vieja quedó en $torrc.antes-onion-mainnet)"
+    else
+        systemctl enable tor > /dev/null 2>&1 || true
+        systemctl restart tor@default || die "tor no arrancó: mirar journalctl -u tor@default"
+    fi
+    local i host=""
+    for i in $(seq 1 45); do
+        if [ -s "$ONION_DIR/hostname" ]; then
+            host="$(cat "$ONION_DIR/hostname")"
+            break
+        fi
+        sleep 2
+    done
+    [[ "$host" =~ ^[a-z2-7]{56}\.onion$ ]] || die "Tor no creó la onion en 90 s: mirar journalctl -u tor@default"
+    echo "$host:$ONION_PORT" > "$ETC/onion"
+    chmod 0644 "$ETC/onion"
+    if [ -s "$ETC/semilla-publica.json" ]; then
+        python3 - "$ETC/semilla-publica.json" "$host:$ONION_PORT" << 'EOF'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d["stream_address"] = sys.argv[2]
+open(sys.argv[1], "w").write(json.dumps(d) + "\n")
+EOF
+    fi
+    escribir_unidad
+    if [ -e "$ENSAYO_UNIT" ] && [ -s "$ENSAYO/apertura" ]; then
+        escribir_unidad_ensayo
+    fi
+    local s
+    for s in zoka-mainnet zoka-mainnet-ensayo; do
+        if systemctl is-active --quiet "$s"; then
+            systemctl restart "$s"
+            echo "REINICIADO=$s"
+        fi
+    done
+    echo "ONION=$host:$ONION_PORT"
+}
+
 # --- Ensayo 3 -----------------------------------------------------------------
 # Usa los puertos y la identidad P2P del nodo real (la identidad no firma
 # checkpoints, y así las apps del ensayo llegan con las semillas del
@@ -387,6 +468,7 @@ escribir_unidad_ensayo() {
             extra="$extra --treasury $tesoreria"
         fi
     fi
+    extra="$extra $(flujo_onion)"
     cat > "$ENSAYO_UNIT" << EOF
 [Unit]
 Description=Zoka Quantic Mainnet, rehearsal ($rol, $base): a throwaway chain before the genesis
@@ -624,6 +706,7 @@ estado() {
     echo "ENSAYO=$(systemctl is-active zoka-mainnet-ensayo 2>/dev/null || true) base $(base_ensayo) binario $("$(bin_ensayo)" --version 2>/dev/null || echo -)"
     clave_cifrada && echo "CLAVE=cifrada" || echo "CLAVE=no"
     [ -s "$ETC/semilla-publica.json" ] && echo "SEMILLA=$(cat "$ETC/semilla-publica.json")"
+    [ -s "$ETC/onion" ] && echo "ONION=$(cat "$ETC/onion") tor $(systemctl is-active tor@default 2>/dev/null || true)"
     [ -d "$DATA/db" ] && echo "BASE=$(du -sh "$DATA/db" | cut -f1)"
     echo "MEMORIA=$(systemctl show zoka-mainnet -p MemoryCurrent --value 2>/dev/null)"
     echo "DISCO_LIBRE=$(df -h --output=avail / | tail -1 | tr -d ' ')"
@@ -640,6 +723,7 @@ case "$paso" in
     tunel) tunel "$@" ;;
     encender) encender "$@" ;;
     estado) estado ;;
+    onion) onion ;;
     pool) pool "$@" ;;
     pool-encender) pool_encender ;;
     ensayo-clave) ensayo_clave "$@" ;;
@@ -647,5 +731,5 @@ case "$paso" in
     ensayo-encender) ensayo_encender "$@" ;;
     ensayo-tesoreria) ensayo_tesoreria "$@" ;;
     ensayo-apagar) ensayo_apagar ;;
-    *) die "paso: preparar | clave | tesoreria | tunel | encender | estado | ensayo-clave | ensayo-encender | ensayo-tesoreria | ensayo-apagar" ;;
+    *) die "paso: preparar | clave | tesoreria | tunel | encender | estado | onion | ensayo-clave | ensayo-encender | ensayo-tesoreria | ensayo-apagar" ;;
 esac
