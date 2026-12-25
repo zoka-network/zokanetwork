@@ -32,6 +32,19 @@ de apertura anunciada.
   mainnet real.
 - TA elegida y el anuncio aprobado. Desde el 23/12 los decido yo; TA se
   anuncia una semana antes.
+- **La cuenta regresiva, el día del anuncio (T−7).** Desde el 25/12,
+  zoka.network muestra la mainnet como «Coming soon · Q1 2027», y
+  app.zoka.network, explorer.zoka.network y pool.zoka.network sirven una
+  página estática «Coming soon». Con el anuncio:
+  - en zokaweb, `MAINNET_OPENING_UNIX` de `src/components/zoka/network.ts`
+    pasa a la hora de apertura (en segundos Unix), y se publica. La portada y
+    la sección Mainnet muestran la cuenta regresiva;
+  - las tres páginas se rearman con `node proximamente/build.mjs --abre
+    <la misma hora>` y se suben a sus proyectos. La billetera y el explorador
+    van con `mainnet-sitios.py publicar --salida <ruta completa de
+    proximamente\dist>`, y el pool con `npx wrangler pages deploy
+    <proximamente\dist\pool> --project-name zokapool-mainnet --branch main`.
+  Ninguno de los dos cambios va antes del anuncio: los dos muestran la fecha.
 
 ## Cuánto tarda cada cosa (medido en la PC, 4 núcleos)
 
@@ -134,8 +147,10 @@ En el orden de [MAINNET-VPS.md](MAINNET-VPS.md), sección 8:
      dos cosas);
    - la web `pool.zoka.network`: zokapool con `VITE_NETWORK=mainnet`,
      `VITE_POOL_API=https://pool-api.zoka.network` y
-     `VITE_ZOKASCAN=https://explorer.zoka.network`, en un proyecto de Pages
-     propio (`zokapool-mainnet`);
+     `VITE_ZOKASCAN=https://explorer.zoka.network`. El proyecto de Pages
+     `zokapool-mainnet`, su CNAME y el dominio existen desde el 25/12, porque
+     sirven la página «Coming soon». Queda solo `npx wrangler pages deploy
+     <build de zokapool> --project-name zokapool-mainnet --branch main`;
    - comprobar con XMRig: `-o stratum.pool.zoka.network:4444`. Hasta el
      bloque 2 el pool contesta «mining paused», como las semillas.
 
@@ -200,10 +215,12 @@ app.
 
   Con `CLOUDFLARE_API_TOKEN` (el de `.cloudflare-zoka.env`, que maneja el DNS
   de zoka.network) y `CLOUDFLARE_ACCOUNT_ID` en el entorno, y `wrangler login`
-  hecho con la cuenta de Zoka (el único acceso con permiso de Pages). Crea los
-  proyectos `zokawallet-mainnet` y `zokascan-mainnet`, sube, crea los CNAME,
-  ata los dominios y espera a que sirvan lo compilado. Medido el 23/12 con
-  dominios de prueba: **71 s** por dominio nuevo.
+  hecho con la cuenta de Zoka (el único acceso con permiso de Pages). Los
+  proyectos `zokawallet-mainnet` y `zokascan-mainnet`, sus CNAME y los
+  dominios existen desde el 25/12, porque sirven las páginas «Coming soon».
+  Por eso el plan muestra solo «subir» y «esperar», y no hay espera por
+  dominio nuevo. `--salida` va con la ruta completa: con una relativa,
+  wrangler corre adentro de la carpeta y no la encuentra (pasó el 25/12).
 - La testnet no cambia de nombres (zokascan.cc y wallet.zoka.network), así
   que no hace falta `--mudar` y nada de la testnet deja de responder. Los dos
   nombres nuevos están en zoka.network, cuyo DNS maneja el token: el script
@@ -215,8 +232,9 @@ app.
   y se despliega con `npx wrangler deploy` en la cuenta de Zoka (la que
   publica zoka.network). La primera revisión llega a los 10 min y no tiene que
   mandar correo.
-- zoka.network: la rama `dia-l-sitio` de zokaweb (sección de la mainnet,
-  papers 3.0 y el interruptor `MAINNET_LIVE`, armada el 24/12) a `main`. En
+- zoka.network: desde el 25/12, `main` de zokaweb ya tiene la sección de la
+  mainnet, los papers 3.0, el interruptor `MAINNET_LIVE` y la cuenta
+  regresiva (la rama `dia-l-sitio` quedó adentro). En
   `src/components/zoka/links.ts` se llenan `MAINNET_NODE_VERSION`,
   `MAINNET_ZSILENT_VERSION` y `MAINNET_ZKAPRIV_VERSION`, y en `network.ts`
   `MAINNET_LIVE = true`. Una prueba no deja prenderlo con una versión vacía.
