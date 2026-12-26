@@ -388,7 +388,39 @@ hacia los relays (`src/network/pq_tls.rs`). Probado con
 relay ya iba cifrado de punta a punta por el QUIC postcuántico de iroh;
 esto protege además quién se conecta al relay y cuándo.
 
-## 11. Lo que no está en el kit (pendiente)
+## 11. Endurecimiento de los VPS (26/12)
+
+Hecho en los dos VPS sin cambiar qué archivos lee o escribe cada servicio.
+
+- **Aislamiento de systemd.**
+  - Un drop-in `50-endurecer.conf` en
+    `/etc/systemd/system/<unidad>.service.d/`, para `zoka-seed`,
+    `zoka-pool`, `zoka-mainnet-ensayo`, `zoka-mainnet`, `zoka-pool-mainnet`,
+    los túneles e `iroh-relay`. El relay conserva `CAP_NET_BIND_SERVICE`,
+    para el 80 y el 443.
+  - Le quita al servicio el kernel, los dispositivos, las capacidades y los
+    espacios de nombres. No lleva `MemoryDenyWriteExecute`, porque RandomX
+    compila al vuelo.
+  - El kit lo escribe con la función `endurecer`.
+  - `systemd-analyze security` bajó de 8,3–9,6 a 2,9 (el relay, a 3,1).
+- **cloudflared del VPS 2:** corre como el usuario `cloudflared`, no como
+  root. El token queda `root:cloudflared 0640`.
+- **SSH solo en el 2222.**
+  - `05-puertos.conf` ya no abre el 22, y ufw ya no tiene la regla del 22.
+    Ese puerto recibía unos 2.000 intentos por día en cada VPS.
+  - `10-endurecer.conf`: `X11Forwarding no`, `MaxAuthTries 3`,
+    `LoginGraceTime 30`.
+  - El archivo anterior quedó en `/root/05-puertos.conf.antes-*`.
+- **sysctl** (`90-zoka-endurecer.conf`): sin redirects ni source routing.
+- **Kernel 6.8.0-155.** Los dos VPS se reiniciaron: tenían 6.8.0-147 y 52
+  días arriba. `zoka-mainnet-ensayo` es `static`, así que después de un
+  reinicio se enciende a mano: `systemctl start zoka-mainnet-ensayo`.
+- **Comprobado desde afuera:** ninguna ruta local del nodo responde por
+  api.zokascan.cc, api.zoka.network ni testnet-pool-api.zoka.network. Eso
+  incluye `/peers`, `/mining/template`, `POST /blocks`, `POST /checkpoint` y
+  `/admin/*`.
+
+## 12. Lo que no está en el kit (pendiente)
 
 - **Actualizar el binario de la mainnet después del lanzamiento.**
   - `vps-actualizar-binario.ps1` está fijo en `zoka-seed` y

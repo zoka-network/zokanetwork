@@ -106,6 +106,39 @@ flujo_onion() {
     echo "--stream-listen 127.0.0.1:$ONION_PORT --stream-address $(cat "$ETC/onion")"
 }
 
+# Aislamiento extra de cada servicio (26/12/2026), en un drop-in aparte: no
+# cambia qué archivos toca el servicio (eso lo fija la unidad), le quita
+# kernel, dispositivos, capacidades y espacios de nombres que no usa. Sin
+# MemoryDenyWriteExecute: RandomX compila su código al vuelo.
+# Uso: endurecer UNIDAD [líneas más para [Service]]
+endurecer() {
+    local dir="/etc/systemd/system/$1.service.d"
+    install -d -m 0755 "$dir"
+    {
+        echo "[Service]"
+        echo "PrivateDevices=yes"
+        echo "ProtectKernelTunables=yes"
+        echo "ProtectKernelModules=yes"
+        echo "ProtectKernelLogs=yes"
+        echo "ProtectControlGroups=yes"
+        echo "ProtectClock=yes"
+        echo "ProtectHostname=yes"
+        echo "ProtectProc=invisible"
+        echo "RestrictNamespaces=yes"
+        echo "RestrictRealtime=yes"
+        echo "RestrictSUIDSGID=yes"
+        echo "LockPersonality=yes"
+        echo "SystemCallArchitectures=native"
+        echo "# iroh lista las interfaces de red por netlink."
+        echo "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK"
+        echo "# Puertos altos y usuario propio: ninguna capacidad."
+        echo "CapabilityBoundingSet="
+        echo "AmbientCapabilities="
+        if [ -n "${2:-}" ]; then printf '%s\n' "$2"; fi
+    } > "$dir/50-endurecer.conf"
+    chmod 0644 "$dir/50-endurecer.conf"
+}
+
 # El servicio sale de lo que hay: el rol, la clave cifrada y el archivo de la
 # tesorería. Se escribe de nuevo en cada paso, nunca se habilita solo.
 escribir_unidad() {
@@ -153,6 +186,7 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 EOF
+    endurecer zoka-mainnet
     systemctl daemon-reload
 }
 
@@ -316,6 +350,7 @@ NoNewPrivileges=yes
 [Install]
 WantedBy=multi-user.target
 EOF
+    endurecer zoka-mainnet-tunnel "$(printf 'ProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes')"
     systemctl daemon-reload
     systemctl enable --now zoka-mainnet-tunnel > /dev/null 2>&1
     sleep 5
@@ -505,6 +540,7 @@ ReadWritePaths=$ENSAYO/$base
 ReadOnlyPaths=$DATA $ENSAYO/authority
 LimitNOFILE=65536
 EOF
+    endurecer zoka-mainnet-ensayo
     systemctl daemon-reload
 }
 
@@ -659,6 +695,7 @@ LimitNOFILE=65536
 [Install]
 WantedBy=multi-user.target
 EOF
+    endurecer zoka-pool-mainnet
     systemctl daemon-reload
 }
 
