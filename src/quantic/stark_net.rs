@@ -29,7 +29,10 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr,
 };
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Semaphore, task::JoinHandle};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinHandle,
+};
 use zeroize::Zeroizing;
 use zoka_pq::{
     MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, ML_DSA_65_PUBLIC_KEY_BYTES,
@@ -68,6 +71,30 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Inbound sessions. Each one holds at most one stream, and verification
 /// work shares the node's two crypto permits whatever this number is.
 const MAX_CONNECTIONS: usize = 64;
+/// How long a request body has to arrive once its header did, plus a second
+/// for every [`MIN_BODY_RATE`] bytes it announced, and never more than
+/// [`REQUEST_TIMEOUT`]. A body is read before the request takes a crypto
+/// permit: until 5.5.1 the permit came first, and two connections that sent a
+/// header and kept back the last byte of an 8-byte body held both of the
+/// node's permits for two minutes at a time, renewed on the same connection,
+/// so handshakes, sync, mining and the local API all waited on them
+/// (bug bounty ZQ-07, 26/12/2026).
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The slowest upload a body may take on average, in bytes a second (256
+/// kbit/s, a poor Tor circuit): a payment of 2 MB is given 70 s, a full block
+/// the whole [`REQUEST_TIMEOUT`], as before.
+const MIN_BODY_RATE: usize = 32 * 1024;
+/// Bodies up to this size are read on the spot: every session together holds
+/// at most [`MAX_CONNECTIONS`] of them.
+const SMALL_BODY_BYTES: usize = 64 * 1024;
+/// Memory for the larger bodies being received, across every inbound session,
+/// in KiB: two of the largest blocks, what two crypto permits let in before.
+/// A body pays for its memory as its bytes arrive, so a sender that announces
+/// a large body and then stalls holds only what it sent.
+const BODY_BUDGET_KIB: usize = 2 * MAX_BLOCK_WIRE_BYTES / 1024;
+/// Handshake signatures made at once, on permits of their own: a new peer is
+/// never kept waiting behind the requests of the peers already in session.
+const HANDSHAKE_SIGNERS: usize = 2;
 const HEAD: u8 = 1;
 const GET_BLOCK: u8 = 2;
 const SUBMIT_BLOCK: u8 = 3;
@@ -301,6 +328,8 @@ pub async fn serve_bound(
     };
     let listener = endpoint.clone();
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let budget = Arc::new(Semaphore::new(BODY_BUDGET_KIB));
+    let signers = Arc::new(Semaphore::new(HANDSHAKE_SIGNERS));
     let task = tokio::spawn(async move {
         while let Some(incoming) = listener.accept().await {
             let Ok(permit) = connections.clone().try_acquire_owned() else {
@@ -310,6 +339,8 @@ pub async fn serve_bound(
             let state = state.clone();
             let identity = identity.clone();
             let server_id = listener.id();
+            let budget = budget.clone();
+            let signers = signers.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 let _inbound = state.peers.inbound();
@@ -322,14 +353,15 @@ pub async fn serve_bound(
                 let connected = tokio::time::timeout(limit, async {
                     let connection = incoming.await.map_err(err)?;
                     let (send, recv) =
-                        authenticate_server(&connection, server_id, &identity, &state).await?;
+                        authenticate_server(&connection, server_id, &identity, &state, &signers)
+                            .await?;
                     Ok::<_, String>((connection, send, recv))
                 })
                 .await;
                 if let Ok(Ok((connection, send, recv))) = connected {
                     // Named while the session lasts: GET /peers lists it.
                     let _session = state.peers.inbound_session(connection.remote_id());
-                    let _ = serve_requests(&connection, send, recv, state).await;
+                    let _ = serve_requests(&connection, send, recv, state, &budget).await;
                     connection.close(0u32.into(), b"STARK session ended");
                 }
             });
@@ -342,11 +374,14 @@ pub async fn serve_bound(
     })
 }
 
+/// `signers` are the server's own handshake permits, not the node's crypto
+/// permits that requests take (bug bounty ZQ-07, 26/12/2026).
 async fn authenticate_server(
     connection: &Connection,
     server: EndpointId,
     identity: &ServerIdentity,
     state: &NodeState,
+    signers: &Arc<Semaphore>,
 ) -> Result<(SendStream, RecvStream), String> {
     let (mut send, mut recv) = connection.accept_bi().await.map_err(err)?;
     let mut magic = [0u8; 4];
@@ -363,7 +398,7 @@ async fn authenticate_server(
         &public,
     )?;
     let key = identity.signature.clone();
-    let permit = state.work.clone().acquire_owned().await.map_err(err)?;
+    let permit = signers.clone().acquire_owned().await.map_err(err)?;
     let signature = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         key.sign(message.as_ref(), AUTH_CONTEXT)
@@ -404,6 +439,68 @@ async fn read_request_header(recv: &mut RecvStream) -> Result<(u8, usize), Strin
         return Err("STARK request length".into());
     }
     Ok((tag, len))
+}
+
+/// A request body, and its share of the body budget while it lives.
+struct Body {
+    bytes: Vec<u8>,
+    _budget: Option<OwnedSemaphorePermit>,
+}
+
+/// How long a body of `len` bytes may take to arrive (see [`BODY_TIMEOUT`]).
+fn body_deadline(len: usize) -> Duration {
+    (BODY_TIMEOUT + Duration::from_secs((len / MIN_BODY_RATE) as u64)).min(REQUEST_TIMEOUT)
+}
+
+/// The `len` bytes of a request body, read before the request takes any
+/// crypto permit or the gate (bug bounty ZQ-07, 26/12/2026). A sender that
+/// does not deliver within [`body_deadline`] loses the connection. A body
+/// larger than [`SMALL_BODY_BYTES`] takes its memory from `budget` as it grows,
+/// so the bytes held at once stay bounded whatever was announced; time spent
+/// waiting for that memory is not charged to the sender.
+async fn read_body(
+    recv: &mut RecvStream,
+    len: usize,
+    budget: &Arc<Semaphore>,
+) -> Result<Body, String> {
+    let slow = || "STARK request body too slow".to_string();
+    let mut deadline = tokio::time::Instant::now() + body_deadline(len);
+    if len <= SMALL_BODY_BYTES {
+        let mut bytes = vec![0; len];
+        tokio::time::timeout_at(deadline, recv.read_exact(&mut bytes))
+            .await
+            .map_err(|_| slow())?
+            .map_err(err)?;
+        return Ok(Body {
+            bytes,
+            _budget: None,
+        });
+    }
+    let mut bytes = Vec::new();
+    let mut held: Option<OwnedSemaphorePermit> = None;
+    while bytes.len() < len {
+        // Doubles from SMALL_BODY_BYTES, never past `len`.
+        let grow = bytes.len().max(SMALL_BODY_BYTES).min(len - bytes.len());
+        let waiting = tokio::time::Instant::now();
+        let kib = u32::try_from(grow.div_ceil(1024)).map_err(err)?;
+        let permit = budget.clone().acquire_many_owned(kib).await.map_err(err)?;
+        deadline += waiting.elapsed();
+        match &mut held {
+            Some(held) => held.merge(permit),
+            None => held = Some(permit),
+        }
+        let start = bytes.len();
+        bytes.reserve_exact(grow);
+        bytes.resize(start + grow, 0);
+        tokio::time::timeout_at(deadline, recv.read_exact(&mut bytes[start..]))
+            .await
+            .map_err(|_| slow())?
+            .map_err(err)?;
+    }
+    Ok(Body {
+        bytes,
+        _budget: held,
+    })
 }
 
 async fn write_response(
@@ -520,29 +617,28 @@ async fn serve_requests(
     mut send: SendStream,
     mut recv: RecvStream,
     state: NodeState,
+    budget: &Arc<Semaphore>,
 ) -> Result<(), String> {
     let mut exchange = Exchange::default();
     loop {
         let request = async {
             let (tag, len) = read_request_header(&mut recv).await?;
+            // The whole body first, whatever the request: only then may it
+            // wait for a crypto permit (bug bounty ZQ-07, 26/12/2026).
+            let body = read_body(&mut recv, len, budget).await?;
             if matches!(tag, PEERS | ANNOUNCE) {
-                let mut body = vec![0; len];
-                recv.read_exact(&mut body).await.map_err(err)?;
                 let response =
-                    peer_request(&state, connection.remote_id(), tag, &body, &mut exchange);
+                    peer_request(&state, connection.remote_id(), tag, &body.bytes, &mut exchange);
                 return write_response(&mut send, response).await;
             }
             if tag == MEMPOOL {
                 // 32 bytes a payment, read under the mempool's lock, and
                 // asked before every payment a peer uploads: it never waits
                 // for a crypto worker behind the proofs being checked.
-                let mut body = vec![0; len];
-                recv.read_exact(&mut body).await.map_err(err)?;
                 return write_response(&mut send, mempool_answer(&state)).await;
             }
             if tag == GET_ADDRESS {
-                let mut digest = [0u8; 32];
-                recv.read_exact(&mut digest).await.map_err(err)?;
+                let digest: [u8; 32] = body.bytes.as_slice().try_into().map_err(err)?;
                 let shared = state.clone();
                 let response = tokio::task::spawn_blocking(move || address_answer(&shared, digest))
                     .await
@@ -550,10 +646,8 @@ async fn serve_requests(
                 return write_response(&mut send, response).await;
             }
             if tag == SCAN_PAGE {
-                let mut body = [0u8; 8];
-                recv.read_exact(&mut body).await.map_err(err)?;
-                let from = u32::from_be_bytes(body[..4].try_into().unwrap());
-                let count = u32::from_be_bytes(body[4..].try_into().unwrap());
+                let from = u32::from_be_bytes(body.bytes[..4].try_into().map_err(err)?);
+                let count = u32::from_be_bytes(body.bytes[4..].try_into().map_err(err)?);
                 let shared = state.clone();
                 let permit = shared.work.clone().acquire_owned().await.map_err(err)?;
                 // `page2` takes the gate itself, so this is not `handle_request`.
@@ -567,8 +661,6 @@ async fn serve_requests(
                 return write_response(&mut send, response).await;
             }
             if tag == SUBMIT_ADDRESS {
-                let mut body = vec![0; len];
-                recv.read_exact(&mut body).await.map_err(err)?;
                 if !exchange.submit_allowed() {
                     let limit = format!(
                         "STARK address submissions are limited to {SUBMITS_PER_MINUTE} per minute"
@@ -578,8 +670,8 @@ async fn serve_requests(
                 let shared = state.clone();
                 let permit = shared.work.clone().acquire_owned().await.map_err(err)?;
                 let response = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    accept_address(&shared, &body)
+                    let (_permit, body) = (permit, body);
+                    accept_address(&shared, &body.bytes)
                 })
                 .await
                 .map_err(err)?;
@@ -587,15 +679,12 @@ async fn serve_requests(
             }
             let shared = state.clone();
             let permit = shared.work.clone().acquire_owned().await.map_err(err)?;
-            // Read only the small fixed header before admission. Large bodies
-            // share the same bounded budget as API requests and proof jobs.
-            let mut body = vec![0; len];
-            recv.read_exact(&mut body).await.map_err(err)?;
-            // The permit lives in the blocking task, so cancelling a timed-out
-            // network future cannot start more expensive verifications.
+            // The permit and the body live in the blocking task, so cancelling
+            // a timed-out network future cannot start more expensive
+            // verifications, nor free the body's memory before it is done.
             let response = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                handle_request(&shared, tag, &body)
+                let (_permit, body) = (permit, body);
+                handle_request(&shared, tag, &body.bytes)
             })
             .await
             .map_err(err)?;
@@ -2066,11 +2155,15 @@ mod aud_disponibilidad {
     }
 
     /// ZQ-07: two connections that announce an 8-byte GET_BLOCK and send 7
-    /// bytes hold both crypto permits; honest work waits, new peers cannot
-    /// finish the handshake, and at ~119 s the attacker completes the body
-    /// and repeats on the same connection.
+    /// bytes, and a third that announces a 2 MB payment and sends 1 KB. Until
+    /// 5.5.1 the first two held both crypto permits for two minutes, honest
+    /// work waited, new peers could not finish the handshake, and the attacker
+    /// renewed them on the same connections (bug bounty ZQ-07, 26/12/2026).
+    /// Now a body is read before any permit: the permits stay free, an honest
+    /// peer is answered and a new one authenticates, and the short bodies'
+    /// connections are closed once their deadline passes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn aud_zq07_two_slow_bodies_hold_both_work_permits() {
+    async fn zq07_slow_bodies_hold_no_work_permit() {
         let (state, _dir) = state();
         let server = serve(
             state.clone(),
@@ -2083,80 +2176,52 @@ mod aud_disponibilidad {
         let mut honest = Client::connect(&descriptor, presets::Minimal).await.unwrap();
         assert_eq!(honest.head().await.unwrap().height, 0);
         assert_eq!(state.work.available_permits(), super::super::stark_api::MAX_CRYPTO_WORKERS);
-        eprintln!("AUD ZQ07 permisos de trabajo del nodo: {}", state.work.available_permits());
 
         let endpoint = attacker_endpoint().await;
         let mut attackers = Vec::new();
-        let mut sent_bytes = 0usize;
         let start = Instant::now();
         for _ in 0..2 {
             let (connection, mut send, recv) = raw_session(&endpoint, &descriptor).await;
             send.write_all(&[GET_BLOCK, 0, 0, 0, 8]).await.unwrap();
             send.write_all(&[0u8; 7]).await.unwrap();
-            sent_bytes += 12;
             attackers.push((connection, send, recv));
         }
-        while state.work.available_permits() > 0 && start.elapsed() < Duration::from_secs(10) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        let (big, mut big_send, _big_recv) = raw_session(&endpoint, &descriptor).await;
+        big_send.write_all(&[SUBMIT_TX]).await.unwrap();
+        big_send.write_all(&2_000_000u32.to_be_bytes()).await.unwrap();
+        big_send.write_all(&[0u8; 1024]).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
         eprintln!(
-            "AUD ZQ07 permisos libres con 2 pedidos lentos ({} bytes de aplicación): {}",
-            sent_bytes,
+            "ZQ07 permisos libres con 3 cuerpos lentos: {}",
             state.work.available_permits()
         );
-        assert_eq!(state.work.available_permits(), 0);
+        assert_eq!(state.work.available_permits(), super::super::stark_api::MAX_CRYPTO_WORKERS);
 
         let t = Instant::now();
-        let waited = tokio::time::timeout(Duration::from_secs(30), honest.head()).await;
-        eprintln!(
-            "AUD ZQ07 HEAD de un par honesto ya conectado: {} tras {:?}",
-            if waited.is_err() { "sin respuesta" } else { "respondido" },
-            t.elapsed()
-        );
-        assert!(waited.is_err());
-
+        let answered = tokio::time::timeout(Duration::from_secs(5), honest.head()).await;
+        eprintln!("ZQ07 HEAD de un par honesto ya conectado: {:?} tras {:?}", answered.is_ok(), t.elapsed());
+        assert_eq!(answered.unwrap().unwrap().height, 0);
         let t = Instant::now();
         let fresh =
-            tokio::time::timeout(Duration::from_secs(40), Client::connect(&descriptor, presets::Minimal)).await;
-        let outcome = match &fresh {
-            Ok(Ok(_)) => "autenticada".to_string(),
-            Ok(Err(error)) => format!("falló: {error}"),
-            Err(_) => "plazo de la prueba vencido".to_string(),
-        };
-        eprintln!("AUD ZQ07 conexión nueva de un par honesto: {outcome} tras {:?}", t.elapsed());
-        assert!(!matches!(fresh, Ok(Ok(_))));
+            tokio::time::timeout(Duration::from_secs(10), Client::connect(&descriptor, presets::Minimal)).await;
+        eprintln!("ZQ07 conexión nueva de un par honesto: {:?} tras {:?}", fresh.as_ref().map(|r| r.is_ok()), t.elapsed());
+        let mut fresh = fresh.unwrap().unwrap();
+        assert_eq!(fresh.head().await.unwrap().height, 0);
 
-        // Just under REQUEST_TIMEOUT: the last byte, an answer, and the same
-        // connection asks again.
-        tokio::time::sleep(Duration::from_secs(115).saturating_sub(start.elapsed())).await;
-        for (_, send, recv) in attackers.iter_mut() {
-            send.write_all(&[1]).await.unwrap();
-            let (status, body) = read_resp(recv).await;
-            eprintln!(
-                "AUD ZQ07 a los {:?} el atacante completa el cuerpo: status {status}, {} bytes",
-                start.elapsed(),
-                body.len()
-            );
+        // The short bodies run out of time: the server drops their
+        // connections, so nothing is renewed on them.
+        for (connection, _, _) in &attackers {
+            let closed =
+                tokio::time::timeout(BODY_TIMEOUT + Duration::from_secs(5), connection.closed()).await;
+            eprintln!("ZQ07 conexión del cuerpo lento: cerrada a los {:?}", start.elapsed());
+            assert!(closed.is_ok(), "a stalled body keeps its connection");
         }
-        for (_, send, _) in attackers.iter_mut() {
-            send.write_all(&[GET_BLOCK, 0, 0, 0, 8]).await.unwrap();
-            send.write_all(&[0u8; 7]).await.unwrap();
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        eprintln!(
-            "AUD ZQ07 permisos libres tras repetir en las MISMAS conexiones: {}",
-            state.work.available_permits()
-        );
-        assert_eq!(state.work.available_permits(), 0);
-        let t = Instant::now();
-        let fresh =
-            tokio::time::timeout(Duration::from_secs(40), Client::connect(&descriptor, presets::Minimal)).await;
-        eprintln!(
-            "AUD ZQ07 segundo ciclo, conexión nueva: {} tras {:?}",
-            if matches!(fresh, Ok(Ok(_))) { "autenticada" } else { "falló" },
-            t.elapsed()
-        );
-        assert!(!matches!(fresh, Ok(Ok(_))));
+        assert!(start.elapsed() >= BODY_TIMEOUT);
+        // The large one is still within its own deadline and holds no permit.
+        assert!(big.close_reason().is_none());
+        assert_eq!(state.work.available_permits(), super::super::stark_api::MAX_CRYPTO_WORKERS);
+        assert_eq!(honest.head().await.unwrap().height, 0);
+        fresh.close().await;
         endpoint.close().await;
         server.close().await;
     }
