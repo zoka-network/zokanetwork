@@ -812,6 +812,167 @@ mod tests {
         assert_eq!(decoded.encode(), text);
     }
 
+    /// AUDIT triage #5: nothing in a full view key ties its `nk` to its
+    /// owner (both are hashes of the spending key, neither can be checked
+    /// from the other). A key published with another `nk` decodes, names the
+    /// same address, says it sees every spend, and sees none of them.
+    #[test]
+    fn audit_5_a_view_key_with_another_nk_hides_the_spends() {
+        let treasury = Account::from_seed(&[21; 32], 1, 0).unwrap();
+        let bob = Account::from_seed(&[22; 32], 1, 0).unwrap();
+        let note_of = |to: &Account, value: u64, from: Option<&Account>, rho: u32| {
+            let (note, envelope) =
+                encrypt_note(&to.address(), value, &[0; MEMO_BYTES], from, Digest([rho; WORDS])).unwrap();
+            let output = ScanOutput {
+                commitment: note.commitment(1).unwrap(),
+                envelope,
+            };
+            (note, output)
+        };
+        let block2 = |height: u32, transactions: Vec<ScanTransaction2>| ScanBlock2 {
+            height,
+            hash: format!("{height:064x}"),
+            prev_hash: format!("{:064x}", height - 1),
+            merkle_root: String::new(),
+            state_root: String::new(),
+            nonce: 0,
+            timestamp: 1_000 + u64::from(height) * 120,
+            transactions,
+        };
+        let (premine, premine_out) = note_of(&treasury, 1_000, None, 1);
+        let (change, change_out) = note_of(&treasury, 399, None, 2);
+        let (_, to_bob) = note_of(&bob, 600, None, 3);
+        let undeclared = ScanTransaction2 {
+            txid: [2; 32],
+            nullifiers: vec![premine.nullifier(&treasury.spend, 1).unwrap(), Digest([77; WORDS])],
+            fee: 1,
+            outputs: vec![to_bob, change_out],
+        };
+        let (_, declared_bob) = note_of(&bob, 300, Some(&treasury), 4);
+        let (_, declared_change) = note_of(&treasury, 98, Some(&treasury), 5);
+        let declared = ScanTransaction2 {
+            txid: [3; 32],
+            nullifiers: vec![change.nullifier(&treasury.spend, 1).unwrap(), Digest([78; WORDS])],
+            fee: 1,
+            outputs: vec![declared_bob, declared_change],
+        };
+        let page = ScanPage2 {
+            network: 1,
+            tip: 3,
+            from: 1,
+            blocks: vec![
+                block2(1, vec![ScanTransaction2 { txid: [1; 32], nullifiers: vec![], fee: 0, outputs: vec![premine_out] }]),
+                block2(2, vec![undeclared]),
+                block2(3, vec![declared]),
+            ],
+        };
+
+        // The published text with bob's nk in place of the treasury's, and
+        // its four check bytes made again (they are not a signature).
+        let prefix = crate::wallet::view_key_prefix(1);
+        let real = treasury.view_key().unwrap().encode();
+        let mut raw = bs58::decode(real.strip_prefix(prefix).unwrap()).into_vec().unwrap();
+        let other_nk = bob.view_key().unwrap().encode();
+        let other = bs58::decode(other_nk.strip_prefix(prefix).unwrap()).into_vec().unwrap();
+        raw[130..194].copy_from_slice(&other[130..194]);
+        let check = crate::wallet::digest(b"ZokaPQViewKeyC2_", &[prefix.as_bytes(), &raw[..194]]);
+        raw[194..].copy_from_slice(&check[..4]);
+        let doctored = format!("{prefix}{}", bs58::encode(&raw).into_string());
+        let key = ViewKey::decode(&doctored, 1).expect("it decodes");
+        assert_eq!(key.address().encode().unwrap(), treasury.address().encode().unwrap());
+
+        let mut honest = Viewer::new(treasury.view_key().unwrap());
+        honest.add_page2(&page).unwrap();
+        let mut fooled = Viewer::new(key);
+        let says = fooled.sees_spends();
+        let read = fooled.add_page2(&page);
+        let (h, f) = (honest.balance(), fooled.balance());
+        eprintln!(
+            "AUDIT #5: doctored key decodes, same address, sees_every_spend={says}, page read={:?}; honest key balance {} (spends {}), doctored key balance {} (spends {})",
+            read.is_ok(), h.balance_atoms, h.sent.len(), f.balance_atoms, f.sent.len()
+        );
+        assert!(says);
+        assert_eq!(h.balance_atoms, 98);
+        assert_ne!(f.balance_atoms, h.balance_atoms);
+    }
+
+    /// AUDIT triage #23: the incoming view key "does not see what the wallet
+    /// spends" (docs/CLAVE-DE-VISTA-ENTRANTE.md), but it lists the marked
+    /// change with its height and txid: each spend that leaves change is
+    /// dated, and with one note in, the fee (public) gives what was paid and
+    /// the balance after it.
+    #[test]
+    fn audit_23_an_incoming_key_dates_each_spend_by_its_change() {
+        let alice = Account::from_seed(&[31; 32], 2, 0).unwrap();
+        let bob = Account::from_seed(&[32; 32], 2, 0).unwrap();
+        let carol = Account::from_seed(&[33; 32], 2, 0).unwrap();
+        let page = ScanPage {
+            network: 2,
+            tip: 2,
+            from: 1,
+            blocks: vec![
+                block(1, vec![
+                    tx(1, true, 0, vec![output(&bob, 12, None, b"")]),
+                    tx(9, false, 1, vec![output(&alice, 100, Some(&bob), b"invoice 1")]),
+                ]),
+                block(2, vec![
+                    tx(2, true, 0, vec![output(&bob, 12, None, b"")]),
+                    tx(3, false, 1, vec![output(&carol, 30, Some(&alice), b""), change(&alice, 69)]),
+                ]),
+            ],
+        };
+        let mut incoming = IncomingViewer::new(alice.incoming_view_key().unwrap());
+        incoming.add_page(&page).unwrap();
+        let receipts = incoming.receipts();
+        let mut full = Viewer::new(alice.view_key().unwrap());
+        full.add_page(&page).unwrap();
+        let spend = receipts.received.iter().find(|r| r.change).expect("the change is listed");
+        let fee = 1; // public in the page
+        let paid = receipts.received_atoms - fee - spend.value;
+        eprintln!(
+            "AUDIT #23: incoming key lists change {} at height {} in tx {:02x}..; inferred paid {paid}, inferred balance {}; full key: paid {}, balance {}",
+            spend.value, spend.height, spend.txid[0], spend.value,
+            full.balance().sent[0].paid, full.balance().balance_atoms
+        );
+        assert_eq!((spend.height, spend.txid), (2, [3; 32]));
+        assert_eq!(paid, full.balance().sent[0].paid);
+        assert_eq!(spend.value, full.balance().balance_atoms);
+    }
+
+    /// AUDIT (exported view key and extra addresses): a view key, full or
+    /// incoming, is one address's (`show-view-key` exports address 0's). A
+    /// payment to the same seed's address #1 is invisible to it.
+    #[test]
+    fn audit_a_view_key_covers_one_address_only() {
+        let seed = [34; 32];
+        let main = Account::from_seed(&seed, 2, 0).unwrap();
+        let extra = Account::from_seed(&seed, 2, 1).unwrap();
+        let bob = Account::from_seed(&[35; 32], 2, 0).unwrap();
+        let page = ScanPage {
+            network: 2,
+            tip: 1,
+            from: 1,
+            blocks: vec![block(1, vec![
+                tx(1, true, 0, vec![output(&bob, 12, None, b"")]),
+                tx(2, false, 1, vec![output(&extra, 40, Some(&bob), b"deposit to #1")]),
+            ])],
+        };
+        let seen = |key: IncomingViewKey| {
+            let mut viewer = IncomingViewer::new(key);
+            viewer.add_page(&page).unwrap();
+            viewer.receipts().received_atoms
+        };
+        let by_main = seen(main.incoming_view_key().unwrap());
+        let by_extra = seen(extra.incoming_view_key().unwrap());
+        let mut full = Viewer::new(main.view_key().unwrap());
+        full.add_page(&page).unwrap();
+        eprintln!(
+            "AUDIT view key per address: address 0's incoming key sees {by_main}, its full key {}; address 1's key sees {by_extra}",
+            full.balance().received_atoms
+        );
+        assert_eq!((by_main, full.balance().received_atoms, by_extra), (0, 0, 40));
+    }
+
     /// The change of `owner`, marked as [`crate::transaction::transfer`]
     /// marks it.
     fn change(owner: &Account, value: u64) -> ScanOutput {

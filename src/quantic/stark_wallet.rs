@@ -555,6 +555,12 @@ fn api_call_limited(
     ))
 }
 
+/// AUDIT (local only): `dechunk` for the audit test in `rpc`.
+#[cfg(test)]
+pub(crate) fn audit_dechunk(body: &[u8]) -> Result<Vec<u8>, String> {
+    dechunk(body)
+}
+
 fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
@@ -1750,6 +1756,99 @@ mod tests {
         fs::write(&sealed, b"ZQLIGHT1 not a state").unwrap();
         let again = act("balance", &synced).await.unwrap();
         assert_eq!(again["spendable_atoms"], mine["spendable_atoms"], "{again}");
+        server.abort();
+    }
+
+    /// AUDIT ZQ-04B: the same "only a cache" while a payment is held. One
+    /// damaged byte in `.light` (no power cut) and the next call starts a
+    /// fresh state without the reservation: the held note is spendable
+    /// again while the payment waits in the node's pool. If a bigger note
+    /// comes before it is mined, the retried order takes that one, and both
+    /// payments are mined.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn audit_zq04b_a_damaged_state_forgets_the_held_payment() {
+        let dir = tempfile::tempdir().unwrap();
+        let wallet = |name: &str| with(dir.path(), &["--name", name]);
+        let miner = act("new", &wallet("miner")).await.unwrap();
+        let miner_address = Address::decode(miner["address"].as_str().unwrap(), 3).unwrap();
+        let friend = act("new", &wallet("friend")).await.unwrap();
+        let shop = act("new", &wallet("shop")).await.unwrap();
+        let storage =
+            Arc::new(crate::storage::RocksDbStorage::new(dir.path().join("node")).unwrap());
+        storage
+            .put_raw(stark_api::DB_MARKER, Profile::REGTEST.chain_id.as_bytes().to_vec())
+            .unwrap();
+        let node = stark_api::NodeState::new(storage).unwrap();
+        stark_node::mine_once(&node, miner_address.clone()).await.unwrap();
+        stark_node::mine_once(&node, miner_address.clone()).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let served = node.clone();
+        let server = tokio::spawn(async move { axum::serve(listener, stark_api::router(served)).await });
+        let on = |name: &str, more: &[&str]| {
+            [with(dir.path(), &["--name", name, "--api", &api]), args(more)].concat()
+        };
+        let txid = |reply: &Value| -> [u8; 32] {
+            hex::decode(reply["txid"].as_str().unwrap()).unwrap().try_into().unwrap()
+        };
+
+        // The friend gets one note of 100 and pays an order of 30 with it.
+        let to_friend = friend["address"].as_str().unwrap();
+        act("send", &on("miner", &["--to", to_friend, "--amount", "100"])).await.unwrap();
+        stark_node::mine_once(&node, miner_address.clone()).await.unwrap();
+        let to_shop = shop["address"].as_str().unwrap();
+        let order = ["--to", to_shop, "--amount", "30", "--memo", "order 7"];
+        let first = act("send", &on("friend", &order)).await.unwrap();
+        let p1 = node.mempool.lock().unwrap().get(&txid(&first)).unwrap().clone();
+        // Control: while the state is whole, the note stays held.
+        let held = act("balance", &on("friend", &[])).await.unwrap();
+        assert_eq!(held["reserved_atoms"], 100 * ATOMS, "{held}");
+        let blocked = act("estimate-fee", &on("friend", &["--amount", "30"])).await.unwrap();
+        assert_eq!(blocked["enough"], false, "{blocked}");
+
+        // One byte of the sealed state damaged.
+        let sealed = dir.path().join("wallets").join("friend.json.light");
+        let mut bytes = fs::read(&sealed).unwrap();
+        let middle = bytes.len() / 2;
+        bytes[middle] ^= 0x01;
+        fs::write(&sealed, &bytes).unwrap();
+        let reset = act("balance", &on("friend", &[])).await.unwrap();
+        let in_pool = node.mempool.lock().unwrap().contains(&txid(&first));
+        eprintln!(
+            "AUDIT ZQ-04B after one damaged byte: pending_payment={} reserved_atoms={} spendable_atoms={} payment still in the node's pool={in_pool}",
+            reset["pending_payment"], reset["reserved_atoms"], reset["spendable_atoms"]
+        );
+        assert_eq!(reset["pending_payment"], false, "{reset}");
+        assert_eq!(reset["reserved_atoms"], 0, "{reset}");
+        assert_eq!(reset["spendable_atoms"], 100 * ATOMS, "{reset}");
+        assert!(in_pool);
+
+        // The next block's miner has not seen the first payment yet; a
+        // deposit of 500 reaches the friend in it.
+        let aside = std::mem::take(&mut *node.mempool.lock().unwrap());
+        assert!(aside.contains(&txid(&first)));
+        act("send", &on("miner", &["--to", to_friend, "--amount", "500"])).await.unwrap();
+        stark_node::mine_once(&node, miner_address.clone()).await.unwrap();
+        // The order is paid again (an "expired" withdrawal is retried).
+        let second = act("send", &on("friend", &order)).await.unwrap();
+        let p2 = node.mempool.lock().unwrap().get(&txid(&second)).unwrap().clone();
+        let disjoint = p1
+            .statement
+            .nullifiers
+            .iter()
+            .all(|n| !p2.statement.nullifiers.contains(n));
+        // The first one reaches the pool again, and both are mined.
+        let resend = api.clone();
+        let back = blocking(move || submit_payment(&resend, &p1)).await;
+        stark_node::mine_once(&node, miner_address.clone()).await.unwrap();
+        let paid = act("balance", &on("shop", &[])).await.unwrap();
+        eprintln!(
+            "AUDIT ZQ-04B: second payment disjoint from the first = {disjoint}; first resubmitted = {}; shop received {} atoms for one order of 30",
+            back.is_ok(),
+            paid["spendable_atoms"]
+        );
+        assert!(disjoint);
+        assert_eq!(paid["spendable_atoms"], 60 * ATOMS, "{paid}");
         server.abort();
     }
 

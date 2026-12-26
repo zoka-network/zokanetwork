@@ -1401,4 +1401,144 @@ mod tests {
         assert!(secret_file(&dir.path().join("missing"), "the RPC token").is_err());
     }
 
+    /// A node by hand for the watch-only server: `/status` and `/scan` from
+    /// what the test puts in `chain` (the status JSON and the blocks).
+    fn audit_hand_node(chain: Arc<Mutex<(Value, Vec<zoka_pq_pool::scan::ScanBlock>)>>) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).map(|n| n == 1).unwrap_or(false) {
+                    head.push(byte[0]);
+                }
+                let line = String::from_utf8_lossy(&head).lines().next().unwrap_or_default().to_string();
+                let path = line.split_whitespace().nth(1).unwrap_or_default().to_string();
+                let (status, blocks) = chain.lock().unwrap().clone();
+                let (kind, body) = if path == "/status" {
+                    ("application/json", serde_json::to_vec(&status).unwrap())
+                } else if let Some(query) = path.strip_prefix("/scan?from=") {
+                    let from: u32 = query.split('&').next().unwrap().parse().unwrap();
+                    let tip = status["height"].as_u64().unwrap() as u32;
+                    let page = zoka_pq_pool::scan::ScanPage {
+                        network: 3,
+                        tip,
+                        from,
+                        blocks: blocks.into_iter().filter(|b| b.height >= from && b.height <= tip).collect(),
+                    };
+                    ("application/octet-stream", page.encode().unwrap())
+                } else {
+                    ("application/json", b"{\"error\":\"not here\"}".to_vec())
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        });
+        api
+    }
+
+    /// AUDIT ("orphaned deposit marked final"): the watch-only server keeps
+    /// what it read at or below the checkpoint height the node reports, and
+    /// calls it final, without checking it read that branch. A deposit read
+    /// on branch A, then a reorganisation it did not see (its node busy for
+    /// a few syncs) and a checkpoint above the deposit on branch B: the
+    /// deposit, which branch B does not have, stays and turns final.
+    #[test]
+    fn audit_the_watcher_finalises_a_deposit_of_an_abandoned_branch() {
+        use zoka_pq_pool::{
+            crypto::{Digest, WORDS},
+            scan::{ScanBlock, ScanOutput, ScanTransaction},
+            wallet::{encrypt_note, Account, MEMO_BYTES},
+        };
+        let exchange = Account::from_seed(&[95; 32], 3, 0).unwrap();
+        let miner = Account::from_seed(&[96; 32], 3, 0).unwrap();
+        let output = |to: &Account, value: u64, rho: u32| {
+            let (note, envelope) = encrypt_note(&to.address(), value, &[0; MEMO_BYTES], None, Digest([rho; WORDS])).unwrap();
+            ScanOutput { commitment: note.commitment(3).unwrap(), envelope }
+        };
+        let block = |height: u32, branch: u8, deposit: bool| {
+            let mut transactions = vec![ScanTransaction {
+                txid: [height as u8; 32], coinbase: true, inputs: 0, fee: 0,
+                outputs: vec![output(&miner, 7, 100 + height + 50 * u32::from(branch))],
+            }];
+            if deposit {
+                transactions.push(ScanTransaction {
+                    txid: [0xd0; 32], coinbase: false, inputs: 1, fee: 1, outputs: vec![output(&exchange, 40 * ATOMS, 7)],
+                });
+            }
+            ScanBlock { height, hash: format!("{branch:02x}{height:062x}"), timestamp: 1_000 + u64::from(height) * 120, transactions }
+        };
+        let status = |height: u32, checkpoint: u32| json!({
+            "chain_id": Profile::REGTEST.chain_id, "height": height, "in_step": true, "network_height": height,
+            "checkpoint": {"height": checkpoint, "block_hash": format!("{:064x}", checkpoint)},
+        });
+        let branch_a: Vec<ScanBlock> = (1..=5).map(|h| block(h, 0, h == 4)).collect();
+        let branch_b: Vec<ScanBlock> = (1..=7).map(|h| block(h, if h <= 3 { 0 } else { 1 }, false)).collect();
+        let key = exchange.incoming_view_key().unwrap().encode();
+        let mut results = Vec::new();
+        for checkpoint_after in [5u32, 2] {
+            let chain = Arc::new(Mutex::new((status(5, 2), branch_a.clone())));
+            let api = audit_hand_node(chain.clone());
+            let mut watcher = Watcher::open(Profile::REGTEST, &key, api).unwrap();
+            let before = watcher.deposits();
+            assert_eq!(before.len(), 1);
+            assert_eq!(before[0].0["finalized"], false);
+            // Branch B, and a checkpoint at `checkpoint_after` on it.
+            *chain.lock().unwrap() = (status(7, checkpoint_after), branch_b.clone());
+            watcher.sync();
+            let after: Vec<Value> = watcher.deposits().into_iter().map(|(d, _)| d).collect();
+            eprintln!(
+                "AUDIT watcher: checkpoint {checkpoint_after} after the reorganisation -> deposits {} (finalized {:?}), lag {:?}",
+                after.len(), after.iter().map(|d| d["finalized"].clone()).collect::<Vec<_>>(), watcher.lag
+            );
+            results.push(after);
+        }
+        // Checkpoint above the deposit: the orphaned deposit stays, final.
+        assert_eq!(results[0].len(), 1);
+        assert_eq!(results[0][0]["finalized"], true);
+        // Control, checkpoint below it: read again, the deposit is gone.
+        assert!(results[1].is_empty());
+    }
+
+    /// AUDIT (decimal comma, CLI and RPC): what `--amount` (CLI, ZSilent
+    /// through it) and `amount_atoms` (RPC) make of what a person types.
+    #[test]
+    fn audit_amount_parsers_of_the_cli_and_the_rpc() {
+        let cli = |text: &str| crate::economics::parse_zka_amount(text).map_err(|_| ());
+        let rpc = |value: Value| u64_param(&json!({ "amount_atoms": value }), "amount_atoms").map_err(|_| ());
+        let cases = ["1,5", "0,5", "1,000", "1.000,5", "1.5", "1 000", "+5", "1e3", "-1", "0.0000001", "18446744073709551616"];
+        let shown: Vec<String> = cases.iter().map(|c| format!("{c:?} -> {:?}", cli(c))).collect();
+        let rpc_shown: Vec<String> = [json!("1,5"), json!("15"), json!(1.5), json!("+5"), json!(-1)]
+            .into_iter()
+            .map(|v| format!("{v} -> {:?}", rpc(v.clone())))
+            .collect();
+        eprintln!("AUDIT amounts CLI: {shown:?}");
+        eprintln!("AUDIT amounts RPC amount_atoms: {rpc_shown:?}");
+        for refused in ["1,5", "0,5", "1,000", "1.000,5", "1 000", "1e3", "-1", "0.0000001"] {
+            assert!(cli(refused).is_err(), "{refused}");
+        }
+        assert_eq!(cli("1.5"), Ok(1_500_000));
+        assert!(rpc(json!("1,5")).is_err() && rpc(json!(1.5)).is_err());
+    }
+
+    /// AUDIT (RPC and a malformed chunked reply): the client that reads the
+    /// node's answers; the RPC's own requests are parsed by hyper, not here.
+    #[test]
+    fn audit_a_chunk_size_near_the_limit_panics_the_client() {
+        let small = crate::quantic::stark_wallet::audit_dechunk(b"zz\r\nab\r\n0\r\n\r\n");
+        let huge = std::panic::catch_unwind(|| {
+            crate::quantic::stark_wallet::audit_dechunk(b"ffffffffffffffff\r\nab\r\n0\r\n\r\n")
+        });
+        eprintln!("AUDIT dechunk: bad size -> {:?}; size 2^64-1 -> panicked = {}", small, huge.is_err());
+        assert!(small.is_err());
+        assert!(huge.is_err(), "a chunk size of 2^64-1 panics instead of failing");
+    }
+
 }
