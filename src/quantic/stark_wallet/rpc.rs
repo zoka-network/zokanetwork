@@ -1567,17 +1567,4 @@ mod tests {
         assert!(rpc(json!("1,5")).is_err() && rpc(json!(1.5)).is_err());
     }
 
-    /// AUDIT (RPC and a malformed chunked reply): the client that reads the
-    /// node's answers; the RPC's own requests are parsed by hyper, not here.
-    #[test]
-    fn audit_a_chunk_size_near_the_limit_panics_the_client() {
-        let small = crate::quantic::stark_wallet::audit_dechunk(b"zz\r\nab\r\n0\r\n\r\n");
-        let huge = std::panic::catch_unwind(|| {
-            crate::quantic::stark_wallet::audit_dechunk(b"ffffffffffffffff\r\nab\r\n0\r\n\r\n")
-        });
-        eprintln!("AUDIT dechunk: bad size -> {:?}; size 2^64-1 -> panicked = {}", small, huge.is_err());
-        assert!(small.is_err());
-        assert!(huge.is_err(), "a chunk size of 2^64-1 panics instead of failing");
-    }
-
 }

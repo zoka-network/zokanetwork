@@ -555,12 +555,6 @@ fn api_call_limited(
     ))
 }
 
-/// AUDIT (local only): `dechunk` for the audit test in `rpc`.
-#[cfg(test)]
-pub(crate) fn audit_dechunk(body: &[u8]) -> Result<Vec<u8>, String> {
-    dechunk(body)
-}
-
 fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
@@ -576,7 +570,10 @@ fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             return Ok(out);
         }
-        if body.len() < size + 2 {
+        // Bug bounty (26/12/2026): `size + 2` overflowed for a chunk size
+        // near 2^64 and the wallet thread panicked; a reply that cannot hold
+        // the chunk and its line end is malformed, whatever the size says.
+        if size.checked_add(2).is_none_or(|needed| body.len() < needed) {
             return Err("truncated chunked reply".into());
         }
         out.extend_from_slice(&body[..size]);
@@ -2009,6 +2006,14 @@ mod tests {
             b"wikipedia"
         );
         assert!(dechunk(b"9\r\nshort\r\n").is_err());
+        // Bug bounty (26/12/2026): a chunk size near 2^64 panicked the
+        // wallet thread (`size + 2` overflowed); it is a malformed reply.
+        assert!(dechunk(b"zz\r\nab\r\n0\r\n\r\n").is_err());
+        for size in ["ffffffffffffffff", "fffffffffffffffe", "fffffffffffffffd"] {
+            let body = format!("{size}\r\nab\r\n0\r\n\r\n");
+            let read = std::panic::catch_unwind(|| dechunk(body.as_bytes()));
+            assert!(matches!(read, Ok(Err(_))), "{size}");
+        }
         assert!(api_call(
             "http://192.168.1.1:9140",
             "GET",
