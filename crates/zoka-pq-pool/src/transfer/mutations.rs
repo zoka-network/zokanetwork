@@ -470,3 +470,184 @@ fn the_sweep_finds_a_constraint_that_went_missing() {
         "the missing anchor binding went unnoticed"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The same exhaustive sweep on the narrow circuit — the one that runs in
+// production. A version 4/5 proof is made by `narrow::NarrowAir`, not by the
+// `TransferAir` the sweeps above test. Both prove the same `Program`, but the
+// trace layout and the balance check differ (running sums over the limbs
+// instead of one carry row), so a constraint that holds in the wide trace can
+// be missing from the narrow one. This is the systematic version of the
+// hand-written forgeries in `narrow::tests`.
+// ---------------------------------------------------------------------------
+
+/// One change of one register on the narrow circuit. `None` if it changed
+/// nothing. Mirrors [`probe`], but rebuilds the trace with the narrow layout:
+/// the jobs run, then [`NarrowAir::lay_out`] places the registers and runs the
+/// permutations.
+fn narrow_probe(
+    air: &narrow::NarrowAir,
+    base: &[F],
+    public: &[F],
+    at: usize,
+    change: Change,
+) -> Option<Result<bool, String>> {
+    let mut forged = base.to_vec();
+    forged[at] = change.of(forged[at]);
+    if forged[at] == base[at] {
+        return None;
+    }
+    let mut registers = forged.clone();
+    let mut hash_inputs = air.program.run_jobs(&mut registers, public);
+    // The register is a hash result the recomputation restored: put the
+    // changed value back, so the AIR is asked about a wrong result. The narrow
+    // AIR binds each job's output to the column that keeps it, so a restored
+    // result that no longer matches is refused there.
+    if registers[at] != forged[at] {
+        registers[at] = forged[at];
+    }
+    let mut published = public.to_vec();
+    for &(register, index) in &air.program.bindings {
+        published[index] = registers[register];
+    }
+    let trace = air.lay_out(&registers, &mut hash_inputs);
+    let accepted = p3_air::check_all_constraints(air, &trace, &published, Some(1)).is_ok();
+    if accepted {
+        if let Err(why) = intended(&air.program, &registers, &published) {
+            return Some(Err(format!("register {at}, {change:?}: {why}")));
+        }
+    }
+    Some(Ok(accepted))
+}
+
+/// Every change of every register in `at` on the narrow circuit, spread over
+/// the machine's cores. The honest registers are the witness's, after the jobs
+/// have run — the same ones `NarrowAir::trace` lays out.
+fn narrow_sweep(
+    air: &narrow::NarrowAir,
+    statement: &Statement,
+    witness: &Witness,
+    at: &[usize],
+) -> Outcome {
+    let (mut base, public) = air.program.witness(statement, witness).unwrap();
+    let mut honest_inputs = air.program.run_jobs(&mut base, &public);
+    // The honest narrow trace satisfies the AIR and is a legitimate transfer.
+    let honest = air.lay_out(&base, &mut honest_inputs);
+    assert!(
+        p3_air::check_all_constraints(air, &honest, &public, Some(1)).is_ok(),
+        "the honest narrow trace must satisfy the AIR"
+    );
+    intended(&air.program, &base, &public).expect("the honest transfer is one");
+
+    let bits: std::collections::BTreeSet<usize> = air.program.bits.iter().copied().collect();
+    let cases: Vec<(usize, Change)> = at
+        .iter()
+        .flat_map(|&register| {
+            let changes: &[Change] = if bits.contains(&register) {
+                &[Change::Flip, Change::Two, Change::MinusOne]
+            } else {
+                &[Change::PlusOne, Change::Zero, Change::MinusOne]
+            };
+            changes.iter().map(move |&change| (register, change))
+        })
+        .collect();
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let chunk = cases.len().div_ceil(threads).max(1);
+    let results: Vec<Option<Result<bool, String>>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = cases
+            .chunks(chunk)
+            .map(|part| {
+                let (base, public) = (&base, &public);
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|&(register, change)| {
+                            narrow_probe(air, base, public, register, change)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap())
+            .collect()
+    });
+    let mut outcome = Outcome::default();
+    for result in results.into_iter().flatten() {
+        outcome.tried += 1;
+        match result {
+            Ok(true) => outcome.accepted += 1,
+            Ok(false) => outcome.rejected += 1,
+            Err(why) => {
+                outcome.accepted += 1;
+                outcome.unsound.push(why);
+            }
+        }
+    }
+    outcome
+}
+
+/// The exhaustive sweep on the narrow circuit, the production one. If it
+/// accepts anything that is not a transfer, the version 4/5 prover can forge
+/// it — inflation nobody sees.
+#[test]
+fn the_narrow_circuit_accepts_only_legitimate_transfers() {
+    for (real, n) in [(1, 2), (2, 2), (3, 4)] {
+        let m = TRANSFER_OUTPUTS;
+        let (statement, witness) = shape(real, n);
+        let air = narrow::NarrowAir::new(n, m);
+        let at = registers(&air.program);
+        let started = std::time::Instant::now();
+        let outcome = narrow_sweep(&air, &statement, &witness, &at);
+        eprintln!(
+            "narrow {n}x{m} ({real} real): {} registers, {} changes, {} accepted (all legitimate), {} rejected, {:?}{}",
+            at.len(),
+            outcome.tried,
+            outcome.accepted,
+            outcome.rejected,
+            started.elapsed(),
+            if outcome.unsound.is_empty() {
+                String::new()
+            } else {
+                format!("\nUNSOUND (the narrow AIR accepted):\n{}", outcome.unsound.join("\n"))
+            }
+        );
+        assert!(
+            outcome.unsound.is_empty(),
+            "narrow {n}x{m}: the narrow circuit accepted what is not a transfer:\n{}",
+            outcome.unsound.join("\n")
+        );
+        assert!(
+            outcome.accepted > 100 && outcome.rejected > 1_000,
+            "narrow {n}x{m}: the sweep did not reach both kinds of outcome"
+        );
+    }
+}
+
+/// The same sweep on the keyed (version 5) narrow circuit: the mainnet's.
+#[test]
+fn the_narrow_keyed_circuit_accepts_only_legitimate_transfers() {
+    for (real, n) in [(1, 2), (2, 2), (3, 4)] {
+        let m = TRANSFER_OUTPUTS;
+        let (statement, witness) = shape_on(1, real, n);
+        let air = narrow::NarrowAir::keyed(n, m);
+        let at = registers(&air.program);
+        let outcome = narrow_sweep(&air, &statement, &witness, &at);
+        eprintln!(
+            "narrow keyed {n}x{m} ({real} real): {} registers, {} changes, {} accepted (all legitimate), {} rejected",
+            at.len(),
+            outcome.tried,
+            outcome.accepted,
+            outcome.rejected
+        );
+        assert!(
+            outcome.unsound.is_empty(),
+            "narrow keyed {n}x{m}: the narrow circuit accepted what is not a transfer:\n{}",
+            outcome.unsound.join("\n")
+        );
+        assert!(
+            outcome.accepted > 100 && outcome.rejected > 1_000,
+            "narrow keyed {n}x{m}"
+        );
+    }
+}
