@@ -371,9 +371,22 @@ están en `/root/*.antes-pq` de cada VPS: para volver atrás, se copian encima,
 Del lado de los visitantes, zoka.network, wallet, app, explorer, pool,
 api.zoka.network, zokascan.cc, api.zokascan.cc, el faucet y los dos nombres
 del pool de la testnet negocian X25519MLKEM768
-(`openssl s_client -groups X25519MLKEM768`, OpenSSL 3.5). Los relays propios
-(relay1 y relay2) todavía usan X25519 en su HTTPS; lo que pasa por ellos ya
-va cifrado de punta a punta por el QUIC postcuántico de iroh.
+(`openssl s_client -groups X25519MLKEM768`, OpenSSL 3.5).
+
+**Los relays propios (25/12).** relay1 y relay2 negocian X25519MLKEM768 en
+su HTTPS (443) y en el QUIC del 7842. iroh-relay 1.3.0 arma su TLS con
+`ring`, que no trae ML-KEM: `scripts/vps/iroh-relay-pq.sh compilar` baja el
+crate de crates.io con su hash, cambia el proveedor a aws-lc-rs con el grupo
+híbrido primero (dos líneas de su `main.rs`) y compila con baja prioridad;
+`instalar <binario> <sha256>` guarda el anterior como
+`/usr/local/bin/iroh-relay.antes-pq-*` y reinicia. El binario es el mismo en
+los dos VPS (sha256 `5b186622…a2d9f1`, compilado en el VPS 2). Los clientes
+que solo traen X25519, como los relays de n0 o versiones viejas, siguen
+entrando. Los nodos de Zoka ya ofrecían el grupo híbrido primero también
+hacia los relays (`src/network/pq_tls.rs`). Probado con
+`two_endpoints_meet_through_each_zoka_relay` en vivo. Lo que viaja por el
+relay ya iba cifrado de punta a punta por el QUIC postcuántico de iroh;
+esto protege además quién se conecta al relay y cuándo.
 
 ## 11. Lo que no está en el kit (pendiente)
 
