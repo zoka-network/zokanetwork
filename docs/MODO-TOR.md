@@ -130,6 +130,19 @@ chico.
   - Prueba `TorModeE2ETest`, contra la testnet real: altura 50 en 202 s.
   - El minero CLI 4.0.3 suma `-Tor` / `--tor`.
 
+- [x] **E6. Mainnet (25/12).** Al revisar antes del día L apareció un hueco: el
+  manifiesto de la mainnet no traía ninguna onion, así que el Modo Tor de
+  ZSilent Mainnet y el envío por Tor de ZKAPriv no habrían encontrado semillas.
+  - Paso `onion` del kit (`scripts/vps/mainnet-vps.sh`): una onion propia de la
+    mainnet en cada VPS, puerto 9445, al lado de la de la testnet. Los
+    servicios `zoka-mainnet` y `zoka-mainnet-ensayo` llevan
+    `--stream-listen 127.0.0.1:9445 --stream-address <onion>:9445`.
+  - Las dos `stream_address` en `docs/quantic-pq-mainnet-network.v1.json`;
+    entran al binario el día L, como el hash del bloque 1.
+  - Contra el ensayo 4: un nodo en Modo Tor bajó 46 bloques en 61 s solo por
+    las onion y un pago mandado por él entró en el bloque 47; ZKAPriv con Tor
+    leyó desde una onion y su envío de 3 ZOKA entró en el bloque 69.
+
 ## Registro
 
 - 30/10: diseño. iroh 1.3.0 confirmado:
