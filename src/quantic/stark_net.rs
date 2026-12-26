@@ -1998,3 +1998,454 @@ mod tests {
         server.close().await;
     }
 }
+
+/// Pruebas de la auditoría de disponibilidad (26/12/2026). Solo locales.
+#[cfg(test)]
+mod aud_disponibilidad {
+    use super::*;
+    use iroh::endpoint::presets;
+
+    fn state() -> (NodeState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::storage::RocksDbStorage::new(dir.path()).unwrap());
+        storage
+            .put_raw(
+                super::super::stark_api::DB_MARKER,
+                Profile::REGTEST.chain_id.as_bytes().to_vec(),
+            )
+            .unwrap();
+        (NodeState::new(storage).unwrap(), dir)
+    }
+
+    fn localhost(server: &Server) -> NodeDescriptor {
+        let mut descriptor = server.descriptor.clone();
+        let socket = server
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(|a| a.is_ipv4())
+            .unwrap();
+        descriptor.endpoint_addr = EndpointAddr::new(server.endpoint.id()).with_ip_addr(
+            std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), socket.port()),
+        );
+        descriptor
+    }
+
+    async fn attacker_endpoint() -> Endpoint {
+        Endpoint::builder(RequiredPostQuantumTls(presets::Minimal))
+            .transport_config(transport_config())
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    /// A session as an attacker opens it: the magic, then the server's key
+    /// and signature read and ignored (nothing obliges a client to check them).
+    async fn raw_session(
+        endpoint: &Endpoint,
+        descriptor: &NodeDescriptor,
+    ) -> (Connection, SendStream, RecvStream) {
+        let connection = endpoint
+            .connect(descriptor.endpoint_addr.clone(), ALPN)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(MAGIC).await.unwrap();
+        let mut hello = vec![0; ML_DSA_65_PUBLIC_KEY_BYTES + ML_DSA_65_SIGNATURE_BYTES];
+        recv.read_exact(&mut hello).await.unwrap();
+        (connection, send, recv)
+    }
+
+    async fn read_resp(recv: &mut RecvStream) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 5];
+        recv.read_exact(&mut header).await.unwrap();
+        let len = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        let mut body = vec![0; len];
+        recv.read_exact(&mut body).await.unwrap();
+        (header[0], body)
+    }
+
+    /// ZQ-07: two connections that announce an 8-byte GET_BLOCK and send 7
+    /// bytes hold both crypto permits; honest work waits, new peers cannot
+    /// finish the handshake, and at ~119 s the attacker completes the body
+    /// and repeats on the same connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_zq07_two_slow_bodies_hold_both_work_permits() {
+        let (state, _dir) = state();
+        let server = serve(
+            state.clone(),
+            ServerIdentity::from_seed(&[91; 32]).unwrap(),
+            presets::Minimal,
+        )
+        .await
+        .unwrap();
+        let descriptor = localhost(&server);
+        let mut honest = Client::connect(&descriptor, presets::Minimal).await.unwrap();
+        assert_eq!(honest.head().await.unwrap().height, 0);
+        assert_eq!(state.work.available_permits(), super::super::stark_api::MAX_CRYPTO_WORKERS);
+        eprintln!("AUD ZQ07 permisos de trabajo del nodo: {}", state.work.available_permits());
+
+        let endpoint = attacker_endpoint().await;
+        let mut attackers = Vec::new();
+        let mut sent_bytes = 0usize;
+        let start = Instant::now();
+        for _ in 0..2 {
+            let (connection, mut send, recv) = raw_session(&endpoint, &descriptor).await;
+            send.write_all(&[GET_BLOCK, 0, 0, 0, 8]).await.unwrap();
+            send.write_all(&[0u8; 7]).await.unwrap();
+            sent_bytes += 12;
+            attackers.push((connection, send, recv));
+        }
+        while state.work.available_permits() > 0 && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        eprintln!(
+            "AUD ZQ07 permisos libres con 2 pedidos lentos ({} bytes de aplicación): {}",
+            sent_bytes,
+            state.work.available_permits()
+        );
+        assert_eq!(state.work.available_permits(), 0);
+
+        let t = Instant::now();
+        let waited = tokio::time::timeout(Duration::from_secs(30), honest.head()).await;
+        eprintln!(
+            "AUD ZQ07 HEAD de un par honesto ya conectado: {} tras {:?}",
+            if waited.is_err() { "sin respuesta" } else { "respondido" },
+            t.elapsed()
+        );
+        assert!(waited.is_err());
+
+        let t = Instant::now();
+        let fresh =
+            tokio::time::timeout(Duration::from_secs(40), Client::connect(&descriptor, presets::Minimal)).await;
+        let outcome = match &fresh {
+            Ok(Ok(_)) => "autenticada".to_string(),
+            Ok(Err(error)) => format!("falló: {error}"),
+            Err(_) => "plazo de la prueba vencido".to_string(),
+        };
+        eprintln!("AUD ZQ07 conexión nueva de un par honesto: {outcome} tras {:?}", t.elapsed());
+        assert!(!matches!(fresh, Ok(Ok(_))));
+
+        // Just under REQUEST_TIMEOUT: the last byte, an answer, and the same
+        // connection asks again.
+        tokio::time::sleep(Duration::from_secs(115).saturating_sub(start.elapsed())).await;
+        for (_, send, recv) in attackers.iter_mut() {
+            send.write_all(&[1]).await.unwrap();
+            let (status, body) = read_resp(recv).await;
+            eprintln!(
+                "AUD ZQ07 a los {:?} el atacante completa el cuerpo: status {status}, {} bytes",
+                start.elapsed(),
+                body.len()
+            );
+        }
+        for (_, send, _) in attackers.iter_mut() {
+            send.write_all(&[GET_BLOCK, 0, 0, 0, 8]).await.unwrap();
+            send.write_all(&[0u8; 7]).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        eprintln!(
+            "AUD ZQ07 permisos libres tras repetir en las MISMAS conexiones: {}",
+            state.work.available_permits()
+        );
+        assert_eq!(state.work.available_permits(), 0);
+        let t = Instant::now();
+        let fresh =
+            tokio::time::timeout(Duration::from_secs(40), Client::connect(&descriptor, presets::Minimal)).await;
+        eprintln!(
+            "AUD ZQ07 segundo ciclo, conexión nueva: {} tras {:?}",
+            if matches!(fresh, Ok(Ok(_))) { "autenticada" } else { "falló" },
+            t.elapsed()
+        );
+        assert!(!matches!(fresh, Ok(Ok(_))));
+        endpoint.close().await;
+        server.close().await;
+    }
+
+    /// ZQ-07: the 64 inbound sessions are for everyone; one endpoint takes
+    /// them all and keeps them past REQUEST_TIMEOUT with PEERS, which needs
+    /// no permit. Everyone else is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_zq07_one_endpoint_takes_every_inbound_slot() {
+        let (state, _dir) = state();
+        let server = serve(
+            state.clone(),
+            ServerIdentity::from_seed(&[92; 32]).unwrap(),
+            presets::Minimal,
+        )
+        .await
+        .unwrap();
+        let descriptor = localhost(&server);
+        let endpoint = attacker_endpoint().await;
+        let mut held = Vec::new();
+        let start = Instant::now();
+        for _ in 0..MAX_CONNECTIONS {
+            held.push(raw_session(&endpoint, &descriptor).await);
+        }
+        eprintln!(
+            "AUD ZQ07 {} sesiones de UN endpoint en {:?}; estado: {}",
+            held.len(),
+            start.elapsed(),
+            state.peers.status()
+        );
+        let t = Instant::now();
+        let refused =
+            tokio::time::timeout(Duration::from_secs(30), Client::connect(&descriptor, presets::Minimal)).await;
+        let outcome = match &refused {
+            Ok(Ok(_)) => "autenticada".to_string(),
+            Ok(Err(error)) => format!("rechazada: {error}"),
+            Err(_) => "plazo vencido".to_string(),
+        };
+        eprintln!("AUD ZQ07 conexión honesta número 65: {outcome} tras {:?}", t.elapsed());
+        assert!(!matches!(refused, Ok(Ok(_))));
+        let mut bytes = 0usize;
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_secs(70)).await;
+            for (_, send, recv) in held.iter_mut() {
+                send.write_all(&[PEERS, 0, 0, 0, 0]).await.unwrap();
+                let (status, _) = read_resp(recv).await;
+                assert_eq!(status, 0);
+                bytes += 5;
+            }
+        }
+        let refused =
+            tokio::time::timeout(Duration::from_secs(30), Client::connect(&descriptor, presets::Minimal)).await;
+        eprintln!(
+            "AUD ZQ07 a los {:?} (> REQUEST_TIMEOUT de 120 s) siguen las {} sesiones con {} bytes de PEERS en total; conexión honesta: {}",
+            start.elapsed(),
+            held.len(),
+            bytes,
+            if matches!(refused, Ok(Ok(_))) { "autenticada" } else { "rechazada" }
+        );
+        assert!(!matches!(refused, Ok(Ok(_))));
+        let (connection, _, _) = held.pop().unwrap();
+        connection.close(0u32.into(), b"bye");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let freed = Client::connect(&descriptor, presets::Minimal).await;
+        eprintln!(
+            "AUD ZQ07 tras soltar una sesión, conexión honesta: {}",
+            if freed.is_ok() { "autenticada" } else { "rechazada" }
+        );
+        assert!(freed.is_ok());
+        endpoint.close().await;
+        server.close().await;
+    }
+
+    async fn mine_here(state: &NodeState, parent: Block, txs: Vec<Transaction>, timestamp: u64) -> Block {
+        with_state(state, move |state| {
+            let alice = stark::protocol::wallet::Account::from_seed(&[31; 32], 3, 0).map_err(err)?;
+            let block = stark::mine(&state.storage, state.profile, &parent, &alice.address(), txs, timestamp)?;
+            import_block_locked(state, &block)?;
+            Ok(block)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// The median of `runs` timings of `f`.
+    fn median(runs: usize, mut f: impl FnMut()) -> Duration {
+        let mut times: Vec<Duration> = (0..runs)
+            .map(|_| {
+                let t = std::time::Instant::now();
+                f();
+                t.elapsed()
+            })
+            .collect();
+        times.sort();
+        times[runs / 2]
+    }
+
+    /// #18: what a transfer costs the node before it is refused, by where it
+    /// fails, and whether the peer that sent it pays for it. Control: a
+    /// wrong fee is refused before the proof.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_18_cost_of_a_refused_transfer() {
+        use stark::protocol::{
+            ledger::{check_transfer, ATOMS, PREMINE},
+            model::Input,
+            transaction::{transfer, Payment},
+            wallet::Account,
+        };
+        let (state, _dir) = state();
+        let genesis = mine_here(&state, Profile::REGTEST.genesis_parent(), vec![], 1_700_000_000).await;
+        let for_payment = genesis.clone();
+        let t = std::time::Instant::now();
+        let payment = with_state(&state, move |state| {
+            let alice = Account::from_seed(&[31; 32], 3, 0).map_err(err)?;
+            let bob = Account::from_seed(&[32; 32], 3, 0).map_err(err)?;
+            let ledger = stark::full_ledger(&state.storage, state.profile, &for_payment)?;
+            let cb = stark::decode(&for_payment)?.remove(0);
+            let (note, _) = alice.receive(cb.statement.commitments[0], &cb.envelopes[0]).map_err(err)?;
+            transfer(
+                &alice,
+                ledger.tree.root(),
+                vec![Input { key: alice.spend.clone(), note, path: ledger.tree.path(0).map_err(err)? }],
+                vec![Payment::new(bob.address(), ATOMS), Payment::new(alice.address(), PREMINE - ATOMS - 200)],
+                200,
+                zoka_pq_pool::ledger::proof_version_for(3, ledger.height + 1),
+            )
+            .map_err(err)
+        })
+        .await
+        .unwrap();
+        let encoded = payment.encode().unwrap();
+        eprintln!(
+            "AUD 18 pago válido: probado en {:?}; {} bytes, prueba v{} de {} bytes, comisión {} átomos ({:.6} átomos por byte)",
+            t.elapsed(),
+            encoded.len(),
+            payment.proof.version,
+            payment.proof.proof.len(),
+            payment.statement.fee,
+            payment.statement.fee as f64 / encoded.len() as f64
+        );
+        let ledger = stark::full_ledger(&state.storage, state.profile, &genesis).unwrap();
+        let cb = stark::decode(&genesis).unwrap().remove(0);
+        let rebind = |tx: &mut Transaction| tx.statement.binding = tx.effects_digest().unwrap();
+        let mut wrong_fee = payment.clone();
+        wrong_fee.statement.fee = 201;
+        rebind(&mut wrong_fee);
+        let mut fake_nullifier = payment.clone();
+        fake_nullifier.statement.nullifiers[0] = cb.statement.commitments[0];
+        rebind(&mut fake_nullifier);
+        let mut last_byte = payment.clone();
+        let index = last_byte.proof.proof.len() - 1;
+        last_byte.proof.proof[index] ^= 1;
+        let mut middle_byte = payment.clone();
+        let index = middle_byte.proof.proof.len() / 2;
+        middle_byte.proof.proof[index] ^= 1;
+        let mut junk = payment.clone();
+        junk.proof.proof = vec![7u8; 15 * 1024 * 1024];
+        let cases: [(&str, &Transaction); 6] = [
+            ("control: válido", &payment),
+            ("control: comisión 201", &wrong_fee),
+            ("nullifier inventado, binding rehecho", &fake_nullifier),
+            ("último byte de la prueba cambiado", &last_byte),
+            ("byte del medio de la prueba cambiado", &middle_byte),
+            ("prueba basura de 15 MiB", &junk),
+        ];
+        for (label, tx) in cases {
+            let bytes = tx.encode().unwrap();
+            let mut outcome = String::new();
+            let took = median(5, || {
+                outcome = match Transaction::decode(&bytes) {
+                    Err(e) => format!("decode: {e}"),
+                    Ok(tx) => match check_transfer(&ledger, &tx) {
+                        Ok(()) => "aceptada".into(),
+                        Err(e) => format!("{e}"),
+                    },
+                };
+            });
+            eprintln!("AUD 18 {label}: {} bytes, {took:?} (mediana de 5) -> {outcome}", bytes.len());
+        }
+        // Over P2P: the refused ones on one connection, which stays open.
+        let server = serve(state.clone(), ServerIdentity::from_seed(&[93; 32]).unwrap(), presets::Minimal)
+            .await
+            .unwrap();
+        let mut client = Client::connect(&localhost(&server), presets::Minimal).await.unwrap();
+        let t = std::time::Instant::now();
+        let mut refused = 0;
+        for _ in 0..20 {
+            if client.submit_tx(&fake_nullifier).await.is_err() {
+                refused += 1;
+            }
+        }
+        let per = t.elapsed() / 20;
+        let head = client.head().await.map(|h| h.height);
+        eprintln!(
+            "AUD 18 por P2P: {refused}/20 pagos con nullifier inventado rechazados, {per:?} cada uno; la misma conexión sigue respondiendo HEAD = {head:?}; mempool {}",
+            state.mempool.lock().unwrap().len()
+        );
+        assert_eq!(client.submit_tx(&payment).await.unwrap(), payment.txid());
+        eprintln!("AUD 18 por P2P, control: el pago válido entra por la misma conexión; mempool {}", state.mempool.lock().unwrap().len());
+        eprintln!(
+            "AUD 18 tope del mempool: {} MiB = unos {} pagos como este; un bloque entra {} pagos",
+            stark::MEMPOOL_BYTES >> 20,
+            stark::MEMPOOL_BYTES / encoded.len(),
+            stark::protocol::ledger::MAX_BLOCK_TRANSACTIONS
+        );
+    }
+
+    fn rss() -> u64 {
+        let pid = sysinfo::get_current_pid().unwrap();
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        sys.process(pid).unwrap().memory()
+    }
+
+    /// `count` synthetic canonical blocks of 16 bodies of `tx_bytes` each.
+    fn synthetic_chain(state: &NodeState, count: u64, tx_bytes: usize) {
+        use rand::RngCore;
+        let mut parent = Profile::REGTEST.genesis_parent();
+        let mut rng = rand::thread_rng();
+        for height in 1..=count {
+            let mut block = parent.clone();
+            block.header.block_height = height;
+            block.header.prev_hash = parent.header.hash.clone();
+            block.header.timestamp = 1_700_000_000 + 120 * height;
+            block.header.hash = format!("{:064x}", 0xb10c_0000u64 + height);
+            block.quantic_transactions = (0..16)
+                .map(|_| {
+                    let mut tx = vec![0u8; tx_bytes];
+                    rng.fill_bytes(&mut tx);
+                    tx
+                })
+                .collect();
+            state.storage.save_block(&block).unwrap();
+            parent = block;
+        }
+        state.storage.set_chain_height(count).unwrap();
+    }
+
+    /// GET_BLOCK, SCAN_PAGE, SUBMIT_ADDRESS: what one 13-byte request
+    /// costs, and what a reader that never reads the answer keeps pinned
+    /// (the whole answer, until REQUEST_TIMEOUT closes the connection).
+    async fn unread_answers(tx_bytes: usize, sessions: usize, label: &str) {
+        let (state, _dir) = state();
+        synthetic_chain(&state, 4, tx_bytes);
+        let server = serve(state.clone(), ServerIdentity::from_seed(&[94; 32]).unwrap(), presets::Minimal)
+            .await
+            .unwrap();
+        let descriptor = localhost(&server);
+        let attacker = attacker_endpoint().await;
+        // One answer read to the end: its size and time.
+        let (_c, mut send, mut recv) = raw_session(&attacker, &descriptor).await;
+        let t = std::time::Instant::now();
+        send.write_all(&[GET_BLOCK, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 4]).await.unwrap();
+        let (status, body) = read_resp(&mut recv).await;
+        eprintln!(
+            "AUD amplificación [{label}] GET_BLOCK leído entero: pedido de 13 bytes, respuesta {status} de {} KB en {:?}",
+            body.len() >> 10,
+            t.elapsed()
+        );
+        let before = rss();
+        let mut held = Vec::new();
+        for _ in 0..sessions {
+            let (connection, mut send, recv) = raw_session(&attacker, &descriptor).await;
+            send.write_all(&[GET_BLOCK, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 4]).await.unwrap();
+            held.push((connection, send, recv));
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let grown = rss().saturating_sub(before);
+        eprintln!(
+            "AUD amplificación [{label}] {sessions} conexiones piden GET_BLOCK y no leen: +{} MB en el proceso del nodo ({} KB por conexión), permisos libres {}",
+            grown >> 20,
+            (grown >> 10) / sessions as u64,
+            state.work.available_permits()
+        );
+        drop(held);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        eprintln!(
+            "AUD amplificación [{label}] tras cerrar las conexiones: {} MB sobre el inicio",
+            rss().saturating_sub(before) >> 20
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_amplification_get_block_full_blocks() {
+        unread_answers(800_000, 12, "bloques llenos").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_amplification_get_block_small_blocks_control() {
+        unread_answers(200, 12, "bloques chicos").await;
+    }
+}

@@ -3826,3 +3826,119 @@ mod tests {
         assert_eq!(state.accept_checkpoint(&checkpoint), Ok(Acceptance::Accepted));
     }
 }
+
+/// Prueba de la auditoría de disponibilidad (26/12/2026): cuánto tiene
+/// tomado el gate del nodo un GET público sobre bloques grandes.
+#[cfg(test)]
+mod aud_disponibilidad {
+    use super::*;
+    use axum::body::Body;
+    use rand::RngCore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+    use tower::ServiceExt;
+
+    /// Saves `count` synthetic blocks of 16 transactions of `tx_bytes`
+    /// random bytes each, then times the public reads through
+    /// `public_router` while a thread measures the longest wait for the
+    /// node's gate.
+    async fn reads_over(count: u64, tx_bytes: usize, label: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(RocksDbStorage::new(dir.path()).unwrap());
+        storage
+            .put_raw(DB_MARKER, Profile::REGTEST.chain_id.as_bytes().to_vec())
+            .unwrap();
+        let state = NodeState::new(storage.clone()).unwrap();
+        let mut parent = Profile::REGTEST.genesis_parent();
+        let mut rng = rand::thread_rng();
+        let t = Instant::now();
+        for height in 1..=count {
+            let mut block = parent.clone();
+            block.header.block_height = height;
+            block.header.prev_hash = parent.header.hash.clone();
+            block.header.timestamp = 1_700_000_000 + 120 * height;
+            block.header.hash = format!("{:064x}", 0xa0d0_0000u64 + height);
+            block.quantic_transactions = (0..16)
+                .map(|_| {
+                    let mut tx = vec![0u8; tx_bytes];
+                    rng.fill_bytes(&mut tx);
+                    tx
+                })
+                .collect();
+            storage.save_block(&block).unwrap();
+            parent = block;
+        }
+        storage.set_chain_height(count).unwrap();
+        eprintln!(
+            "AUD API [{label}] {count} bloques sintéticos de {} KB guardados en {:?}",
+            16 * tx_bytes / 1000,
+            t.elapsed()
+        );
+        let app = public_router(state.clone());
+        for uri in [
+            format!("/blocks/stats?count={count}"),
+            "/blocks/recent?count=25".to_string(),
+            format!("/blocks/{count}/summary"),
+            "/mining".to_string(),
+            format!("/transactions/{}", "ab".repeat(32)),
+        ] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let probe = {
+                let state = state.clone();
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut worst = Duration::ZERO;
+                    while !stop.load(Ordering::Relaxed) {
+                        let t = Instant::now();
+                        drop(state.gate.lock().unwrap());
+                        worst = worst.max(t.elapsed());
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    worst
+                })
+            };
+            let t = Instant::now();
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header("cf-connecting-ip", "198.51.100.7")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let took = t.elapsed();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 24).await.unwrap();
+            stop.store(true, Ordering::Relaxed);
+            let worst = probe.join().unwrap();
+            eprintln!(
+                "AUD API [{label}] {uri}: {status} en {took:?} ({} bytes); el gate del nodo estuvo tomado hasta {worst:?} seguidos",
+                body.len()
+            );
+        }
+        // What a P2P GET_BLOCK does under the gate (stark_net::handle_request).
+        let t = Instant::now();
+        let block = storage.get_canonical_block_by_height(count).unwrap().unwrap();
+        let read = t.elapsed();
+        let json = serde_json::to_vec(&block).unwrap();
+        eprintln!(
+            "AUD P2P [{label}] GET_BLOCK bajo el gate: leer {read:?}, total con JSON {:?}, respuesta de {} KB",
+            t.elapsed(),
+            json.len() >> 10
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_public_reads_hold_the_gate_over_large_blocks() {
+        reads_over(40, 800_000, "bloques llenos").await;
+    }
+
+    /// Control: the same reads over blocks of today's size.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_public_reads_small_blocks_control() {
+        reads_over(40, 200, "bloques chicos").await;
+    }
+}
