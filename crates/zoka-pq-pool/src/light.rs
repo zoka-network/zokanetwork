@@ -1779,4 +1779,122 @@ mod tests {
         chain.sync(&mut empty, &nobody);
         assert!(empty.plan_merge(std::slice::from_ref(&nobody), MAX_INPUTS).unwrap().is_none());
     }
+
+    /// AUDIT ZQ-04 (not part of the product): a chain where the exchange's
+    /// withdrawal P1 is mined on branch 0, and branch 1 (same parent,
+    /// longer) does not carry it. Returns the chain pieces and both wallets.
+    fn audit_zq04_setup(
+        deposit_on_fork: bool,
+    ) -> (Chain, Account, Account, Account, LightWallet, Transaction) {
+        let alice = Account::from_seed(&[41; 32], NET, 0).unwrap();
+        let hot = Account::from_seed(&[42; 32], NET, 0).unwrap();
+        let customer = Account::from_seed(&[43; 32], NET, 0).unwrap();
+        let mut chain = Chain::new();
+        chain.mine(&alice, vec![], 0); // the premine
+        for _ in 0..5 {
+            chain.mine(&hot, vec![], 0);
+        }
+        chain.mine(&alice, vec![], 0);
+        chain.mine(&alice, vec![], 0);
+        let mut alices = LightWallet::new(NET, 1).unwrap();
+        chain.sync(&mut alices, &alice);
+        let mut hots = LightWallet::new(NET, 1).unwrap();
+        chain.sync(&mut hots, &hot);
+        let fork_point = chain.clone();
+
+        // One order: the withdrawal, reserved, then mined on branch 0.
+        let p1 = hots
+            .plan(&hot, customer.address(), 5 * ATOMS, b"withdrawal 1")
+            .unwrap()
+            .prove(&hot)
+            .unwrap();
+        hots.reserve(&p1).unwrap();
+        chain.ledger.check_transfer(&p1).unwrap();
+        chain.mine(&alice, vec![p1.clone()], 0);
+        chain.sync(&mut hots, &hot);
+        assert!(hots.pendings().is_empty(), "mined: it leaves the pending list");
+        assert!(hots.history().iter().any(|m| m.txid == p1.txid() && m.spent > 0));
+
+        // Branch 1: the same parent, no P1, one block longer.
+        let mut fork = fork_point;
+        let mut transfers = Vec::new();
+        if deposit_on_fork {
+            // A customer deposit larger than any note the exchange had.
+            let deposit = alices
+                .plan(&alice, hot.address(), 50 * ATOMS, b"")
+                .unwrap()
+                .prove(&alice)
+                .unwrap();
+            fork.ledger.check_transfer(&deposit).unwrap();
+            transfers.push(deposit);
+        }
+        fork.mine(&alice, transfers, 1);
+        fork.mine(&alice, vec![], 1);
+        // The wallet reads branch 1: the parent differs, it rewinds.
+        hots.add_page(&hot, &fork.page(hots.next())).unwrap();
+        fork.sync(&mut hots, &hot);
+        assert_eq!(hots.height(), fork.ledger.height);
+        (fork, alice, hot, customer, hots, p1)
+    }
+
+    /// What `withdrawal_status` in src/quantic/stark_wallet/rpc.rs answers.
+    fn audit_rpc_status(wallet: &LightWallet, txid: [u8; 32]) -> &'static str {
+        let mined = wallet.history().iter().any(|m| m.txid == txid && m.spent > 0);
+        let pending = wallet.pendings().iter().any(|p| p.txid == txid);
+        match (mined, pending) {
+            (true, _) => "confirmed",
+            (false, true) => "pending",
+            (false, false) => "expired",
+        }
+    }
+
+    #[test]
+    fn audit_zq04_a_reorganised_payment_is_forgotten_while_still_valid() {
+        let (mut fork, alice, hot, customer, mut hots, p1) = audit_zq04_setup(true);
+        // After the reorganisation the wallet neither holds P1 nor shows it.
+        assert!(hots.pendings().is_empty());
+        assert!(!hots.history().iter().any(|m| m.txid == p1.txid()));
+        assert_eq!(hots.balance().reserved_atoms, 0);
+        assert_eq!(audit_rpc_status(&hots, p1.txid()), "expired");
+        // ...yet P1 is still a valid payment on branch 1 (anchor in window).
+        fork.ledger.check_transfer(&p1).expect("P1 still valid on branch 1");
+
+        // The exchange follows the guide ("expired": new request_id).
+        let p2 = hots
+            .plan(&hot, customer.address(), 5 * ATOMS, b"withdrawal 1, again")
+            .unwrap()
+            .prove(&hot)
+            .unwrap();
+        let used: BTreeSet<Digest> = p1.statement.nullifiers.iter().copied().collect();
+        let disjoint = p2.statement.nullifiers.iter().all(|nf| !used.contains(nf));
+        eprintln!("AUDIT ZQ-04: P2 disjoint from P1 = {disjoint}");
+        assert!(disjoint, "P2 spends the new larger deposit, not P1's notes");
+        hots.reserve(&p2).unwrap();
+        fork.ledger.check_transfer(&p2).unwrap();
+        // Anyone holding P1's bytes broadcasts it again: both are mined.
+        fork.mine(&alice, vec![p1.clone(), p2.clone()], 1);
+        let mut customers = LightWallet::new(NET, 1).unwrap();
+        fork.sync(&mut customers, &customer);
+        let got = customers.balance().spendable_atoms;
+        eprintln!("AUDIT ZQ-04: customer received {} atoms for one 5 ZKA order", got);
+        assert_eq!(got, 10 * ATOMS, "one order, paid twice");
+        let _ = hot;
+    }
+
+    #[test]
+    fn audit_zq04_control_without_a_new_note_the_retry_conflicts() {
+        let (mut fork, alice, hot, customer, hots, p1) = audit_zq04_setup(false);
+        assert_eq!(audit_rpc_status(&hots, p1.txid()), "expired");
+        let p2 = hots
+            .plan(&hot, customer.address(), 5 * ATOMS, b"withdrawal 1, again")
+            .unwrap()
+            .prove(&hot)
+            .unwrap();
+        let used: BTreeSet<Digest> = p1.statement.nullifiers.iter().copied().collect();
+        let overlap = p2.statement.nullifiers.iter().any(|nf| used.contains(nf));
+        eprintln!("AUDIT ZQ-04 control: P2 shares a note with P1 = {overlap}");
+        assert!(overlap, "same notes picked again");
+        fork.mine(&alice, vec![p1.clone()], 1);
+        assert!(fork.ledger.check_transfer(&p2).is_err(), "consensus refuses the second");
+    }
 }
