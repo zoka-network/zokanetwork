@@ -1880,10 +1880,11 @@ mod revision_final {
     /// sent again with only the header fields changed that the known-block
     /// path trusts (`prev_hash` pointing at our canonical block 6, so the
     /// branch it builds starts above the checkpoint) and a nullifier list of
-    /// the sender's choosing. Nothing recomputes the hash or compares with the
-    /// stored copy.
+    /// the sender's choosing. Until 5.5.1 nothing recomputed the hash or
+    /// compared with the stored copy, and the forged resend was accepted (bug
+    /// bounty ZQ-05, 26/12/2026). Now it is judged on the stored copy.
     #[test]
-    fn aud_zq05_forged_resend_of_a_known_heavier_block() {
+    fn zq05_a_forged_resend_is_judged_on_the_stored_copy() {
         let dir = tempfile::tempdir().unwrap();
         let db = RocksDbStorage::new(dir.path()).unwrap();
         let alice = Account::from_seed(&[76; 32], 3, 0).unwrap().address();
@@ -1934,31 +1935,13 @@ mod revision_final {
             db.is_nullifier_spent(&fake).unwrap(),
             history
         );
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(tip, seven.header.hash);
-        assert!(db.is_nullifier_spent(&fake).unwrap());
+        // Since the fix the node judges the hash on its stored copy, whose
+        // parent is Mallory's block 6, below the checkpoint: refused like the
+        // honest resend, and nothing of the forged body is written.
+        assert!(matches!(result, Err(ChainError::ForkBelowCheckpoint { .. })), "{result:?}");
+        assert_eq!(tip, six.header.hash);
+        assert!(!db.is_nullifier_spent(&fake).unwrap());
         history.unwrap();
-        // The stored body of the tip still has Mallory's block 6 as parent,
-        // which is not canonical: the index is a chimera.
-        let stored = db.get_block(&seven.header.hash).unwrap().unwrap();
-        assert_eq!(stored.header.prev_hash, theirs[4].header.hash);
-        assert_eq!(
-            db.get_canonical_block_hash_at_height(6).unwrap().unwrap(),
-            six.header.hash
-        );
-
-        // Mallory's next real block, on her branch, is taken as the tip and
-        // passes the checkpoint check (the walk stops at the forged index).
-        let eight = mine(&db, P, &seven, &mallory, vec![], T0 + 240 + 120 * 6).unwrap();
-        let applied = apply_block(&db, CHAIN, &eight);
-        println!("AUD-ZQ05 Mallory's block 8: {:?}", applied.as_ref().map(|h| h.height));
-        applied.unwrap();
-        assert_eq!(db.get_last_block_hash().unwrap(), eight.header.hash);
-        validate_mainnet_checkpoint_history(&db, CHAIN).unwrap();
-        // While a node that never had Mallory's branch takes our block 7.
-        let seven_ours = mine(&db, P, &six, &alice, vec![], T0 + 241 + 120 * 5).unwrap();
-        let ours_seven = apply_block(&db, CHAIN, &seven_ours);
-        println!("AUD-ZQ05 our honest block 7 on the victim: {ours_seven:?}");
     }
 
     /// AUDITORIA ZQ-06c. Only the latest accepted checkpoint is active: one
@@ -2122,10 +2105,10 @@ mod revision_final {
     /// AUDITORIA #20 on top of ZQ-05: Mallory spends her note N in block 3 of
     /// her branch, the checkpoint moves the node to the honest branch, and the
     /// tip of her branch is sent again with only `prev_hash` changed. On the
-    /// grafted tip a second spend of N is mined and accepted: the branch the
-    /// node now follows spends N twice.
+    /// grafted tip a second spend of N was mined and accepted until 5.5.1: the
+    /// branch the node followed spent N twice. Now the graft is refused.
     #[test]
-    fn aud_20_forged_resend_lets_a_note_be_spent_twice() {
+    fn zq05_a_forged_resend_cannot_spend_a_note_twice() {
         use protocol::{
             ledger::{conventional_fee, proof_version_for},
             model::Input,
@@ -2201,34 +2184,12 @@ mod revision_final {
         let mut forged = seven.clone();
         forged.header.prev_hash = six.header.hash.clone();
         let grafted = apply_block(&db, CHAIN, &forged);
-        assert!(grafted.is_ok(), "{grafted:?}");
-        assert_eq!(db.get_last_block_hash().unwrap(), seven.header.hash);
-        // The second spend of N, on the grafted tip.
-        let eight = mine(&db, P, &seven, &mallory.address(), vec![second.clone()], T0 + 240 + 120 * 6);
-        let applied = eight.as_ref().map_err(|e| e.clone()).and_then(|b| {
-            apply_block(&db, CHAIN, b).map_err(|e| e.to_string())
-        });
-        let mut lineage = 0usize;
-        if let Ok(eight) = &eight {
-            let mut cursor = Some(eight.clone());
-            while let Some(block) = cursor {
-                if block.private_nullifiers.contains(&n) {
-                    lineage += 1;
-                }
-                cursor = (block.header.block_height > 1)
-                    .then(|| db.get_block(&block.header.prev_hash).unwrap().unwrap());
-            }
-        }
-        println!(
-            "AUD-20 forged: second spend mined {:?}, applied {:?}; tip h {}; N in index at {:?}; spends of N along the tip's parents {lineage}; history {:?}",
-            eight.as_ref().map(|b| b.header.block_height),
-            applied.as_ref().map(|h| h.height),
-            db.get_chain_height().unwrap(),
-            db.spent_nullifier_height(&n).unwrap(),
-            validate_mainnet_checkpoint_history(&db, CHAIN)
-        );
-        assert!(applied.is_ok());
-        assert_eq!(lineage, 2);
+        assert!(matches!(grafted, Err(ChainError::ForkBelowCheckpoint { .. })), "{grafted:?}");
+        assert_eq!(db.get_last_block_hash().unwrap(), six.header.hash);
+        // N stays unspent on the chain the node follows, which never spent it:
+        // Mallory's spend on her abandoned branch does not come along.
+        assert_eq!(db.spent_nullifier_height(&n).unwrap(), None);
+        validate_mainnet_checkpoint_history(&db, CHAIN).unwrap();
     }
 
     /// AUDITORIA #17. The node holds both branches and the checkpoint lands on

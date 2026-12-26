@@ -924,7 +924,22 @@ fn apply_block_inner(
     }
 
     let head = read_chain_head(storage)?;
-    if storage.block_exists(&candidate.header.hash)? {
+    // A hash this node already holds is judged on its own stored copy, never
+    // on what a peer just sent under that hash. Until 5.5.1 the promotion
+    // below took the received block, whose prev_hash, height and nullifiers
+    // nobody checked again (the hash is not recomputed on this path): a forged
+    // resend could graft a branch onto the node and spend a note twice
+    // (bug bounty ZQ-05, 26/12/2026). From here on `candidate` is the stored
+    // copy whenever there is one, also when an interrupted tip write makes the
+    // block go through validation again.
+    let known = storage.block_exists(&candidate.header.hash)?;
+    let stored_copy = if known {
+        storage.get_block(&candidate.header.hash)?
+    } else {
+        None
+    };
+    let candidate = stored_copy.as_ref().unwrap_or(candidate);
+    if known {
         if let Some(promoted) =
             maybe_promote_known_side_branch(storage, chain_id, candidate, head.as_ref())?
         {
