@@ -360,6 +360,14 @@ impl Peers {
     fn inbound_ids(&self) -> MutexGuard<'_, BTreeMap<EndpointId, usize>> {
         self.inbound_ids.lock().unwrap_or_else(|p| p.into_inner())
     }
+    /// Inbound sessions that finished their handshake: the only inbound ones
+    /// that count as the network for mining and signing. [`Self::inbound`]
+    /// counts from the moment a connection arrives, and until 5.5.1 one
+    /// handshake left open was enough for a lone authority to sign its own
+    /// branch (bug bounty ZQ-06B, 26/12/2026).
+    fn sessions_in(&self) -> usize {
+        self.inbound_ids().values().sum()
+    }
     /// Names one authenticated inbound session for as long as the guard lives.
     pub fn inbound_session(self: &Arc<Self>, id: EndpointId) -> InboundSession {
         *self.inbound_ids().entry(id).or_insert(0) += 1;
@@ -411,7 +419,7 @@ impl Peers {
     /// otherwise sign the branch it mines by itself and bind the network to it.
     pub fn confirm_tip(&self, height: u64) -> bool {
         let book = self.book();
-        let connected = book.outbound_len() > 0 || self.inbound.load(Ordering::Relaxed) > 0;
+        let connected = book.outbound_len() > 0 || self.sessions_in() > 0;
         // A peer in session that has not told its tip yet could be ahead:
         // `connected` comes before the first checkpoint exchange.
         connected
@@ -426,7 +434,7 @@ impl Peers {
     /// nobody follows.
     pub fn ready_to_mine(&self, height: u64) -> Result<(), String> {
         let book = self.book();
-        if book.outbound_len() == 0 && self.inbound.load(Ordering::Relaxed) == 0 {
+        if book.outbound_len() == 0 && self.sessions_in() == 0 {
             return Err(
                 "the node is not connected to the network yet; mining starts once it is".to_string(),
             );
@@ -736,8 +744,9 @@ mod tests {
         let peers = Peers::new(PeerBook::new(P));
         assert!(!peers.confirm_tip(10), "alone");
         let inbound = peers.inbound();
+        let session = peers.inbound_session(id(9));
         assert!(peers.confirm_tip(10));
-        drop(inbound);
+        drop((session, inbound));
         peers.book().connected(id(1));
         assert!(!peers.confirm_tip(10), "a peer that has not told its tip yet");
         peers.book().observe(id(1), 12);
@@ -809,8 +818,9 @@ mod tests {
         let alone = peers.ready_to_mine(10).unwrap_err();
         assert!(alone.contains("not connected"), "{alone}");
         let inbound = peers.inbound();
+        let session = peers.inbound_session(id(9));
         assert!(peers.ready_to_mine(10).is_ok(), "an inbound session is the network too");
-        drop(inbound);
+        drop((session, inbound));
         peers.book().connected(id(1));
         let unknown = peers.ready_to_mine(10).unwrap_err();
         assert!(unknown.contains("checking"), "a peer that has not told its tip: {unknown}");
@@ -824,8 +834,7 @@ mod tests {
 
     /// AUDITORIA "fake tip/height" (ZQ-06B): the tip a peer tells is taken as
     /// it comes. One outbound peer that claims a height it does not have
-    /// stops the node's miners and its signer while its session lasts, and an
-    /// inbound connection that has not authenticated counts as the network.
+    /// stops the node's miners and its signer while its session lasts.
     #[test]
     fn aud_a_claimed_height_stops_mining_and_signing() {
         let peers = Peers::new(PeerBook::new(P));
@@ -842,11 +851,26 @@ mod tests {
         assert!(!peers.confirm_tip(10));
         peers.book().disconnected(id(2));
         assert!(peers.ready_to_mine(10).is_ok());
-        // Alone, a handshake that has not finished is enough to sign.
-        peers.book().disconnected(id(1));
-        assert!(!peers.confirm_tip(10));
+    }
+
+    /// ZQ-06B, second part: until 5.5.1 an inbound connection counted as the
+    /// network from the moment it arrived, so a node alone signed and handed
+    /// out work while somebody kept a handshake open (bug bounty ZQ-06B,
+    /// 26/12/2026). Only a session that finished its handshake counts now.
+    #[test]
+    fn zq06b_a_handshake_in_progress_is_not_the_network() {
+        let peers = Peers::new(PeerBook::new(P));
         let handshake = peers.inbound();
+        assert!(!peers.confirm_tip(10), "a handshake that has not finished signs nothing");
+        let refused = peers.ready_to_mine(10).unwrap_err();
+        assert!(refused.contains("not connected"), "{refused}");
+        assert_eq!(peers.status()["inbound"], 1, "still listed while it lasts");
+        // Control: the same connection once authenticated is the network.
+        let session = peers.inbound_session(id(7));
         assert!(peers.confirm_tip(10));
+        assert!(peers.ready_to_mine(10).is_ok());
+        drop(session);
+        assert!(!peers.confirm_tip(10));
         drop(handshake);
     }
 
