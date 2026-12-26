@@ -163,9 +163,14 @@ Call `transfer` with a `request_id` you generate and store **before** the call
   back, never a second payment.
 - Reusing a `request_id` with other parameters is refused (`-32004`).
 - Follow it with `get_withdrawal`: `pending` → `confirmed` (with its height,
-  confirmations and `finalized`). A withdrawal the node refused is `rejected`;
-  one not mined within 30 blocks (about an hour) is `expired`, and its funds
-  are spendable again: issue a new withdrawal with a **new** `request_id`.
+  confirmations and `finalized`). A withdrawal the node refused is `rejected`.
+  One that can no longer be mined is `expired`, and its funds are spendable
+  again: issue a new withdrawal with a **new** `request_id`. A payment can be
+  mined up to block `expiry_height` (30 blocks after the one it was built on,
+  about an hour); it turns `expired` only once a signed checkpoint covers that
+  block without it (`checkpoint_height` ≥ `expiry_height`), so a branch change
+  can never make a payment that is still valid look expired. Until then it
+  stays `pending`, also when checkpoints are late: wait, do not pay it again.
 
 **When the node or the server restarts.** While either is down, `transfer`
 and `get_withdrawal` fail (connection refused, timeouts, `-32001`). A
@@ -241,7 +246,7 @@ does not eliminate that exposure. Exchanges choose whether to accept it.
 | `estimate_fee` | `amount_atoms` | `enough`, `fee_atoms`, `inputs` (or `reason`) |
 | `transfer` | `request_id`, `destination`, `amount_atoms`, `memo` (optional, up to 512 bytes with the tag) | the withdrawal, as `get_withdrawal` |
 | `consolidate` | `max_inputs` (2 to 8, optional) | `merged`, `txid`, `inputs`, `amount_atoms`, `fee_atoms`, `status`, `reason` |
-| `get_withdrawal` | `request_id` | `request_id`, `txid`, `destination`, `amount_atoms`, `fee_atoms`, `tag`, `memo`, `status`, `height`, `confirmations`, `finalized`, `reason`; `-32006` if no withdrawal has that `request_id` |
+| `get_withdrawal` | `request_id` | `request_id`, `txid`, `destination`, `amount_atoms`, `fee_atoms`, `tag`, `memo`, `status`, `height`, `confirmations`, `finalized`, `reason`, `expiry_height`; `-32006` if no withdrawal has that `request_id` |
 | `get_withdrawals` | — | `withdrawals[]` |
 
 Errors use the JSON-RPC codes (`-32700` parse, `-32600` request, `-32601`
@@ -376,6 +381,11 @@ resolves through your node.
 
 ## 13. Changes to the wallet server
 
+- **Next release (fixes from the bug bounty of 26/12/2026)**: a withdrawal is
+  `expired` only once a signed checkpoint covers its `expiry_height` (new
+  field of `get_withdrawal`); before, a branch change could show a payment
+  that was still valid as `expired`, and paying it again paid the order twice.
+  After a branch change the wallet also holds such a payment again.
 - **5.4.0**: nothing changes in the wallet server. The node gains
   `--tx-index yes`, so `GET /transactions/{txid}` finds a payment at any
   height (see [Setup](#2-setup)), and `GET /mining` with the difficulty,

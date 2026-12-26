@@ -56,6 +56,7 @@ use crate::quantic::{
     stark::protocol::{
         integrated::{memo_tag, random_tag, tag_allowed, tag_memo},
         ledger::ATOMS,
+        light::PAYMENT_LIFETIME,
         model::MAX_INPUTS,
         scan::{IncomingViewer, ScanPage, MAX_SCAN_BLOCKS, MAX_SCAN_PAGE_BYTES},
         wallet::IncomingViewKey,
@@ -114,6 +115,28 @@ struct Withdrawal {
     /// si no se supo (sigue reservado hasta minarse o vencer).
     state: String,
     reason: Option<String>,
+}
+
+/// Where a withdrawal stands: mined on the chain read (`confirmed`), held by
+/// the wallet (`pending`), refused by the node (`rejected`), or `expired`,
+/// which tells the exchange to pay the order again with a new `request_id`.
+///
+/// Bug bounty ZQ-04A and #24 (26/12/2026): `expired` used to mean "neither
+/// mined nor held", which a branch change made true of a payment that could
+/// still be mined (the wallet forgot it, and the exchange paid twice). A
+/// payment can be mined up to block `expiry` (its anchor is in the ledger's
+/// window until then), so it is `expired` only once a signed checkpoint
+/// (`verified`, the chain the wallet read up to there) covers that block
+/// without it. Until then it is `pending`, even if the wallet already gave
+/// its notes back on the branch it read.
+fn withdrawal_state(mined: bool, held: bool, state: &str, expiry: u32, verified: u32) -> &'static str {
+    match (mined, held, state) {
+        (true, _, _) => "confirmed",
+        (false, true, _) => "pending",
+        (false, false, "rejected") => "rejected",
+        (false, false, _) if verified >= expiry => "expired",
+        (false, false, _) => "pending",
+    }
 }
 
 /// Lo que el nodo dice de la red en su `GET /status`, leído en cada sync.
@@ -423,17 +446,15 @@ impl Wallet {
         let txid = hex::decode(&w.txid).ok().and_then(|b| <[u8; 32]>::try_from(b).ok());
         let mined = txid.and_then(|t| wallet.history().iter().find(|m| m.txid == t && m.spent > 0));
         let pending = txid.is_some_and(|t| wallet.pendings().iter().any(|p| p.txid == t));
-        let (status, height) = match (mined, pending, w.state.as_str()) {
-            (Some(m), _, _) => ("confirmed", Some(m.height)),
-            (None, true, _) => ("pending", None),
-            (None, false, "rejected") => ("rejected", None),
-            (None, false, _) => ("expired", None),
-        };
+        let expiry = w.built_height.saturating_add(PAYMENT_LIFETIME);
+        let status = withdrawal_state(mined.is_some(), pending, &w.state, expiry, wallet.verified());
+        let height = mined.map(|m| m.height);
         json!({
             "request_id":id,"txid":w.txid,"destination":w.destination,"amount_atoms":w.amount_atoms,
             "fee_atoms":w.fee_atoms,"tag":w.tag,"memo":w.memo,"status":status,"height":height,
             "confirmations":height.map(|h| wallet.height().saturating_sub(h) + 1),
             "finalized":height.is_some_and(|h| h <= wallet.verified()),"reason":w.reason,
+            "expiry_height":expiry,
         })
     }
 
@@ -1376,6 +1397,24 @@ mod tests {
         assert_eq!(node_view(&old(7072, 17960, 2)).network_height, Some(17960));
         // A node that says nothing about its peers: unknown, as before.
         assert_eq!(node_view(&json!({"height":5})).in_step, None);
+    }
+
+    /// Bug bounty ZQ-04A and #24 (26/12/2026): a withdrawal the wallet no
+    /// longer holds is `expired`, and paid again by the exchange, only once a
+    /// signed checkpoint covers its expiry block; before, a branch change was
+    /// enough. Mined, held and refused stay as they were.
+    #[test]
+    fn a_withdrawal_expires_only_under_a_checkpoint_past_its_expiry() {
+        let expiry = 40 + PAYMENT_LIFETIME;
+        for state in ["submitted", "unknown"] {
+            // Neither mined nor held on the branch read, checkpoint below: pending.
+            assert_eq!(withdrawal_state(false, false, state, expiry, 0), "pending");
+            assert_eq!(withdrawal_state(false, false, state, expiry, expiry - 1), "pending");
+            assert_eq!(withdrawal_state(false, false, state, expiry, expiry), "expired");
+            assert_eq!(withdrawal_state(false, true, state, expiry, expiry + 9), "pending");
+            assert_eq!(withdrawal_state(true, false, state, expiry, 0), "confirmed");
+        }
+        assert_eq!(withdrawal_state(false, false, "rejected", expiry, 0), "rejected");
     }
 
     #[test]

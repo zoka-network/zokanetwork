@@ -49,8 +49,10 @@ pub const MAX_ADDRESSES: u32 = 8;
 /// version (the v2 testnet's, say) is refused, not misread, and the wallet
 /// reads the chain again. 4 (5.1.1): each note keeps its transaction, its
 /// integrated-address tag and whether it is change, and several payments can
-/// be pending at once.
-pub(crate) const STATE_FORMAT: u8 = 4;
+/// be pending at once. 5 (bug bounty, 26/12/2026): the payments each block
+/// took off the pending list, to hold them again if that block is undone.
+/// A format-4 state is still read ([`StateV4`]).
+pub(crate) const STATE_FORMAT: u8 = 5;
 
 /// A note the wallet received, spent or not.
 #[derive(Clone, Serialize, Deserialize)]
@@ -182,6 +184,48 @@ pub struct LightWallet {
     /// while a page is read: never saved.
     #[serde(skip)]
     hurried: Option<Hurried>,
+    /// The payments that left `pending` and the block that took each out:
+    /// mined in it, or expired at it. Bug bounty ZQ-04A and #24 (26/12/2026):
+    /// a branch change that undid that block restored the copy of the state
+    /// but not the list, so a payment still valid on the new branch lost its
+    /// notes and the RPC called it `expired`; the exchange paid the order
+    /// again with another note and both payments could be mined. A rewind
+    /// now holds again what the undone blocks dropped. Kept while those
+    /// blocks can be undone ([`Self::forget_final_drops`]).
+    dropped: Vec<(u32, Pending)>,
+}
+
+/// A state of format 4 (5.1.1 to 5.5.1), field by field: read to carry it
+/// over to the current format, never written. It knew nothing of the
+/// payments a block had dropped.
+#[derive(Deserialize)]
+struct StateV4 {
+    network: u8,
+    birth: u32,
+    tip: u32,
+    current: State,
+    settled: Option<State>,
+    recent: Option<State>,
+    pending: Vec<Pending>,
+    verified: u32,
+    addresses: u32,
+}
+impl From<StateV4> for LightWallet {
+    fn from(old: StateV4) -> Self {
+        Self {
+            network: old.network,
+            birth: old.birth,
+            tip: old.tip,
+            current: old.current,
+            settled: old.settled,
+            recent: old.recent,
+            pending: old.pending,
+            verified: old.verified,
+            addresses: old.addresses,
+            hurried: None,
+            dropped: Vec::new(),
+        }
+    }
 }
 
 /// The blocks read in a hurry since the tree was last hashed.
@@ -258,6 +302,7 @@ impl LightWallet {
             verified: 0,
             addresses: 1,
             hurried: None,
+            dropped: Vec::new(),
         })
     }
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
@@ -268,13 +313,24 @@ impl LightWallet {
         bytes.extend(postcard::to_allocvec(self).map_err(|_| Error::Encoding)?);
         Ok(bytes)
     }
+    /// A state [`Self::encode`] wrote, in this format or in format 4. Any
+    /// other is refused.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
-        let body = bytes
-            .strip_prefix(&[STATE_FORMAT])
-            .ok_or(Error::Encoding)?;
-        let (wallet, rest): (Self, _) =
-            postcard::take_from_bytes(body).map_err(|_| Error::Encoding)?;
-        if !rest.is_empty() || !(1..=MAX_ADDRESSES).contains(&wallet.addresses) {
+        fn whole<'a, T: Deserialize<'a>>(body: &'a [u8]) -> Result<T, Error> {
+            let (value, rest): (T, _) =
+                postcard::take_from_bytes(body).map_err(|_| Error::Encoding)?;
+            if !rest.is_empty() {
+                return Err(Error::Encoding);
+            }
+            Ok(value)
+        }
+        let (format, body) = bytes.split_first().ok_or(Error::Encoding)?;
+        let wallet: Self = match *format {
+            STATE_FORMAT => whole(body)?,
+            4 => whole::<StateV4>(body)?.into(),
+            _ => return Err(Error::Encoding),
+        };
+        if !(1..=MAX_ADDRESSES).contains(&wallet.addresses) {
             return Err(Error::Encoding);
         }
         Ok(wallet)
@@ -450,10 +506,12 @@ impl LightWallet {
             self.settle()?;
             self.recent = Some(self.current.clone());
         }
+        self.forget_final_drops();
         Ok(())
     }
 
-    /// Back to the last settled copy, or to nothing.
+    /// Back to the last settled copy, or to nothing, with the payments the
+    /// undone blocks had dropped held again.
     fn rewind(&mut self) -> Result<(), Error> {
         self.hurried = None;
         self.recent = None;
@@ -462,6 +520,7 @@ impl LightWallet {
             None => State::new(self.network)?,
         };
         self.verified = self.verified.min(self.height());
+        self.restore_dropped();
         Ok(())
     }
 
@@ -483,6 +542,7 @@ impl LightWallet {
             ));
         }
         self.verified = self.verified.max(height);
+        self.forget_final_drops();
         Ok(true)
     }
 
@@ -654,11 +714,53 @@ impl LightWallet {
         }
         state.hash = block.hash.clone();
         let ledger = &state.ledger;
-        // A payment leaves the list once it is mined or expires.
-        self.pending.retain(|p| {
-            p.expiry > ledger.height && !p.nullifiers.iter().any(|nf| ledger.spent.contains(nf))
-        });
+        // A payment leaves the list once it is mined or expires, on this
+        // branch: the block that took it out is noted, to hold it again if
+        // that block is undone.
+        let (left, kept): (Vec<Pending>, Vec<Pending>) =
+            std::mem::take(&mut self.pending).into_iter().partition(|p| {
+                p.expiry <= ledger.height || p.nullifiers.iter().any(|nf| ledger.spent.contains(nf))
+            });
+        self.pending = kept;
+        self.dropped
+            .extend(left.into_iter().map(|p| (ledger.height, p)));
         Ok(())
+    }
+
+    /// Hold again the payments that the blocks above the current state took
+    /// off the list: the chain no longer has those blocks, so each payment
+    /// is pending again until this branch mines it or passes its expiry.
+    fn restore_dropped(&mut self) {
+        let height = self.height();
+        let (back, kept): (Vec<(u32, Pending)>, Vec<(u32, Pending)>) =
+            std::mem::take(&mut self.dropped)
+                .into_iter()
+                .partition(|(at, _)| *at > height);
+        self.dropped = kept;
+        let mut restored: Vec<Pending> = back
+            .into_iter()
+            .map(|(_, p)| p)
+            .filter(|p| !self.pending.iter().any(|held| held.txid == p.txid))
+            .collect();
+        // They were handed to the network before the ones still listed.
+        restored.append(&mut self.pending);
+        self.pending = restored;
+    }
+
+    /// The dropped payments of blocks that are no longer undone: at or below
+    /// the settled copy, which a branch change goes back to, and below the
+    /// signed checkpoint if there is one (a page that contradicts it starts
+    /// the wallet over).
+    fn forget_final_drops(&mut self) {
+        let Some(settled) = self.settled.as_ref().map(|s| s.ledger.height) else {
+            return;
+        };
+        let floor = if self.verified > 0 {
+            settled.min(self.verified)
+        } else {
+            settled
+        };
+        self.dropped.retain(|(at, _)| *at > floor);
     }
 
     fn reserved(&self) -> BTreeSet<Digest> {
@@ -1780,10 +1882,13 @@ mod tests {
         assert!(empty.plan_merge(std::slice::from_ref(&nobody), MAX_INPUTS).unwrap().is_none());
     }
 
-    /// AUDIT ZQ-04 (not part of the product): a chain where the exchange's
-    /// withdrawal P1 is mined on branch 0, and branch 1 (same parent,
-    /// longer) does not carry it. Returns the chain pieces and both wallets.
-    fn audit_zq04_setup(
+    /// A chain where the exchange's withdrawal P1 is mined on branch 0, and
+    /// branch 1 (the same parent, one block longer) does not carry it; the
+    /// exchange's wallet read branch 0 and then branch 1. With
+    /// `deposit_on_fork`, branch 1 brings the exchange a note larger than any
+    /// it had. Returns branch 1, alice, the exchange, the customer, the
+    /// exchange's wallet and P1.
+    fn reorganised_withdrawal(
         deposit_on_fork: bool,
     ) -> (Chain, Account, Account, Account, LightWallet, Transaction) {
         let alice = Account::from_seed(&[41; 32], NET, 0).unwrap();
@@ -1819,7 +1924,6 @@ mod tests {
         let mut fork = fork_point;
         let mut transfers = Vec::new();
         if deposit_on_fork {
-            // A customer deposit larger than any note the exchange had.
             let deposit = alices
                 .plan(&alice, hot.address(), 50 * ATOMS, b"")
                 .unwrap()
@@ -1837,7 +1941,10 @@ mod tests {
         (fork, alice, hot, customer, hots, p1)
     }
 
-    /// What `withdrawal_status` in src/quantic/stark_wallet/rpc.rs answers.
+    /// What `withdrawal_status` in src/quantic/stark_wallet/rpc.rs answered
+    /// before the bug bounty fixes (26/12/2026): `expired` as soon as the
+    /// wallet neither showed a payment mined nor held it. The audit of the
+    /// regrouped page, which is not fixed, still reads statuses with it.
     fn audit_rpc_status(wallet: &LightWallet, txid: [u8; 32]) -> &'static str {
         let mined = wallet.history().iter().any(|m| m.txid == txid && m.spent > 0);
         let pending = wallet.pendings().iter().any(|p| p.txid == txid);
@@ -1848,52 +1955,60 @@ mod tests {
         }
     }
 
+    /// Bug bounty ZQ-04A (26/12/2026): after a branch change that undid the
+    /// block with the withdrawal, the wallet forgot it while it was still
+    /// valid on the new branch; the RPC called it `expired`, the exchange paid
+    /// the order again with the new, larger note, and both payments were
+    /// mined. Now the rewind holds it again: it stays pending, its notes stay
+    /// out of other payments, and once branch 1 mines it the customer is
+    /// paid once.
     #[test]
-    fn audit_zq04_a_reorganised_payment_is_forgotten_while_still_valid() {
-        let (mut fork, alice, hot, customer, mut hots, p1) = audit_zq04_setup(true);
-        // After the reorganisation the wallet neither holds P1 nor shows it.
-        assert!(hots.pendings().is_empty());
+    fn a_reorganised_payment_stays_held_while_it_is_still_valid() {
+        let (mut fork, alice, hot, customer, mut hots, p1) = reorganised_withdrawal(true);
+        let held: Vec<[u8; 32]> = hots.pendings().iter().map(|p| p.txid).collect();
+        assert_eq!(held, vec![p1.txid()], "held again after the reorganisation");
         assert!(!hots.history().iter().any(|m| m.txid == p1.txid()));
-        assert_eq!(hots.balance().reserved_atoms, 0);
-        assert_eq!(audit_rpc_status(&hots, p1.txid()), "expired");
-        // ...yet P1 is still a valid payment on branch 1 (anchor in window).
+        assert!(hots.balance().reserved_atoms > 0);
         fork.ledger.check_transfer(&p1).expect("P1 still valid on branch 1");
+        // Saved and read back, the state still holds it.
+        let mut hots = LightWallet::decode(&hots.encode().unwrap()).unwrap();
+        assert_eq!(hots.pendings().len(), 1);
 
-        // The exchange follows the guide ("expired": new request_id).
-        let p2 = hots
-            .plan(&hot, customer.address(), 5 * ATOMS, b"withdrawal 1, again")
+        // Another payment cannot take P1's notes.
+        let used: BTreeSet<Digest> = p1.statement.nullifiers.iter().copied().collect();
+        let other = hots
+            .plan(&hot, alice.address(), 5 * ATOMS, b"another order")
             .unwrap()
             .prove(&hot)
             .unwrap();
-        let used: BTreeSet<Digest> = p1.statement.nullifiers.iter().copied().collect();
-        let disjoint = p2.statement.nullifiers.iter().all(|nf| !used.contains(nf));
-        eprintln!("AUDIT ZQ-04: P2 disjoint from P1 = {disjoint}");
-        assert!(disjoint, "P2 spends the new larger deposit, not P1's notes");
-        hots.reserve(&p2).unwrap();
-        fork.ledger.check_transfer(&p2).unwrap();
-        // Anyone holding P1's bytes broadcasts it again: both are mined.
-        fork.mine(&alice, vec![p1.clone(), p2.clone()], 1);
+        assert!(other.statement.nullifiers.iter().all(|nf| !used.contains(nf)));
+        assert!(hots.reserve(&p1).is_err(), "P1 already holds its notes");
+
+        // P1 broadcast again and mined on branch 1: it leaves the list once.
+        fork.mine(&alice, vec![p1.clone()], 1);
+        fork.sync(&mut hots, &hot);
+        assert!(hots.pendings().is_empty());
+        assert!(hots.history().iter().any(|m| m.txid == p1.txid() && m.spent > 0));
         let mut customers = LightWallet::new(NET, 1).unwrap();
         fork.sync(&mut customers, &customer);
-        let got = customers.balance().spendable_atoms;
-        eprintln!("AUDIT ZQ-04: customer received {} atoms for one 5 ZKA order", got);
-        assert_eq!(got, 10 * ATOMS, "one order, paid twice");
-        let _ = hot;
+        assert_eq!(customers.balance().spendable_atoms, 5 * ATOMS, "one order, paid once");
     }
 
+    /// The control of ZQ-04A, kept: when the retry spends the same note as
+    /// the first payment (here because the network refused P1 and it was
+    /// released by hand), consensus mines one of them only.
     #[test]
-    fn audit_zq04_control_without_a_new_note_the_retry_conflicts() {
-        let (mut fork, alice, hot, customer, hots, p1) = audit_zq04_setup(false);
-        assert_eq!(audit_rpc_status(&hots, p1.txid()), "expired");
+    fn a_retry_that_reuses_the_first_payments_note_conflicts_with_it() {
+        let (mut fork, alice, hot, customer, mut hots, p1) = reorganised_withdrawal(false);
+        assert_eq!(hots.pendings().len(), 1, "held again after the reorganisation");
+        assert!(hots.release_txid(&p1.txid()));
         let p2 = hots
             .plan(&hot, customer.address(), 5 * ATOMS, b"withdrawal 1, again")
             .unwrap()
             .prove(&hot)
             .unwrap();
         let used: BTreeSet<Digest> = p1.statement.nullifiers.iter().copied().collect();
-        let overlap = p2.statement.nullifiers.iter().any(|nf| used.contains(nf));
-        eprintln!("AUDIT ZQ-04 control: P2 shares a note with P1 = {overlap}");
-        assert!(overlap, "same notes picked again");
+        assert!(p2.statement.nullifiers.iter().any(|nf| used.contains(nf)), "the same note again");
         fork.mine(&alice, vec![p1.clone()], 1);
         assert!(fork.ledger.check_transfer(&p2).is_err(), "consensus refuses the second");
     }
@@ -2019,14 +2134,15 @@ mod tests {
         assert_eq!(shops.balance().spendable_atoms, 0);
     }
 
-    /// AUDIT triage #24: a branch that is not authentic (no proof of work is
-    /// checked, so it costs nothing to make 40 blocks of it) runs past a held
-    /// payment's expiry; the wallet drops the payment. The signed checkpoint
-    /// then catches the branch and the wallet reads the real chain again,
-    /// where the payment is still valid, but it no longer holds it: the same
-    /// list `rewind` never restores as in ZQ-04A, by another trigger.
+    /// Bug bounty #24 (26/12/2026): a branch that is not authentic (no proof
+    /// of work is checked, so 40 blocks of it cost nothing) ran past a held
+    /// payment's expiry and the wallet dropped the payment for good: the
+    /// signed checkpoint then caught the branch and the wallet read the real
+    /// chain again, where the payment was still valid, without holding it.
+    /// The branch leaves the chain above the checkpoint the wallet confirmed,
+    /// so the wallet follows it; undoing it holds the payment again.
     #[test]
-    fn audit_24_a_fake_branch_expires_a_held_payment_for_good() {
+    fn a_fake_branch_past_the_expiry_does_not_free_a_held_payment_for_good() {
         let alice = Account::from_seed(&[71; 32], NET, 0).unwrap();
         let shop = Account::from_seed(&[72; 32], NET, 0).unwrap();
         let mut chain = Chain::new();
@@ -2034,12 +2150,13 @@ mod tests {
             chain.mine(&alice, vec![], 0);
         }
         let fork_point = chain.clone();
+        let at4 = chain.blocks[3].hash.clone();
         chain.mine(&alice, vec![], 0);
         let h = chain.ledger.height;
         let real = chain.blocks[h as usize - 1].hash.clone();
         let mut alices = LightWallet::new(NET, 1).unwrap();
         chain.sync(&mut alices, &alice);
-        assert!(alices.confirm_checkpoint(h, &real).unwrap());
+        assert!(alices.confirm_checkpoint(4, &at4).unwrap());
         let p = alices
             .plan(&alice, shop.address(), 7 * ATOMS, b"order 9")
             .unwrap()
@@ -2062,23 +2179,109 @@ mod tests {
         }
         alices.add_page(&alice, &fake.page(alices.next())).unwrap();
         fake.sync(&mut alices, &alice);
-        let dropped = alices.pendings().is_empty();
+        assert!(alices.pendings().is_empty(), "past its expiry on the fake branch");
         // Caught by the signed checkpoint, then the real chain again.
-        let caught = alices.confirm_checkpoint(h, &real).is_err();
+        assert!(alices.confirm_checkpoint(h, &real).is_err());
         chain.sync(&mut alices, &alice);
-        let valid = chain.ledger.check_transfer(&p).is_ok();
-        eprintln!(
-            "AUDIT #24: dropped on the fake branch = {dropped}; branch caught = {caught}; back on the real chain at {}: reserved {} atoms (control {}), status {}, payment still valid = {valid}",
-            alices.height(),
-            alices.balance().reserved_atoms,
-            control.balance().reserved_atoms,
-            audit_rpc_status(&alices, p.txid()),
-        );
-        assert!(dropped && caught && valid);
+        assert!(chain.ledger.check_transfer(&p).is_ok(), "still valid on the real chain");
         assert_eq!(alices.height(), chain.ledger.height);
-        assert_eq!(alices.balance().reserved_atoms, 0);
         assert_eq!(control.balance().reserved_atoms, held);
-        assert_eq!(audit_rpc_status(&alices, p.txid()), "expired");
+        assert_eq!(alices.balance().reserved_atoms, held, "held again");
+        assert_eq!(alices.pendings().iter().map(|q| q.txid).collect::<Vec<_>>(), vec![p.txid()]);
+        // Mined on the real chain, it leaves the list as any payment does.
+        chain.mine(&alice, vec![p.clone()], 0);
+        chain.sync(&mut alices, &alice);
+        assert!(alices.pendings().is_empty());
+    }
+
+    /// What a block dropped is forgotten once that block can no longer be
+    /// undone: under the settled copy and the signed checkpoint.
+    #[test]
+    fn the_payments_dropped_by_final_blocks_are_forgotten() {
+        let alice = Account::from_seed(&[73; 32], NET, 0).unwrap();
+        let shop = Account::from_seed(&[74; 32], NET, 0).unwrap();
+        let mut chain = Chain::new();
+        for _ in 0..3 {
+            chain.mine(&alice, vec![], 0);
+        }
+        let mut alices = LightWallet::new(NET, 1).unwrap();
+        chain.sync(&mut alices, &alice);
+        assert!(alices.confirm_checkpoint(3, &chain.blocks[2].hash).unwrap());
+        let p = alices
+            .plan(&alice, shop.address(), ATOMS, b"")
+            .unwrap()
+            .prove(&alice)
+            .unwrap();
+        alices.reserve(&p).unwrap();
+        chain.mine(&alice, vec![p], 0);
+        chain.sync(&mut alices, &alice);
+        assert_eq!(alices.dropped.len(), 1, "kept while block 4 can be undone");
+        while chain.ledger.height < 4 + SETTLE_DEPTH + SETTLE_STEP {
+            chain.mine(&alice, vec![], 0);
+        }
+        chain.sync(&mut alices, &alice);
+        assert!(alices.settled.as_ref().unwrap().ledger.height >= 4);
+        assert_eq!(alices.dropped.len(), 1, "the checkpoint is still at block 3");
+        let h = chain.ledger.height;
+        assert!(alices.confirm_checkpoint(h, &chain.blocks[h as usize - 1].hash).unwrap());
+        assert!(alices.dropped.is_empty());
+    }
+
+    /// A state saved before the fixes (format 4) is read: the same wallet,
+    /// with no payment dropped by a block on record.
+    #[test]
+    fn a_state_of_format_4_is_still_read() {
+        let alice = Account::from_seed(&[75; 32], NET, 0).unwrap();
+        let mut chain = Chain::new();
+        for _ in 0..3 {
+            chain.mine(&alice, vec![], 0);
+        }
+        let mut wallet = LightWallet::new(NET, 1).unwrap();
+        chain.sync(&mut wallet, &alice);
+        let p = wallet
+            .plan(&alice, alice.address(), ATOMS, b"")
+            .unwrap()
+            .prove(&alice)
+            .unwrap();
+        wallet.reserve(&p).unwrap();
+        // What 5.5.1 wrote: the format byte and the fields it had.
+        #[derive(Serialize)]
+        struct Written<'a> {
+            network: u8,
+            birth: u32,
+            tip: u32,
+            current: &'a State,
+            settled: &'a Option<State>,
+            recent: &'a Option<State>,
+            pending: &'a Vec<Pending>,
+            verified: u32,
+            addresses: u32,
+        }
+        let mut old = vec![4u8];
+        old.extend(
+            postcard::to_allocvec(&Written {
+                network: wallet.network,
+                birth: wallet.birth,
+                tip: wallet.tip,
+                current: &wallet.current,
+                settled: &wallet.settled,
+                recent: &wallet.recent,
+                pending: &wallet.pending,
+                verified: wallet.verified,
+                addresses: wallet.addresses,
+            })
+            .unwrap(),
+        );
+        let read = LightWallet::decode(&old).unwrap();
+        assert_eq!(read.balance(), wallet.balance());
+        assert_eq!(read.pendings().len(), 1);
+        assert!(read.dropped.is_empty());
+        assert_eq!(read.encode().unwrap()[0], STATE_FORMAT);
+        // Other bytes, or a format byte this version does not know, are refused.
+        assert!(LightWallet::decode(&old[..old.len() - 1]).is_err());
+        let mut other = old.clone();
+        other[0] = 9;
+        assert!(LightWallet::decode(&other).is_err());
     }
 
     /// AUDIT triage #19: `plan_merge` takes the smallest notes first and
