@@ -1875,6 +1875,447 @@ mod revision_final {
         history.unwrap();
     }
 
+    /// AUDITORIA ZQ-05. Same start as R4 (a node that held a heavier branch
+    /// and was forced by the checkpoint onto the signed one). The old tip is
+    /// sent again with only the header fields changed that the known-block
+    /// path trusts (`prev_hash` pointing at our canonical block 6, so the
+    /// branch it builds starts above the checkpoint) and a nullifier list of
+    /// the sender's choosing. Nothing recomputes the hash or compares with the
+    /// stored copy.
+    #[test]
+    fn aud_zq05_forged_resend_of_a_known_heavier_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let alice = Account::from_seed(&[76; 32], 3, 0).unwrap().address();
+        let mallory = Account::from_seed(&[77; 32], 3, 0).unwrap().address();
+        let common = chain(&db, 2, &alice);
+        let mut theirs = vec![common[1].clone()];
+        for k in 1..=5u64 {
+            let parent = theirs.last().unwrap().clone();
+            let block = mine(&db, P, &parent, &mallory, vec![], T0 + 240 + 120 * k).unwrap();
+            apply_block(&db, CHAIN, &block).unwrap();
+            theirs.push(block);
+        }
+        let mut ours = vec![common[1].clone()];
+        for k in 1..=3u64 {
+            let parent = ours.last().unwrap().clone();
+            let block = mine(&db, P, &parent, &alice, vec![], T0 + 241 + 120 * k).unwrap();
+            let side = apply_block(&db, CHAIN, &block);
+            assert!(matches!(side, Err(ChainError::SideBranchNotHeavier { .. })), "{side:?}");
+            ours.push(block);
+        }
+        checkpoint_at(&db, &ours[2]);
+        let six = mine(&db, P, &ours[3], &alice, vec![], T0 + 241 + 120 * 4).unwrap();
+        apply_block(&db, CHAIN, &six).unwrap();
+        assert_eq!(db.get_last_block_hash().unwrap(), six.header.hash);
+        validate_mainnet_checkpoint_history(&db, CHAIN).unwrap();
+        let seven = theirs.last().unwrap().clone();
+        assert_eq!(seven.header.block_height, 7);
+        // The honest resend is refused, as R4 checks.
+        assert!(matches!(
+            apply_block(&db, CHAIN, &seven),
+            Err(ChainError::ForkBelowCheckpoint { .. })
+        ));
+
+        // The forged resend: same `hash`, another parent, a made-up nullifier.
+        let fake = "ab".repeat(32);
+        let mut forged = seven.clone();
+        forged.header.prev_hash = six.header.hash.clone();
+        forged.private_nullifiers = vec![fake.clone()];
+        forged.quantic_transactions.clear();
+        let result = apply_block(&db, CHAIN, &forged);
+        let tip = db.get_last_block_hash().unwrap();
+        let history = validate_mainnet_checkpoint_history(&db, CHAIN);
+        println!(
+            "AUD-ZQ05 forged resend: {:?}; tip {} (h {}); fake nullifier spent: {}; history {:?}",
+            result.as_ref().map(|h| h.height),
+            &tip[..16],
+            db.get_chain_height().unwrap(),
+            db.is_nullifier_spent(&fake).unwrap(),
+            history
+        );
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(tip, seven.header.hash);
+        assert!(db.is_nullifier_spent(&fake).unwrap());
+        history.unwrap();
+        // The stored body of the tip still has Mallory's block 6 as parent,
+        // which is not canonical: the index is a chimera.
+        let stored = db.get_block(&seven.header.hash).unwrap().unwrap();
+        assert_eq!(stored.header.prev_hash, theirs[4].header.hash);
+        assert_eq!(
+            db.get_canonical_block_hash_at_height(6).unwrap().unwrap(),
+            six.header.hash
+        );
+
+        // Mallory's next real block, on her branch, is taken as the tip and
+        // passes the checkpoint check (the walk stops at the forged index).
+        let eight = mine(&db, P, &seven, &mallory, vec![], T0 + 240 + 120 * 6).unwrap();
+        let applied = apply_block(&db, CHAIN, &eight);
+        println!("AUD-ZQ05 Mallory's block 8: {:?}", applied.as_ref().map(|h| h.height));
+        applied.unwrap();
+        assert_eq!(db.get_last_block_hash().unwrap(), eight.header.hash);
+        validate_mainnet_checkpoint_history(&db, CHAIN).unwrap();
+        // While a node that never had Mallory's branch takes our block 7.
+        let seven_ours = mine(&db, P, &six, &alice, vec![], T0 + 241 + 120 * 5).unwrap();
+        let ours_seven = apply_block(&db, CHAIN, &seven_ours);
+        println!("AUD-ZQ05 our honest block 7 on the victim: {ours_seven:?}");
+    }
+
+    /// AUDITORIA ZQ-06c. Only the latest accepted checkpoint is active: one
+    /// above the tip (a node catching up) leaves the checkpoint this node held
+    /// canonical without effect, and R1's heavier branch below it, refused
+    /// with the checkpoint at 5, now reorganizes the node.
+    #[test]
+    fn aud_zq06c_a_checkpoint_above_the_tip_lifts_the_canonical_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let alice = Account::from_seed(&[71; 32], 3, 0).unwrap().address();
+        let mallory = Account::from_seed(&[72; 32], 3, 0).unwrap().address();
+        let a = chain(&db, 8, &alice);
+        checkpoint_at(&db, &a[4]);
+        let key = ed25519_dalek::SigningKey::from_bytes(&[9; 32]);
+        let future = SignedCheckpoint::sign(&key, CHAIN, 50, &"c".repeat(64));
+        accept_signed_checkpoint(&db, CHAIN, &future, &AuthorityKeys::ed25519_only(key.verifying_key()))
+            .unwrap();
+        let harder = super::super::difficulty::to_compact(
+            &super::super::difficulty::target_for_bits(14),
+        );
+        let mut b3 = template(&db, P, &a[1], &mallory, vec![], a[1].header.timestamp + 1).unwrap();
+        super::super::solve_pow(CHAIN, &mut b3, harder).unwrap();
+        let applied = apply_block_with_expected_difficulty(&db, CHAIN, &b3, harder);
+        println!(
+            "AUD-ZQ06c heavier branch below the old checkpoint: {:?}, tip height {}",
+            applied.as_ref().map(|h| h.height),
+            db.get_chain_height().unwrap()
+        );
+        assert!(applied.is_ok(), "{applied:?}");
+        assert_eq!(db.get_last_block_hash().unwrap(), b3.header.hash);
+    }
+
+    /// AUDITORIA 4. `header.validator` is outside the hash, the Merkle root
+    /// and the PoW input, and no Quantic rule bounds it: anyone holding a
+    /// valid block (its miner, or a relay) can attach megabytes to it without
+    /// changing its hash. The node stores it, also in the header it parses on
+    /// every tip read.
+    #[test]
+    fn aud_header_validator_is_unbounded_and_outside_the_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let alice = Account::from_seed(&[81; 32], 3, 0).unwrap().address();
+        let a = chain(&db, 2, &alice);
+        let mut b3 = mine(&db, P, &a[1], &alice, vec![], T0 + 360).unwrap();
+        let hash = b3.header.hash.clone();
+        b3.header.validator = PublicKey(vec![0u8; 24 * 1024 * 1024]);
+        assert_eq!(b3.compute_hash(), hash);
+        let wire = serde_json::to_vec(&b3).unwrap();
+        let limit = 2 * MAX_BLOCK_BYTES + 1024 * 1024;
+        println!("AUD-4 wire bytes {} (limit {limit})", wire.len());
+        assert!(wire.len() <= limit);
+        let block: Block = serde_json::from_slice(&wire).unwrap();
+        apply_block(&db, CHAIN, &block).unwrap();
+        assert_eq!(db.get_last_block_hash().unwrap(), hash);
+        let started = std::time::Instant::now();
+        let header = db.get_block_header(&hash).unwrap().unwrap();
+        let header_read = started.elapsed();
+        let started = std::time::Instant::now();
+        let target = super::super::compact_target_for_tip(&db, CHAIN).unwrap();
+        let tip_target = started.elapsed();
+        println!(
+            "AUD-4 stored validator {} bytes; one header read {:?}; next-block target {:?} (bits {target:x})",
+            header.validator.0.len(),
+            header_read,
+            tip_target
+        );
+        assert_eq!(header.validator.0.len(), 24 * 1024 * 1024);
+    }
+
+    /// AUDITORIA #20, control: with honest blocks, branch A spends note N, branch
+    /// B spends N again, and the node reorganizes B then A. The index always
+    /// holds N exactly once, owned by the canonical branch, and spending N
+    /// again on top of either tip is refused.
+    #[test]
+    fn aud_20_honest_reorg_both_ways_keeps_one_spend() {
+        use protocol::{
+            ledger::{conventional_fee, proof_version_for},
+            model::Input,
+            transaction::{transfer, Payment},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let alice = Account::from_seed(&[91; 32], 3, 0).unwrap();
+        let bob = Account::from_seed(&[92; 32], 3, 0).unwrap().address();
+        let carol = Account::from_seed(&[93; 32], 3, 0).unwrap().address();
+        let genesis = mine(&db, P, &P.genesis_parent(), &alice.address(), vec![], T0).unwrap();
+        apply_block(&db, CHAIN, &genesis).unwrap();
+        let pay = |to: &Address| -> Transaction {
+            let ledger = full_ledger(&db, P, &genesis).unwrap();
+            let cb = decode(&genesis).unwrap().remove(0);
+            let commitment = cb.statement.commitments[0];
+            let (note, _) = alice.receive(commitment, &cb.envelopes[0]).unwrap();
+            let position = (0..ledger.tree.len() as u32)
+                .find(|&i| ledger.tree.commitment(i) == Some(commitment))
+                .unwrap();
+            let (fee, value) = (conventional_fee(1, 2), note.value);
+            transfer(
+                &alice,
+                ledger.tree.root(),
+                vec![Input { key: alice.spend.clone(), note, path: ledger.tree.path(position).unwrap() }],
+                vec![Payment::new(to.clone(), 1_000), Payment::new(alice.address(), value - 1_000 - fee)],
+                fee,
+                proof_version_for(3, 2),
+            )
+            .unwrap()
+        };
+        let to_bob = pay(&bob);
+        let to_carol = pay(&carol);
+        // A payment carries two nullifiers (the second input is padding);
+        // N is the one both payments of the note share.
+        let other = nullifiers(std::slice::from_ref(&to_carol));
+        let shared: Vec<String> = nullifiers(std::slice::from_ref(&to_bob))
+            .into_iter()
+            .filter(|nf| other.contains(nf))
+            .collect();
+        assert_eq!(shared.len(), 1, "same note, same nullifier");
+        let n = shared[0].clone();
+        let by_index = |db: &RocksDbStorage| -> usize {
+            let height = db.get_chain_height().unwrap();
+            (1..=height)
+                .filter(|h| {
+                    let hash = db.get_canonical_block_hash_at_height(*h).unwrap().unwrap();
+                    db.get_block(&hash).unwrap().unwrap().private_nullifiers.contains(&n)
+                })
+                .count()
+        };
+
+        // A: block 2 pays Bob.
+        let a2 = mine(&db, P, &genesis, &alice.address(), vec![to_bob.clone()], T0 + 120).unwrap();
+        apply_block(&db, CHAIN, &a2).unwrap();
+        assert_eq!(db.spent_nullifier_height(&n).unwrap(), Some(2));
+        // B: block 2 pays Carol with the same note; a tie, then B is heavier.
+        let b2 = mine(&db, P, &genesis, &alice.address(), vec![to_carol.clone()], T0 + 121).unwrap();
+        assert!(matches!(apply_block(&db, CHAIN, &b2), Err(ChainError::SideBranchNotHeavier { .. })));
+        let b3 = mine(&db, P, &b2, &alice.address(), vec![], T0 + 240).unwrap();
+        apply_block(&db, CHAIN, &b3).unwrap();
+        assert_eq!(db.get_last_block_hash().unwrap(), b3.header.hash);
+        assert_eq!(db.spent_nullifier_height(&n).unwrap(), Some(2));
+        assert_eq!(db.get_canonical_block_hash_at_height(2).unwrap().unwrap(), b2.header.hash);
+        assert_eq!(by_index(&db), 1);
+        let again_b = mine(&db, P, &b3, &alice.address(), vec![to_bob.clone()], T0 + 360);
+        assert!(again_b.is_err(), "B's tip takes N again: {:?}", again_b.map(|b| b.header.hash));
+        // Back to A, heavier again.
+        let a3 = mine(&db, P, &a2, &alice.address(), vec![], T0 + 241).unwrap();
+        assert!(matches!(apply_block(&db, CHAIN, &a3), Err(ChainError::SideBranchNotHeavier { .. })));
+        let a4 = mine(&db, P, &a3, &alice.address(), vec![], T0 + 360).unwrap();
+        apply_block(&db, CHAIN, &a4).unwrap();
+        assert_eq!(db.get_last_block_hash().unwrap(), a4.header.hash);
+        assert_eq!(db.spent_nullifier_height(&n).unwrap(), Some(2));
+        assert_eq!(db.get_canonical_block_hash_at_height(2).unwrap().unwrap(), a2.header.hash);
+        assert_eq!(by_index(&db), 1);
+        let again_a = mine(&db, P, &a4, &alice.address(), vec![to_carol.clone()], T0 + 480);
+        assert!(again_a.is_err(), "A's tip takes N again: {:?}", again_a.map(|b| b.header.hash));
+        // An honest resend of B's tip changes nothing.
+        let resend = apply_block(&db, CHAIN, &b3);
+        println!("AUD-20 honest: index N at {:?}; resend of B's tip {resend:?}", db.spent_nullifier_height(&n).unwrap());
+        assert_eq!(db.get_last_block_hash().unwrap(), a4.header.hash);
+    }
+
+    /// AUDITORIA #20 on top of ZQ-05: Mallory spends her note N in block 3 of
+    /// her branch, the checkpoint moves the node to the honest branch, and the
+    /// tip of her branch is sent again with only `prev_hash` changed. On the
+    /// grafted tip a second spend of N is mined and accepted: the branch the
+    /// node now follows spends N twice.
+    #[test]
+    fn aud_20_forged_resend_lets_a_note_be_spent_twice() {
+        use protocol::{
+            ledger::{conventional_fee, proof_version_for},
+            model::Input,
+            transaction::{transfer, Payment},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let alice = Account::from_seed(&[76; 32], 3, 0).unwrap().address();
+        let mallory = Account::from_seed(&[77; 32], 3, 0).unwrap();
+        let mallory2 = Account::from_seed(&[78; 32], 3, 0).unwrap().address();
+        let common = chain(&db, 2, &mallory.address());
+        let pay = |to: &Address| -> Transaction {
+            let ledger = full_ledger(&db, P, &common[1]).unwrap();
+            let cb = decode(&common[0]).unwrap().remove(0);
+            let commitment = cb.statement.commitments[0];
+            let (note, _) = mallory.receive(commitment, &cb.envelopes[0]).unwrap();
+            let position = (0..ledger.tree.len() as u32)
+                .find(|&i| ledger.tree.commitment(i) == Some(commitment))
+                .unwrap();
+            let (fee, value) = (conventional_fee(1, 2), note.value);
+            transfer(
+                &mallory,
+                ledger.tree.root(),
+                vec![Input { key: mallory.spend.clone(), note, path: ledger.tree.path(position).unwrap() }],
+                vec![Payment::new(to.clone(), 1_000), Payment::new(mallory.address(), value - 1_000 - fee)],
+                fee,
+                proof_version_for(3, 3),
+            )
+            .unwrap()
+        };
+        let first = pay(&alice);
+        let second = pay(&mallory2);
+        let other = nullifiers(std::slice::from_ref(&second));
+        let shared: Vec<String> = nullifiers(std::slice::from_ref(&first))
+            .into_iter()
+            .filter(|nf| other.contains(nf))
+            .collect();
+        assert_eq!(shared.len(), 1, "same note, same nullifier");
+        let n = shared[0].clone();
+
+        // Mallory's branch, blocks 3 to 7; block 3 spends N.
+        let mut theirs = vec![common[1].clone()];
+        for k in 1..=5u64 {
+            let parent = theirs.last().unwrap().clone();
+            let txs = if k == 1 { vec![first.clone()] } else { vec![] };
+            let block = mine(&db, P, &parent, &mallory.address(), txs, T0 + 240 + 120 * k).unwrap();
+            apply_block(&db, CHAIN, &block).unwrap();
+            theirs.push(block);
+        }
+        let seven = theirs.last().unwrap().clone();
+        assert_eq!(db.spent_nullifier_height(&n).unwrap(), Some(3));
+        // Control 1: on her own branch the second spend is refused.
+        let refused = mine(&db, P, &seven, &mallory.address(), vec![second.clone()], T0 + 240 + 120 * 6);
+        assert!(refused.is_err(), "second spend on her branch: {:?}", refused.map(|b| b.header.hash));
+
+        // The honest branch, the checkpoint at its block 4, and its block 6.
+        let mut ours = vec![common[1].clone()];
+        for k in 1..=3u64 {
+            let parent = ours.last().unwrap().clone();
+            let block = mine(&db, P, &parent, &alice, vec![], T0 + 241 + 120 * k).unwrap();
+            assert!(matches!(apply_block(&db, CHAIN, &block), Err(ChainError::SideBranchNotHeavier { .. })));
+            ours.push(block);
+        }
+        checkpoint_at(&db, &ours[2]);
+        let six = mine(&db, P, &ours[3], &alice, vec![], T0 + 241 + 120 * 4).unwrap();
+        apply_block(&db, CHAIN, &six).unwrap();
+        assert_eq!(db.get_last_block_hash().unwrap(), six.header.hash);
+        assert_eq!(db.spent_nullifier_height(&n).unwrap(), None, "the honest chain never spent N");
+        // Control 2: the honest resend of her tip is refused (R4).
+        assert!(matches!(apply_block(&db, CHAIN, &seven), Err(ChainError::ForkBelowCheckpoint { .. })));
+
+        // The forged resend: only `prev_hash` changes.
+        let mut forged = seven.clone();
+        forged.header.prev_hash = six.header.hash.clone();
+        let grafted = apply_block(&db, CHAIN, &forged);
+        assert!(grafted.is_ok(), "{grafted:?}");
+        assert_eq!(db.get_last_block_hash().unwrap(), seven.header.hash);
+        // The second spend of N, on the grafted tip.
+        let eight = mine(&db, P, &seven, &mallory.address(), vec![second.clone()], T0 + 240 + 120 * 6);
+        let applied = eight.as_ref().map_err(|e| e.clone()).and_then(|b| {
+            apply_block(&db, CHAIN, b).map_err(|e| e.to_string())
+        });
+        let mut lineage = 0usize;
+        if let Ok(eight) = &eight {
+            let mut cursor = Some(eight.clone());
+            while let Some(block) = cursor {
+                if block.private_nullifiers.contains(&n) {
+                    lineage += 1;
+                }
+                cursor = (block.header.block_height > 1)
+                    .then(|| db.get_block(&block.header.prev_hash).unwrap().unwrap());
+            }
+        }
+        println!(
+            "AUD-20 forged: second spend mined {:?}, applied {:?}; tip h {}; N in index at {:?}; spends of N along the tip's parents {lineage}; history {:?}",
+            eight.as_ref().map(|b| b.header.block_height),
+            applied.as_ref().map(|h| h.height),
+            db.get_chain_height().unwrap(),
+            db.spent_nullifier_height(&n).unwrap(),
+            validate_mainnet_checkpoint_history(&db, CHAIN)
+        );
+        assert!(applied.is_ok());
+        assert_eq!(lineage, 2);
+    }
+
+    /// AUDITORIA #17. The node holds both branches and the checkpoint lands on
+    /// the lighter one it keeps aside. Accepting it moves nothing: there is no
+    /// template on the node's tip (its miners stop) until a block of the
+    /// signed branch is applied again, a new one or a known one sent again.
+    #[test]
+    fn aud_17_a_checkpoint_on_a_stored_side_branch_waits_for_a_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let alice = Account::from_seed(&[86; 32], 3, 0).unwrap().address();
+        let mallory = Account::from_seed(&[87; 32], 3, 0).unwrap().address();
+        let common = chain(&db, 2, &alice);
+        let mut theirs = vec![common[1].clone()];
+        for k in 1..=5u64 {
+            let parent = theirs.last().unwrap().clone();
+            let block = mine(&db, P, &parent, &mallory, vec![], T0 + 240 + 120 * k).unwrap();
+            apply_block(&db, CHAIN, &block).unwrap();
+            theirs.push(block);
+        }
+        let mut ours = vec![common[1].clone()];
+        for k in 1..=3u64 {
+            let parent = ours.last().unwrap().clone();
+            let block = mine(&db, P, &parent, &alice, vec![], T0 + 241 + 120 * k).unwrap();
+            assert!(matches!(apply_block(&db, CHAIN, &block), Err(ChainError::SideBranchNotHeavier { .. })));
+            ours.push(block);
+        }
+        let tip = theirs.last().unwrap().clone();
+        // Control: before the checkpoint the node's tip has a template.
+        assert!(template(&db, P, &tip, &mallory, vec![], T0 + 240 + 120 * 6).is_ok());
+        checkpoint_at(&db, &ours[2]);
+        let paused = template(&db, P, &tip, &mallory, vec![], T0 + 240 + 120 * 6);
+        println!(
+            "AUD-17 after the checkpoint: tip h {} unchanged {}; template {:?}",
+            db.get_chain_height().unwrap(),
+            db.get_last_block_hash().unwrap() == tip.header.hash,
+            paused.as_ref().map(|b| b.header.block_height)
+        );
+        assert!(paused.is_err());
+        assert_eq!(db.get_last_block_hash().unwrap(), tip.header.hash);
+        // A known block of the signed branch sent again moves it.
+        let again = apply_block(&db, CHAIN, &ours[3]);
+        println!("AUD-17 known block 5 of the signed branch again: {:?}", again.as_ref().map(|h| h.height));
+        assert!(again.is_ok(), "{again:?}");
+        assert_eq!(db.get_last_block_hash().unwrap(), ours[3].header.hash);
+        validate_mainnet_checkpoint_history(&db, CHAIN).unwrap();
+    }
+
+    /// AUDITORIA #21. Checkpoints have no lineage rule: a newer one that does
+    /// not descend from the canonical one is accepted, and the next block of
+    /// its branch moves the node off the block it had as final.
+    #[test]
+    fn aud_21_a_newer_checkpoint_off_the_old_ones_branch_reverts_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let alice = Account::from_seed(&[88; 32], 3, 0).unwrap().address();
+        let mallory = Account::from_seed(&[89; 32], 3, 0).unwrap().address();
+        let a = chain(&db, 8, &alice);
+        let mut b = vec![a[1].clone()];
+        for k in 1..=4u64 {
+            let parent = b.last().unwrap().clone();
+            let block = mine(&db, P, &parent, &mallory, vec![], T0 + 241 + 120 * k).unwrap();
+            let side = apply_block(&db, CHAIN, &block);
+            assert!(matches!(side, Err(ChainError::SideBranchNotHeavier { .. })), "{side:?}");
+            b.push(block);
+        }
+        let b7 = mine(&db, P, b.last().unwrap(), &mallory, vec![], T0 + 241 + 120 * 5).unwrap();
+        checkpoint_at(&db, &a[4]);
+        validate_mainnet_checkpoint_history(&db, CHAIN).unwrap();
+        // Control: with A's block 5 final, B's next block is refused.
+        let refused = apply_block(&db, CHAIN, &b7);
+        assert!(refused.is_err(), "{refused:?}");
+        assert_eq!(db.get_last_block_hash().unwrap(), a[7].header.hash);
+        // The same authority signs B's block 6: accepted as the newer one.
+        checkpoint_at(&db, &b[4]);
+        let moved = apply_block(&db, CHAIN, &b7);
+        println!(
+            "AUD-21 refused before {:?}; after the checkpoint on B {:?}; block 5 now {}",
+            refused.as_ref().map(|h| h.height),
+            moved.as_ref().map(|h| h.height),
+            &db.get_canonical_block_hash_at_height(5).unwrap().unwrap()[..16]
+        );
+        assert!(moved.is_ok(), "{moved:?}");
+        assert_eq!(db.get_last_block_hash().unwrap(), b7.header.hash);
+        assert_ne!(db.get_canonical_block_hash_at_height(5).unwrap().unwrap(), a[4].header.hash);
+    }
+
     /// M1. When the tip changes, the mempool drops what the new tip rules
     /// out (a payment whose nullifier a block spent, one whose anchor left
     /// the window, one whose proof version the next block refuses) without

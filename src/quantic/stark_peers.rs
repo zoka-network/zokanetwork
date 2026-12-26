@@ -822,6 +822,34 @@ mod tests {
         assert!(peers.ready_to_mine(100).is_ok());
     }
 
+    /// AUDITORIA "fake tip/height" (ZQ-06B): the tip a peer tells is taken as
+    /// it comes. One outbound peer that claims a height it does not have
+    /// stops the node's miners and its signer while its session lasts, and an
+    /// inbound connection that has not authenticated counts as the network.
+    #[test]
+    fn aud_a_claimed_height_stops_mining_and_signing() {
+        let peers = Peers::new(PeerBook::new(P));
+        peers.book().connected(id(1));
+        peers.book().observe(id(1), 10);
+        // Control: an honest peer at the same tip.
+        assert!(peers.ready_to_mine(10).is_ok());
+        assert!(peers.confirm_tip(10));
+        peers.book().connected(id(2));
+        peers.book().observe(id(2), u64::from(u32::MAX));
+        let stopped = peers.ready_to_mine(10);
+        println!("AUD-fake-tip ready_to_mine {stopped:?}; confirm_tip {}", peers.confirm_tip(10));
+        assert!(stopped.is_err());
+        assert!(!peers.confirm_tip(10));
+        peers.book().disconnected(id(2));
+        assert!(peers.ready_to_mine(10).is_ok());
+        // Alone, a handshake that has not finished is enough to sign.
+        peers.book().disconnected(id(1));
+        assert!(!peers.confirm_tip(10));
+        let handshake = peers.inbound();
+        assert!(peers.confirm_tip(10));
+        drop(handshake);
+    }
+
     #[test]
     fn the_book_survives_a_restart_and_ignores_another_chain() {
         let dir = tempfile::tempdir().unwrap();

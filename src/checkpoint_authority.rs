@@ -2938,4 +2938,147 @@ mod tests {
             assert_eq!(rehearsal.unwrap().genesis, None);
         }
     }
+
+    /// AUDITORIA ZQ-06a: una sola clave de un 2 de 3 llena las parciales con
+    /// alturas futuras y las firmas honestas de las otras dos se descartan al
+    /// llegar, sin juntarse nunca. Un par sin clave no puede hacerlo.
+    #[cfg(feature = "pq-experimental")]
+    #[test]
+    fn aud_zq06a_una_clave_desaloja_las_parciales_honestas() {
+        let authority = two_of_three();
+        // Control: sin la inundación, la segunda firma honesta completa.
+        let (clean, _d0) = storage();
+        assert_eq!(accept_signed_checkpoint(&clean, CHAIN, &cosign(12, 1, 60, 'a'), &authority), Ok(Acceptance::Partial));
+        assert_eq!(accept_signed_checkpoint(&clean, CHAIN, &cosign(13, 2, 60, 'a'), &authority), Ok(Acceptance::Accepted));
+
+        let (storage, _dir) = storage();
+        // Un par sin clave de la autoridad: rechazado.
+        assert_eq!(
+            accept_signed_checkpoint(&storage, CHAIN, &cosign(99, 0, 4_000_000_000, 'f'), &authority),
+            Err(CheckpointError::BadSignature)
+        );
+        // La clave 0 (comprometida) firma 8 alturas futuras con hashes inventados.
+        for k in 0..MAX_PARTIALS as u64 {
+            assert_eq!(
+                accept_signed_checkpoint(&storage, CHAIN, &cosign(11, 0, 4_000_000_000 + k, 'f'), &authority),
+                Ok(Acceptance::Partial)
+            );
+        }
+        // Las dos claves honestas firman el bloque 60 una tras otra.
+        let r1 = accept_signed_checkpoint(&storage, CHAIN, &cosign(12, 1, 60, 'a'), &authority);
+        let r2 = accept_signed_checkpoint(&storage, CHAIN, &cosign(13, 2, 60, 'a'), &authority);
+        println!("AUD-ZQ06a honest partials: {r1:?} {r2:?}");
+        assert_eq!(r1, Ok(Acceptance::Partial));
+        assert_eq!(r2, Ok(Acceptance::Partial));
+        assert_eq!(latest_signed_checkpoint(&storage).unwrap(), None);
+        assert!(partial_checkpoints(&storage).unwrap().iter().all(|p| p.height >= 4_000_000_000));
+        // Seguridad intacta: un mensaje con las dos firmas juntas sí entra,
+        // y las parciales futuras siguen ahí después.
+        let mut both = cosign(12, 1, 61, 'b');
+        assert!(both.merge(&cosign(13, 2, 61, 'b')));
+        assert_eq!(accept_signed_checkpoint(&storage, CHAIN, &both, &authority), Ok(Acceptance::Accepted));
+        assert_eq!(partial_checkpoints(&storage).unwrap().len(), MAX_PARTIALS);
+        // Y siguen desalojando las parciales honestas de más arriba.
+        assert_eq!(accept_signed_checkpoint(&storage, CHAIN, &cosign(12, 1, 62, 'c'), &authority), Ok(Acceptance::Partial));
+        assert_eq!(accept_signed_checkpoint(&storage, CHAIN, &cosign(13, 2, 62, 'c'), &authority), Ok(Acceptance::Partial));
+        assert_eq!(latest_signed_checkpoint(&storage).unwrap().unwrap().height, 61);
+    }
+
+    /// AUDITORIA ZQ-06b: una parcial guardada no se vuelve a verificar al
+    /// fusionarla. Si la autoridad cambia entre que se guardó y que se fusiona
+    /// (un binario nuevo con una rotación por debajo de esa altura), cuenta una
+    /// firma que la autoridad vigente ya no reconoce.
+    #[cfg(feature = "pq-experimental")]
+    #[test]
+    fn aud_zq06b_la_parcial_guardada_no_se_reverifica_al_fusionar() {
+        let old = two_of_three();
+        let keys = |bytes: [u8; 3]| bytes.map(|b| hybrid(b).verifying_key()).to_vec();
+        let rotated = AuthorityKeys::cosigned(
+            Cosigners::new(keys([11, 12, 13]), 2)
+                .unwrap()
+                .rotated_at(50, keys([14, 12, 13]), 2)
+                .unwrap(),
+        );
+        let (storage, _dir) = storage();
+        // Con el binario viejo: la clave 11 (lugar 0) firma el bloque 60.
+        assert_eq!(accept_signed_checkpoint(&storage, CHAIN, &cosign(11, 0, 60, 'a'), &old), Ok(Acceptance::Partial));
+        // Bajo la autoridad nueva esa firma sola no vale.
+        assert_eq!(cosign(11, 0, 60, 'a').verify_cosignatures(&rotated), Err(CheckpointError::BadSignature));
+        // Con el binario nuevo llega una sola firma válida (la 12, lugar 1).
+        let accepted = accept_signed_checkpoint(&storage, CHAIN, &cosign(12, 1, 60, 'a'), &rotated);
+        let latest = latest_signed_checkpoint(&storage).unwrap();
+        let reverify = latest.as_ref().map(|cp| cp.verify(&rotated));
+        println!("AUD-ZQ06b accepted={accepted:?} reverify={reverify:?}");
+        assert_eq!(accepted, Ok(Acceptance::Accepted));
+        assert_eq!(reverify, Some(Err(CheckpointError::BadSignature)));
+    }
+
+    /// AUDITORIA ZQ-06C: una parcial de la mainnet guardada sobre el génesis
+    /// de un ensayo (A) se junta, sin volver a verificarse, con una firma
+    /// sobre otro génesis (B): queda un vigente que bajo B no verifica.
+    #[cfg(feature = "pq-experimental")]
+    #[test]
+    fn aud_zq06c_la_parcial_de_otro_genesis_se_fusiona() {
+        use crate::economics::QUANTIC_PQ_MAINNET_CHAIN_ID as MAINNET;
+        let (a, b) = (hash('a'), hash('b'));
+        let on = |genesis: &str| two_of_three().on_genesis(genesis).unwrap();
+        let part = |byte: u8, signer: u8, genesis: &str| {
+            SignedCheckpoint::cosign_on_genesis(&hybrid(byte), signer, MAINNET, Some(genesis), 40, &hash('c'))
+        };
+        // Control negativo: en una base limpia una firma sobre A no entra
+        // bajo B, y dos sobre B hacen un checkpoint que verifica.
+        let (clean, _d0) = storage();
+        assert_eq!(
+            accept_signed_checkpoint(&clean, MAINNET, &part(11, 0, &a), &on(&b)),
+            Err(CheckpointError::BadSignature)
+        );
+        assert_eq!(accept_signed_checkpoint(&clean, MAINNET, &part(12, 1, &b), &on(&b)), Ok(Acceptance::Partial));
+        assert_eq!(accept_signed_checkpoint(&clean, MAINNET, &part(13, 2, &b), &on(&b)), Ok(Acceptance::Accepted));
+        assert!(latest_signed_checkpoint(&clean).unwrap().unwrap().verify(&on(&b)).is_ok());
+        // El caso: la base guardó una parcial sobre A y el nodo pasa a B.
+        let (storage, _dir) = storage();
+        assert_eq!(accept_signed_checkpoint(&storage, MAINNET, &part(11, 0, &a), &on(&a)), Ok(Acceptance::Partial));
+        let accepted = accept_signed_checkpoint(&storage, MAINNET, &part(12, 1, &b), &on(&b));
+        let latest = latest_signed_checkpoint(&storage).unwrap();
+        let reverify = latest.as_ref().map(|cp| cp.verify(&on(&b)));
+        println!("AUD-ZQ06C accepted={accepted:?} reverify={reverify:?}");
+        assert_eq!(accepted, Ok(Acceptance::Accepted));
+        assert_eq!(reverify, Some(Err(CheckpointError::BadSignature)));
+    }
+
+    /// AUDITORIA #21: nada ata un checkpoint al anterior. Dos quórums de un
+    /// 2 de 3 que comparten la clave 12 hacen checkpoints de dos bloques sin
+    /// relación conocida y el segundo reemplaza al primero; el registro de
+    /// la firma propia guarda solo la altura.
+    #[cfg(feature = "pq-experimental")]
+    #[test]
+    fn aud_21_dos_quorums_con_una_clave_comun_firman_ramas_distintas() {
+        let authority = two_of_three();
+        let (storage, _dir) = storage();
+        assert_eq!(accept_signed_checkpoint(&storage, CHAIN, &cosign(11, 0, 100, 'a'), &authority), Ok(Acceptance::Partial));
+        assert_eq!(accept_signed_checkpoint(&storage, CHAIN, &cosign(12, 1, 100, 'a'), &authority), Ok(Acceptance::Accepted));
+        // Control: la misma altura con otro bloque es un conflicto y una más baja, vieja.
+        let mut same_height = cosign(12, 1, 100, 'b');
+        assert!(same_height.merge(&cosign(13, 2, 100, 'b')));
+        assert!(matches!(
+            accept_signed_checkpoint(&storage, CHAIN, &same_height, &authority),
+            Err(CheckpointError::Conflict { height: 100, .. })
+        ));
+        let mut lower = cosign(12, 1, 99, 'b');
+        assert!(lower.merge(&cosign(13, 2, 99, 'b')));
+        assert!(matches!(
+            accept_signed_checkpoint(&storage, CHAIN, &lower, &authority),
+            Err(CheckpointError::Stale { .. })
+        ));
+        // Una altura más con un bloque de otra rama: la clave 12 firma las dos.
+        let mut other_branch = cosign(12, 1, 101, 'b');
+        assert!(other_branch.merge(&cosign(13, 2, 101, 'b')));
+        let accepted = accept_signed_checkpoint(&storage, CHAIN, &other_branch, &authority);
+        let latest = latest_signed_checkpoint(&storage).unwrap().unwrap();
+        println!("AUD-21 otra rama: {accepted:?}; vigente {} {}", latest.height, &latest.block_hash[..8]);
+        assert_eq!(accepted, Ok(Acceptance::Accepted));
+        assert_eq!((latest.height, latest.block_hash), (101, hash('b')));
+        record_own_cosignature(&storage, 100).unwrap();
+        record_own_cosignature(&storage, 101).unwrap();
+    }
 }
