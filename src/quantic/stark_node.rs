@@ -476,6 +476,12 @@ struct CheckpointRelay {
     pushed: BTreeSet<(u64, String, Vec<u8>)>,
     /// Digest of the peer's partial signatures last taken from it.
     pulled: Option<String>,
+    /// The lowest of those partials left aside because it was too far above
+    /// this node's tip (`checkpoint_authority::MAX_PARTIAL_LEAD`): taken again
+    /// once the tip gets there, though the peer's digest has not changed. A
+    /// node that dials the signers while it catches up adds their signatures
+    /// up once it has.
+    ahead: Option<u64>,
 }
 
 /// Bring the newer of the two latest checkpoints to the side that lacks it.
@@ -546,9 +552,16 @@ async fn exchange_checkpoint(
             }
             relay.pushed.insert(mark);
         }
-        if remote.partials.is_some() && remote.partials != relay.pulled {
+        let reached = match relay.ahead {
+            Some(height) => {
+                let tip = with_state(state, |state| state.storage.get_chain_height().map_err(err)).await?;
+                tip.saturating_add(checkpoint_authority::MAX_PARTIAL_LEAD) >= height
+            }
+            None => false,
+        };
+        if remote.partials.is_some() && (remote.partials != relay.pulled || reached) {
             match client.partial_checkpoints().await {
-                Ok(partials) => take_partials(client, state, partials).await?,
+                Ok(partials) => relay.ahead = take_partials(client, state, partials).await?,
                 Err(reason) if rejected(&reason) => {
                     eprintln!("STARK partial checkpoints from a peer: {reason}")
                 }
@@ -562,16 +575,28 @@ async fn exchange_checkpoint(
 
 /// Keep the peer's partial signatures above this node's checkpoint. Each one
 /// is verified on its way in; one that completes a block is the checkpoint.
+/// Those too far above this node's tip to be kept are left aside without a
+/// word: returns the lowest of them, to take again once the tip gets there.
 async fn take_partials(
     client: &Client,
     state: &NodeState,
     partials: Vec<SignedCheckpoint>,
-) -> Result<(), String> {
-    let outcome = with_state(state, move |state| {
+) -> Result<Option<u64>, String> {
+    let (outcome, ahead) = with_state(state, move |state| {
         let mut floor = state.latest_checkpoint()?.map(|cp| cp.height);
+        let ceiling = state
+            .storage
+            .get_chain_height()
+            .map_err(err)?
+            .saturating_add(checkpoint_authority::MAX_PARTIAL_LEAD);
         let mut outcome = Vec::new();
+        let mut ahead: Option<u64> = None;
         for partial in partials {
             if floor.is_some_and(|height| height >= partial.height) {
+                continue;
+            }
+            if partial.height > ceiling {
+                ahead = Some(ahead.map_or(partial.height, |lowest| lowest.min(partial.height)));
                 continue;
             }
             let accepted = state.accept_checkpoint(&partial);
@@ -580,7 +605,7 @@ async fn take_partials(
             }
             outcome.push((partial.height, partial.block_hash, accepted));
         }
-        Ok(outcome)
+        Ok((outcome, ahead))
     })
     .await?;
     for (height, hash, accepted) in outcome {
@@ -593,7 +618,7 @@ async fn take_partials(
             Err(reason) => eprintln!("STARK partial checkpoint {height} from a peer refused: {reason}"),
         }
     }
-    Ok(())
+    Ok(ahead)
 }
 
 #[derive(Default)]
@@ -1384,7 +1409,8 @@ fn refuse_mainnet_keys_before_genesis(profile: Profile, signer: &CheckpointSigne
 /// corrects the branch (signed by hand) is not signed over again higher up:
 /// signing resumes once the node reorganizes. One key of a k-of-n authority
 /// signs every block `COSIGNED_CONFIRMATIONS` below the tip, the heights all
-/// of them sign, each only once (`checkpoint_authority::record_own_cosignature`);
+/// of them sign, each only once and only on the branch of the block it signed
+/// last (`checkpoint_authority::record_own_cosignature`);
 /// a single key signs every `AUTHORITY_SIGN_INTERVAL` blocks,
 /// `AUTHORITY_CONFIRMATIONS` below the tip. Hold `gate`.
 fn sign_due(
@@ -1428,7 +1454,7 @@ fn sign_due(
         return if keys.is_cosigned() { Ok(None) } else { Err("nothing signed".into()) };
     };
     if keys.is_cosigned() {
-        checkpoint_authority::record_own_cosignature(&state.storage, height).map_err(err)?;
+        checkpoint_authority::record_own_cosignature(&state.storage, height, &hash).map_err(err)?;
     }
     let acceptance = state.accept_checkpoint(&checkpoint)?;
     Ok(Some((checkpoint, acceptance)))
@@ -3742,6 +3768,9 @@ mod tests {
         std::env::remove_var(AUTHORITY_PASSWORD_ENV);
     }
 
+    /// A checkpoint on a block this node lacks pauses its mining until the
+    /// block comes; one on a lighter branch it already holds moves it there
+    /// as it is accepted, and mining goes on (bug bounty #17).
     #[tokio::test]
     async fn a_checkpoint_on_another_branch_pauses_mining_until_the_node_moves_to_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -3758,32 +3787,45 @@ mod tests {
                 stark::mine(&storage, P, &parent, &to, vec![], super::super::now_secs())
             })
         };
-        // A lighter branch from the genesis parent, then a checkpoint on it.
+        let accept = |checkpoint: SignedCheckpoint| {
+            with_state(&state, move |state| state.accept_checkpoint(&checkpoint))
+        };
+        // A lighter branch from the genesis parent, and a checkpoint on it
+        // before the node has its block.
         let side = mine_on(P.genesis_parent(), bob.clone()).await.unwrap().unwrap();
-        let shared = side.clone();
-        assert!(!with_state(&state, move |state| import_mined_locked(state, &shared))
-            .await
-            .unwrap());
         let checkpoint = signer.sign_all(&keys, CHAIN, 1, &side.header.hash).remove(0);
-        let accepted = checkpoint.clone();
-        with_state(&state, move |state| state.accept_checkpoint(&accepted))
-            .await
-            .unwrap();
+        accept(checkpoint.clone()).await.unwrap();
         let paused = mine_once(&state, alice.clone()).await.unwrap_err();
         assert!(paused.contains("mining paused"), "{paused}");
 
-        // The checkpointed branch wins with equal work as soon as it grows.
-        let next = mine_on(side, bob).await.unwrap().unwrap();
-        let shared = next.clone();
+        // The signed block arrives: the node goes there and mines on it.
+        let shared = side.clone();
         assert!(with_state(&state, move |state| import_mined_locked(state, &shared))
             .await
             .unwrap());
+        let signed = checkpoint.clone();
+        assert!(with_state(&state, move |state| state.follows(&signed))
+            .await
+            .unwrap());
+        let (resumed, canonical) = mine_once(&state, alice.clone()).await.unwrap();
+        assert!(canonical);
+        assert_eq!(resumed.header.prev_hash, side.header.hash);
+
+        // A block of a branch it holds aside, then a checkpoint on it: the
+        // node moves as it accepts it, with no block to wait for.
+        let aside = mine_on(side, bob).await.unwrap().unwrap();
+        let shared = aside.clone();
+        assert!(!with_state(&state, move |state| import_mined_locked(state, &shared))
+            .await
+            .unwrap());
+        let checkpoint = signer.sign_all(&keys, CHAIN, 2, &aside.header.hash).remove(0);
+        accept(checkpoint.clone()).await.unwrap();
         assert!(with_state(&state, move |state| state.follows(&checkpoint))
             .await
             .unwrap());
-        let (resumed, canonical) = mine_once(&state, alice).await.unwrap();
+        let (next, canonical) = mine_once(&state, alice).await.unwrap();
         assert!(canonical);
-        assert_eq!(resumed.header.prev_hash, next.header.hash);
+        assert_eq!(next.header.prev_hash, aside.header.hash);
     }
 
     /// The team's node signs once a peer confirms its tip; a follower gets the

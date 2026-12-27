@@ -450,12 +450,58 @@ pub fn decode(block: &Block) -> Result<Vec<Transaction>, String> {
         .collect()
 }
 
+/// The first block of the testnet whose header must leave `validator` empty
+/// ([`validate_header`]): a network upgrade at a height, like proof v4 and
+/// the shared coinbase, never a new chain. Fixed on 26/12/2026 with the
+/// testnet at block 32,316 and about 717 blocks a day: some 11 days for the
+/// seeds, the pool, ZSilent and the exchanges to update first. A node
+/// without the rule keeps following the chain: honest blocks never carry one.
+pub const TESTNET_EMPTY_VALIDATOR_HEIGHT: u64 = 40_000;
+
+/// The first block of `profile`'s chain whose header must leave `validator`
+/// empty: block 1 on the mainnet (its rehearsals included) and on regtest,
+/// [`TESTNET_EMPTY_VALIDATOR_HEIGHT`] on the testnet, which was already
+/// running when the rule came.
+pub fn empty_validator_height(profile: Profile) -> u64 {
+    if profile.chain_id == QUANTIC_PQ_TESTNET_CHAIN_ID {
+        TESTNET_EMPTY_VALIDATOR_HEIGHT
+    } else {
+        1
+    }
+}
+
+/// What the header of a STARK block may carry beyond its hash. `validator`
+/// is left over from Zenith: outside the hash, the Merkle root and the PoW
+/// input, and no STARK rule looked at it, while the size limit counts only
+/// the transactions. Whoever held a valid block (its miner, or any relay)
+/// could attach megabytes to it under the same hash, and the node stored
+/// them in the header it reads on every tip read: a block with a 24 MiB
+/// validator was accepted (bug bounty, 26/12/2026). No STARK block ever
+/// filled it ([`template_paying`] leaves it empty), so from
+/// [`empty_validator_height`] on a block that does is invalid. The `seal`
+/// needs no rule: the PoW check already requires it to be the RandomX hash
+/// of the header (`block_validator::validate_quantic_pow`).
+pub fn validate_header(profile: Profile, block: &Block) -> Result<(), String> {
+    if block.header.block_height >= empty_validator_height(profile)
+        && !block.header.validator.0.is_empty()
+    {
+        return Err(format!(
+            "STARK block header carries a validator ({} bytes): it must be empty",
+            block.header.validator.0.len()
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate(
     storage: &RocksDbStorage,
     profile: Profile,
     block: &Block,
     parent: &Block,
 ) -> Result<Validated, String> {
+    // Before the transactions are decoded: a header with megabytes of
+    // validator is refused for the price of a length.
+    validate_header(profile, block)?;
     let txs = decode(block)?;
     if txs.is_empty() {
         return Err("STARK block requires a coinbase".into());
@@ -646,6 +692,10 @@ pub fn template_paying(
     block.header.state_root = state_root(&record.state)?;
     block.header.merkle_root = block.compute_merkle_root();
     block.header.hash = block.compute_hash();
+    // Every miner (the node's, the Stratum's, the pool's) starts from this
+    // template and changes only the nonce, the seal and the hash: none of
+    // them can make a block the network refuses for its header.
+    validate_header(profile, &block)?;
     // No node follows a branch that contradicts an accepted checkpoint, so
     // there is no template for one: miners pause until the node reorganizes.
     crate::state::chain::validate_candidate_checkpoints(storage, profile.chain_id, &block)
@@ -1976,40 +2026,93 @@ mod revision_final {
     }
 
     /// AUDITORIA 4. `header.validator` is outside the hash, the Merkle root
-    /// and the PoW input, and no Quantic rule bounds it: anyone holding a
-    /// valid block (its miner, or a relay) can attach megabytes to it without
-    /// changing its hash. The node stores it, also in the header it parses on
-    /// every tip read.
+    /// and the PoW input: anyone holding a valid block (its miner, or a
+    /// relay) can attach megabytes to it without changing its hash, and it
+    /// still fits a frame. Until 5.5.1 no rule bounded it and the node stored
+    /// it, also in the header it parses on every tip read (bug bounty,
+    /// 26/12/2026). Now a STARK block with a validator is invalid, from block
+    /// 1 on regtest and the mainnet and from block 40,000 on the testnet, and
+    /// the honest copy of the same block is still taken.
     #[test]
-    fn aud_header_validator_is_unbounded_and_outside_the_hash() {
+    fn a_header_validator_makes_the_block_invalid_from_its_height() {
         let dir = tempfile::tempdir().unwrap();
         let db = RocksDbStorage::new(dir.path()).unwrap();
         let alice = Account::from_seed(&[81; 32], 3, 0).unwrap().address();
         let a = chain(&db, 2, &alice);
-        let mut b3 = mine(&db, P, &a[1], &alice, vec![], T0 + 360).unwrap();
-        let hash = b3.header.hash.clone();
-        b3.header.validator = PublicKey(vec![0u8; 24 * 1024 * 1024]);
-        assert_eq!(b3.compute_hash(), hash);
-        let wire = serde_json::to_vec(&b3).unwrap();
+        let honest = mine(&db, P, &a[1], &alice, vec![], T0 + 360).unwrap();
+        assert!(honest.header.validator.0.is_empty(), "the template leaves it empty");
+        let hash = honest.header.hash.clone();
+        let mut bloated = honest.clone();
+        bloated.header.validator = PublicKey(vec![0u8; 24 * 1024 * 1024]);
+        assert_eq!(bloated.compute_hash(), hash);
+        let wire = serde_json::to_vec(&bloated).unwrap();
         let limit = 2 * MAX_BLOCK_BYTES + 1024 * 1024;
-        println!("AUD-4 wire bytes {} (limit {limit})", wire.len());
-        assert!(wire.len() <= limit);
+        assert!(wire.len() <= limit, "the frame limit alone does not stop it");
         let block: Block = serde_json::from_slice(&wire).unwrap();
-        apply_block(&db, CHAIN, &block).unwrap();
-        assert_eq!(db.get_last_block_hash().unwrap(), hash);
-        let started = std::time::Instant::now();
-        let header = db.get_block_header(&hash).unwrap().unwrap();
-        let header_read = started.elapsed();
-        let started = std::time::Instant::now();
-        let target = super::super::compact_target_for_tip(&db, CHAIN).unwrap();
-        let tip_target = started.elapsed();
-        println!(
-            "AUD-4 stored validator {} bytes; one header read {:?}; next-block target {:?} (bits {target:x})",
-            header.validator.0.len(),
-            header_read,
-            tip_target
+        let refused = apply_block(&db, CHAIN, &block);
+        println!("AUD-4 wire bytes {} (limit {limit}): {refused:?}", wire.len());
+        assert!(
+            matches!(&refused, Err(ChainError::InvalidQuanticBlock(reason)) if reason.contains("validator")),
+            "{refused:?}"
         );
-        assert_eq!(header.validator.0.len(), 24 * 1024 * 1024);
+        assert!(!db.block_exists(&hash).unwrap(), "nothing of the bloated copy is stored");
+        assert_eq!(db.get_last_block_hash().unwrap(), a[1].header.hash);
+        // One byte is as invalid as megabytes.
+        let mut one_byte = honest.clone();
+        one_byte.header.validator = PublicKey(vec![1]);
+        assert!(apply_block(&db, CHAIN, &one_byte).is_err());
+        // Control: the honest copy, same hash, comes in as before.
+        apply_block(&db, CHAIN, &honest).unwrap();
+        assert_eq!(db.get_last_block_hash().unwrap(), hash);
+        assert!(db.get_block_header(&hash).unwrap().unwrap().validator.0.is_empty());
+        // Sent again with a validator once known, it is judged on the stored
+        // copy (ZQ-05) and nothing changes.
+        assert!(matches!(apply_block(&db, CHAIN, &bloated), Err(ChainError::BlockAlreadyKnown(_))));
+        assert!(db.get_block_header(&hash).unwrap().unwrap().validator.0.is_empty());
+
+        // The heights of each chain. The testnet keeps the blocks it already
+        // has: only from 40,000 on is a validator refused.
+        let at = |height: u64, validator: Vec<u8>| {
+            let mut block = honest.clone();
+            block.header.block_height = height;
+            block.header.validator = PublicKey(validator);
+            block
+        };
+        assert_eq!(TESTNET_EMPTY_VALIDATOR_HEIGHT, 40_000);
+        assert!(validate_header(Profile::TESTNET, &at(39_999, vec![7])).is_ok());
+        assert!(validate_header(Profile::TESTNET, &at(40_000, vec![7])).is_err());
+        assert!(validate_header(Profile::TESTNET, &at(40_000, vec![])).is_ok());
+        for profile in [Profile::MAINNET, Profile::REGTEST] {
+            assert_eq!(empty_validator_height(profile), 1);
+            assert!(validate_header(profile, &at(1, vec![7])).is_err(), "{}", profile.name);
+            assert!(validate_header(profile, &at(1, vec![])).is_ok(), "{}", profile.name);
+        }
+    }
+
+    /// The mainnet's block 1 is made by the same template as any block, so
+    /// the header rule takes it as before and its hash, which the rule does
+    /// not touch, is the same: the one `scripts/mainnet-genesis.py` fixes on
+    /// launch day. A block 1 with a validator attached keeps that hash and is
+    /// refused.
+    #[test]
+    fn the_mainnet_genesis_passes_the_header_rule_with_the_same_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let mainnet = Profile { genesis: None, ..Profile::MAINNET };
+        let cold = Account::from_seed(&[6; 32], 1, 0).unwrap().address();
+        let parent = mainnet.genesis_parent();
+        let genesis = template(&db, mainnet, &parent, &cold, vec![], T0).unwrap();
+        assert!(genesis.header.validator.0.is_empty());
+        validate(&db, mainnet, &genesis, &parent).unwrap();
+        let mut bloated = genesis.clone();
+        bloated.header.validator = PublicKey(vec![0u8; 1024]);
+        assert_eq!(bloated.compute_hash(), genesis.header.hash);
+        let refused = validate(&db, mainnet, &bloated, &parent).err().unwrap();
+        assert!(refused.contains("validator"), "{refused}");
+        // Once its hash is fixed it is still the genesis, and only it.
+        let launched = Profile { genesis: Some(Box::leak(genesis.header.hash.clone().into_boxed_str())), ..mainnet };
+        validate(&db, launched, &genesis, &parent).unwrap();
+        assert!(validate(&db, launched, &bloated, &parent).is_err());
     }
 
     /// AUDITORIA #20, control: with honest blocks, branch A spends note N, branch
@@ -2192,12 +2295,15 @@ mod revision_final {
         validate_mainnet_checkpoint_history(&db, CHAIN).unwrap();
     }
 
-    /// AUDITORIA #17. The node holds both branches and the checkpoint lands on
-    /// the lighter one it keeps aside. Accepting it moves nothing: there is no
-    /// template on the node's tip (its miners stop) until a block of the
-    /// signed branch is applied again, a new one or a known one sent again.
+    /// The node holds both branches and the checkpoint lands on the lighter
+    /// one it keeps aside. Until 5.5.1 accepting it moved nothing: there was
+    /// no template on the node's tip (its miners stopped) until a block of
+    /// the signed branch was applied again (bug bounty #17). Now following
+    /// the checkpoint takes the node to the signed branch's best block at
+    /// once. Without the signed block in hand nothing moves, as before.
     #[test]
-    fn aud_17_a_checkpoint_on_a_stored_side_branch_waits_for_a_block() {
+    fn a_checkpoint_on_a_stored_side_branch_moves_the_node_at_once() {
+        use crate::state::chain::follow_accepted_checkpoint;
         let dir = tempfile::tempdir().unwrap();
         let db = RocksDbStorage::new(dir.path()).unwrap();
         let alice = Account::from_seed(&[86; 32], 3, 0).unwrap().address();
@@ -2221,21 +2327,26 @@ mod revision_final {
         // Control: before the checkpoint the node's tip has a template.
         assert!(template(&db, P, &tip, &mallory, vec![], T0 + 240 + 120 * 6).is_ok());
         checkpoint_at(&db, &ours[2]);
-        let paused = template(&db, P, &tip, &mallory, vec![], T0 + 240 + 120 * 6);
-        println!(
-            "AUD-17 after the checkpoint: tip h {} unchanged {}; template {:?}",
-            db.get_chain_height().unwrap(),
-            db.get_last_block_hash().unwrap() == tip.header.hash,
-            paused.as_ref().map(|b| b.header.block_height)
-        );
-        assert!(paused.is_err());
-        assert_eq!(db.get_last_block_hash().unwrap(), tip.header.hash);
-        // A known block of the signed branch sent again moves it.
-        let again = apply_block(&db, CHAIN, &ours[3]);
-        println!("AUD-17 known block 5 of the signed branch again: {:?}", again.as_ref().map(|h| h.height));
-        assert!(again.is_ok(), "{again:?}");
+        // The checkpoint alone leaves the tip without a template...
+        assert!(template(&db, P, &tip, &mallory, vec![], T0 + 240 + 120 * 6).is_err());
+        // ...and following it takes the node to the signed branch's best block.
+        let moved = follow_accepted_checkpoint(&db, CHAIN).unwrap();
+        assert_eq!(moved.map(|head| head.hash), Some(ours[3].header.hash.clone()));
         assert_eq!(db.get_last_block_hash().unwrap(), ours[3].header.hash);
         validate_mainnet_checkpoint_history(&db, CHAIN).unwrap();
+        assert!(template(&db, P, &ours[3], &alice, vec![], T0 + 241 + 120 * 4).is_ok());
+        assert!(follow_accepted_checkpoint(&db, CHAIN).unwrap().is_none(), "nothing more to follow");
+
+        // Control: a node without the signed block stays where it is, and
+        // waits for that block as before.
+        let bare_dir = tempfile::tempdir().unwrap();
+        let bare = RocksDbStorage::new(bare_dir.path()).unwrap();
+        for block in common.iter().chain(&theirs[1..]) {
+            apply_block(&bare, CHAIN, block).unwrap();
+        }
+        checkpoint_at(&bare, &ours[2]);
+        assert!(follow_accepted_checkpoint(&bare, CHAIN).unwrap().is_none());
+        assert_eq!(bare.get_last_block_hash().unwrap(), tip.header.hash);
     }
 
     /// AUDITORIA #21. Checkpoints have no lineage rule: a newer one that does
