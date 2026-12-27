@@ -29,7 +29,10 @@ use iroh::{
     Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr,
 };
 use serde::{Deserialize, Serialize};
-use tokio::{sync::Semaphore, task::JoinHandle};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore},
+    task::JoinHandle,
+};
 use zeroize::Zeroizing;
 use zoka_pq::{
     MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, ML_DSA_65_PUBLIC_KEY_BYTES,
@@ -68,6 +71,41 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Inbound sessions. Each one holds at most one stream, and verification
 /// work shares the node's two crypto permits whatever this number is.
 const MAX_CONNECTIONS: usize = 64;
+/// Inbound sessions one endpoint may hold at once. An honest node keeps one
+/// with each peer, two while a probe or a one-off tool overlaps it. Until
+/// 5.5.1 the [`MAX_CONNECTIONS`] were for anyone, and a single endpoint took
+/// them all and kept them with `PEERS`, so nobody else got in (bug bounty
+/// ZQ-07b, 26/12/2026).
+const MAX_SESSIONS_PER_ENDPOINT: usize = 4;
+/// Inbound sessions from one direct IP address (IPv6 by its /64), whatever
+/// endpoints it uses: room for several nodes behind one NAT, or phones behind
+/// a carrier's. A connection through a relay or Tor shows no address of the
+/// peer, only its endpoint, which [`MAX_SESSIONS_PER_ENDPOINT`] bounds.
+const MAX_SESSIONS_PER_IP: usize = 16;
+/// How long a request body has to arrive once its header did, plus a second
+/// for every [`MIN_BODY_RATE`] bytes it announced, and never more than
+/// [`REQUEST_TIMEOUT`]. A body is read before the request takes a crypto
+/// permit: until 5.5.1 the permit came first, and two connections that sent a
+/// header and kept back the last byte of an 8-byte body held both of the
+/// node's permits for two minutes at a time, renewed on the same connection,
+/// so handshakes, sync, mining and the local API all waited on them
+/// (bug bounty ZQ-07, 26/12/2026).
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The slowest upload a body may take on average, in bytes a second (256
+/// kbit/s, a poor Tor circuit): a payment of 2 MB is given 70 s, a full block
+/// the whole [`REQUEST_TIMEOUT`], as before.
+const MIN_BODY_RATE: usize = 32 * 1024;
+/// Bodies up to this size are read on the spot: every session together holds
+/// at most [`MAX_CONNECTIONS`] of them.
+const SMALL_BODY_BYTES: usize = 64 * 1024;
+/// Memory for the larger bodies being received, across every inbound session,
+/// in KiB: two of the largest blocks, what two crypto permits let in before.
+/// A body pays for its memory as its bytes arrive, so a sender that announces
+/// a large body and then stalls holds only what it sent.
+const BODY_BUDGET_KIB: usize = 2 * MAX_BLOCK_WIRE_BYTES / 1024;
+/// Handshake signatures made at once, on permits of their own: a new peer is
+/// never kept waiting behind the requests of the peers already in session.
+const HANDSHAKE_SIGNERS: usize = 2;
 const HEAD: u8 = 1;
 const GET_BLOCK: u8 = 2;
 const SUBMIT_BLOCK: u8 = 3;
@@ -104,6 +142,8 @@ pub const MAX_SHARED_PEERS: usize = 16;
 const MAX_PEERS_RESPONSE_BYTES: usize = MAX_SHARED_PEERS * MAX_ANNOUNCE_BYTES;
 /// One `PEERS` answer per connection and interval; earlier repeats get `[]`.
 const PEERS_INTERVAL: Duration = Duration::from_secs(60);
+/// Per-connection `SUBMIT_BLOCK` limit (pull uses `GET_BLOCK`, not this).
+const BLOCK_SUBMITS_PER_MINUTE: u32 = 60;
 /// Transport addresses a descriptor may carry.
 const MAX_ADDRESSES: usize = 8;
 const KEY_ID_CONTEXT: &str = "ZOKA STARK ML-DSA key id v2";
@@ -211,6 +251,76 @@ impl ServerIdentity {
     }
 }
 
+/// What the inbound sessions past their TLS handshake hold, by endpoint and
+/// by direct IP (bug bounty ZQ-07b, 26/12/2026). Checked once TLS has shown
+/// both: an address a sender only claims cannot use up somebody else's room.
+#[derive(Default)]
+struct Slots(std::sync::Mutex<std::collections::BTreeMap<SlotKey, usize>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SlotKey {
+    Endpoint(EndpointId),
+    Ip(std::net::IpAddr),
+}
+
+/// One session's place in [`Slots`], given back when it ends.
+struct Slot {
+    slots: Arc<Slots>,
+    keys: Vec<SlotKey>,
+}
+
+/// IPv4 as it is; IPv6, also an IPv4-mapped one, by its /64: one machine
+/// usually has the whole /64.
+fn ip_group(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip.to_canonical() {
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).into()
+        }
+        v4 => v4,
+    }
+}
+
+impl Slots {
+    /// A place for one more session of `endpoint`, from `ip` when it came
+    /// directly; None while either already holds its share. Loopback has no
+    /// share of its own: it is this machine's own tools, never a remote peer.
+    fn take(self: &Arc<Self>, endpoint: EndpointId, ip: Option<std::net::IpAddr>) -> Option<Slot> {
+        let mut wanted = vec![(SlotKey::Endpoint(endpoint), MAX_SESSIONS_PER_ENDPOINT)];
+        if let Some(ip) = ip.filter(|ip| !ip.to_canonical().is_loopback()) {
+            wanted.push((SlotKey::Ip(ip_group(ip)), MAX_SESSIONS_PER_IP));
+        }
+        let mut held = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if wanted
+            .iter()
+            .any(|(key, share)| held.get(key).is_some_and(|n| n >= share))
+        {
+            return None;
+        }
+        for (key, _) in &wanted {
+            *held.entry(*key).or_insert(0) += 1;
+        }
+        Some(Slot {
+            slots: self.clone(),
+            keys: wanted.into_iter().map(|(key, _)| key).collect(),
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut held = self.slots.0.lock().unwrap_or_else(|p| p.into_inner());
+        for key in &self.keys {
+            if let Some(n) = held.get_mut(key) {
+                *n -= 1;
+                if *n == 0 {
+                    held.remove(key);
+                }
+            }
+        }
+    }
+}
+
 fn transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(1u32.into())
@@ -301,6 +411,9 @@ pub async fn serve_bound(
     };
     let listener = endpoint.clone();
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let budget = Arc::new(Semaphore::new(BODY_BUDGET_KIB));
+    let signers = Arc::new(Semaphore::new(HANDSHAKE_SIGNERS));
+    let slots = Arc::new(Slots::default());
     let task = tokio::spawn(async move {
         while let Some(incoming) = listener.accept().await {
             let Ok(permit) = connections.clone().try_acquire_owned() else {
@@ -310,26 +423,39 @@ pub async fn serve_bound(
             let state = state.clone();
             let identity = identity.clone();
             let server_id = listener.id();
+            let budget = budget.clone();
+            let signers = signers.clone();
+            let slots = slots.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 let _inbound = state.peers.inbound();
                 // A node in Tor mode arrives on the stream transport, whose
                 // circuit adds seconds to every round trip.
-                let limit = match incoming.remote_addr() {
-                    iroh::endpoint::IncomingAddr::Custom(_) => TOR_HANDSHAKE_TIMEOUT,
-                    _ => HANDSHAKE_TIMEOUT,
+                let (limit, ip) = match incoming.remote_addr() {
+                    iroh::endpoint::IncomingAddr::Custom(_) => (TOR_HANDSHAKE_TIMEOUT, None),
+                    iroh::endpoint::IncomingAddr::Ip(address) => {
+                        (HANDSHAKE_TIMEOUT, Some(address.ip()))
+                    }
+                    _ => (HANDSHAKE_TIMEOUT, None),
                 };
                 let connected = tokio::time::timeout(limit, async {
                     let connection = incoming.await.map_err(err)?;
+                    // Before the ML-DSA signature, the costly part of the
+                    // handshake: a peer over its share gets nothing signed.
+                    let Some(slot) = slots.take(connection.remote_id(), ip) else {
+                        connection.close(2u32.into(), b"too many STARK sessions from this peer");
+                        return Err("STARK sessions per peer".into());
+                    };
                     let (send, recv) =
-                        authenticate_server(&connection, server_id, &identity, &state).await?;
-                    Ok::<_, String>((connection, send, recv))
+                        authenticate_server(&connection, server_id, &identity, &state, &signers)
+                            .await?;
+                    Ok::<_, String>((connection, send, recv, slot))
                 })
                 .await;
-                if let Ok(Ok((connection, send, recv))) = connected {
+                if let Ok(Ok((connection, send, recv, _slot))) = connected {
                     // Named while the session lasts: GET /peers lists it.
                     let _session = state.peers.inbound_session(connection.remote_id());
-                    let _ = serve_requests(&connection, send, recv, state).await;
+                    let _ = serve_requests(&connection, send, recv, state, &budget).await;
                     connection.close(0u32.into(), b"STARK session ended");
                 }
             });
@@ -342,11 +468,14 @@ pub async fn serve_bound(
     })
 }
 
+/// `signers` are the server's own handshake permits, not the node's crypto
+/// permits that requests take (bug bounty ZQ-07, 26/12/2026).
 async fn authenticate_server(
     connection: &Connection,
     server: EndpointId,
     identity: &ServerIdentity,
     state: &NodeState,
+    signers: &Arc<Semaphore>,
 ) -> Result<(SendStream, RecvStream), String> {
     let (mut send, mut recv) = connection.accept_bi().await.map_err(err)?;
     let mut magic = [0u8; 4];
@@ -363,7 +492,7 @@ async fn authenticate_server(
         &public,
     )?;
     let key = identity.signature.clone();
-    let permit = state.work.clone().acquire_owned().await.map_err(err)?;
+    let permit = signers.clone().acquire_owned().await.map_err(err)?;
     let signature = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         key.sign(message.as_ref(), AUTH_CONTEXT)
@@ -406,6 +535,68 @@ async fn read_request_header(recv: &mut RecvStream) -> Result<(u8, usize), Strin
     Ok((tag, len))
 }
 
+/// A request body, and its share of the body budget while it lives.
+struct Body {
+    bytes: Vec<u8>,
+    _budget: Option<OwnedSemaphorePermit>,
+}
+
+/// How long a body of `len` bytes may take to arrive (see [`BODY_TIMEOUT`]).
+fn body_deadline(len: usize) -> Duration {
+    (BODY_TIMEOUT + Duration::from_secs((len / MIN_BODY_RATE) as u64)).min(REQUEST_TIMEOUT)
+}
+
+/// The `len` bytes of a request body, read before the request takes any
+/// crypto permit or the gate (bug bounty ZQ-07, 26/12/2026). A sender that
+/// does not deliver within [`body_deadline`] loses the connection. A body
+/// larger than [`SMALL_BODY_BYTES`] takes its memory from `budget` as it grows,
+/// so the bytes held at once stay bounded whatever was announced; time spent
+/// waiting for that memory is not charged to the sender.
+async fn read_body(
+    recv: &mut RecvStream,
+    len: usize,
+    budget: &Arc<Semaphore>,
+) -> Result<Body, String> {
+    let slow = || "STARK request body too slow".to_string();
+    let mut deadline = tokio::time::Instant::now() + body_deadline(len);
+    if len <= SMALL_BODY_BYTES {
+        let mut bytes = vec![0; len];
+        tokio::time::timeout_at(deadline, recv.read_exact(&mut bytes))
+            .await
+            .map_err(|_| slow())?
+            .map_err(err)?;
+        return Ok(Body {
+            bytes,
+            _budget: None,
+        });
+    }
+    let mut bytes = Vec::new();
+    let mut held: Option<OwnedSemaphorePermit> = None;
+    while bytes.len() < len {
+        // Doubles from SMALL_BODY_BYTES, never past `len`.
+        let grow = bytes.len().max(SMALL_BODY_BYTES).min(len - bytes.len());
+        let waiting = tokio::time::Instant::now();
+        let kib = u32::try_from(grow.div_ceil(1024)).map_err(err)?;
+        let permit = budget.clone().acquire_many_owned(kib).await.map_err(err)?;
+        deadline += waiting.elapsed();
+        match &mut held {
+            Some(held) => held.merge(permit),
+            None => held = Some(permit),
+        }
+        let start = bytes.len();
+        bytes.reserve_exact(grow);
+        bytes.resize(start + grow, 0);
+        tokio::time::timeout_at(deadline, recv.read_exact(&mut bytes[start..]))
+            .await
+            .map_err(|_| slow())?
+            .map_err(err)?;
+    }
+    Ok(Body {
+        bytes,
+        _budget: held,
+    })
+}
+
 async fn write_response(
     send: &mut SendStream,
     response: Result<Vec<u8>, String>,
@@ -436,6 +627,8 @@ struct Exchange {
     answered: Option<Instant>,
     /// Start of the current minute and the records submitted in it.
     submitted: Option<(Instant, u32)>,
+    /// Start of the current minute and the blocks pushed in it.
+    blocks: Option<(Instant, u32)>,
 }
 
 impl Exchange {
@@ -450,6 +643,20 @@ impl Exchange {
         };
         let allowed = count < SUBMITS_PER_MINUTE;
         self.submitted = Some((start, count + u32::from(allowed)));
+        allowed
+    }
+
+    /// Count one `SUBMIT_BLOCK`, if this minute's budget has room.
+    fn block_submit_allowed(&mut self) -> bool {
+        let now = Instant::now();
+        let (start, count) = match self.blocks {
+            Some((start, count)) if now.duration_since(start) < Duration::from_secs(60) => {
+                (start, count)
+            }
+            _ => (now, 0),
+        };
+        let allowed = count < BLOCK_SUBMITS_PER_MINUTE;
+        self.blocks = Some((start, count + u32::from(allowed)));
         allowed
     }
 }
@@ -520,29 +727,49 @@ async fn serve_requests(
     mut send: SendStream,
     mut recv: RecvStream,
     state: NodeState,
+    budget: &Arc<Semaphore>,
 ) -> Result<(), String> {
     let mut exchange = Exchange::default();
+    // A session lives on requests for the chain. `PEERS` and `ANNOUNCE` are
+    // answered from the peer table alone, and until 5.5.1 a `PEERS` every
+    // minute kept a session, and its slot, for ever (bug bounty ZQ-07b,
+    // 26/12/2026): they no longer keep it open. An honest session asks HEAD
+    // every cycle, every few seconds.
+    let mut kept = tokio::time::Instant::now();
     loop {
+        let header =
+            tokio::time::timeout_at(kept + REQUEST_TIMEOUT, read_request_header(&mut recv)).await;
+        let (tag, len) = match header {
+            Ok(Ok(header)) => header,
+            Ok(Err(_)) => {
+                connection.close(1u32.into(), b"invalid STARK request");
+                return Err("STARK request ended".into());
+            }
+            Err(_) => {
+                connection.close(0u32.into(), b"STARK session idle");
+                return Err("STARK session idle".into());
+            }
+        };
+        if !matches!(tag, PEERS | ANNOUNCE) {
+            kept = tokio::time::Instant::now();
+        }
         let request = async {
-            let (tag, len) = read_request_header(&mut recv).await?;
+            // The whole body first, whatever the request: only then may it
+            // wait for a crypto permit (bug bounty ZQ-07, 26/12/2026).
+            let body = read_body(&mut recv, len, budget).await?;
             if matches!(tag, PEERS | ANNOUNCE) {
-                let mut body = vec![0; len];
-                recv.read_exact(&mut body).await.map_err(err)?;
                 let response =
-                    peer_request(&state, connection.remote_id(), tag, &body, &mut exchange);
+                    peer_request(&state, connection.remote_id(), tag, &body.bytes, &mut exchange);
                 return write_response(&mut send, response).await;
             }
             if tag == MEMPOOL {
                 // 32 bytes a payment, read under the mempool's lock, and
                 // asked before every payment a peer uploads: it never waits
                 // for a crypto worker behind the proofs being checked.
-                let mut body = vec![0; len];
-                recv.read_exact(&mut body).await.map_err(err)?;
                 return write_response(&mut send, mempool_answer(&state)).await;
             }
             if tag == GET_ADDRESS {
-                let mut digest = [0u8; 32];
-                recv.read_exact(&mut digest).await.map_err(err)?;
+                let digest: [u8; 32] = body.bytes.as_slice().try_into().map_err(err)?;
                 let shared = state.clone();
                 let response = tokio::task::spawn_blocking(move || address_answer(&shared, digest))
                     .await
@@ -550,10 +777,8 @@ async fn serve_requests(
                 return write_response(&mut send, response).await;
             }
             if tag == SCAN_PAGE {
-                let mut body = [0u8; 8];
-                recv.read_exact(&mut body).await.map_err(err)?;
-                let from = u32::from_be_bytes(body[..4].try_into().unwrap());
-                let count = u32::from_be_bytes(body[4..].try_into().unwrap());
+                let from = u32::from_be_bytes(body.bytes[..4].try_into().map_err(err)?);
+                let count = u32::from_be_bytes(body.bytes[4..].try_into().map_err(err)?);
                 let shared = state.clone();
                 let permit = shared.work.clone().acquire_owned().await.map_err(err)?;
                 // `page2` takes the gate itself, so this is not `handle_request`.
@@ -567,8 +792,6 @@ async fn serve_requests(
                 return write_response(&mut send, response).await;
             }
             if tag == SUBMIT_ADDRESS {
-                let mut body = vec![0; len];
-                recv.read_exact(&mut body).await.map_err(err)?;
                 if !exchange.submit_allowed() {
                     let limit = format!(
                         "STARK address submissions are limited to {SUBMITS_PER_MINUTE} per minute"
@@ -578,8 +801,47 @@ async fn serve_requests(
                 let shared = state.clone();
                 let permit = shared.work.clone().acquire_owned().await.map_err(err)?;
                 let response = tokio::task::spawn_blocking(move || {
-                    let _permit = permit;
-                    accept_address(&shared, &body)
+                    let (_permit, body) = (permit, body);
+                    accept_address(&shared, &body.bytes)
+                })
+                .await
+                .map_err(err)?;
+                return write_response(&mut send, response).await;
+            }
+            if tag == SUBMIT_BLOCK {
+                if !exchange.block_submit_allowed() {
+                    let limit = format!(
+                        "STARK block submissions are limited to {BLOCK_SUBMITS_PER_MINUTE} per minute"
+                    );
+                    return write_response(&mut send, Err(limit)).await;
+                }
+                let shared = state.clone();
+                let permit = shared.work.clone().acquire_owned().await.map_err(err)?;
+                // Verify orphaned transfers outside `state.gate` after importing.
+                let response = tokio::task::spawn_blocking(move || {
+                    let (_permit, body) = (permit, body);
+                    let block: Block = serde_json::from_slice(&body.bytes).map_err(err)?;
+                    let (reply, orphaned) = {
+                        let _gate = shared.gate.lock().map_err(|_| "STARK state lock poisoned")?;
+                        let (_, orphaned) = import_block_locked(&shared, &block)?;
+                        (serde_json::to_vec(&head(&shared)?).map_err(err)?, orphaned)
+                    };
+                    super::stark_node::resurrect_transfers(&shared, orphaned);
+                    Ok(reply)
+                })
+                .await
+                .map_err(err)?;
+                return write_response(&mut send, response).await;
+            }
+            if tag == SUBMIT_TX {
+                let shared = state.clone();
+                let permit = shared.work.clone().acquire_owned().await.map_err(err)?;
+                // `admit` takes the gate itself, around the cheap checks only:
+                // the proof is verified outside it (bug bounty #18/F5,
+                // 26/12/2026), so this is not `handle_request`.
+                let response = tokio::task::spawn_blocking(move || {
+                    let (_permit, body) = (permit, body);
+                    submit_tx_answer(&shared, &body.bytes)
                 })
                 .await
                 .map_err(err)?;
@@ -587,15 +849,12 @@ async fn serve_requests(
             }
             let shared = state.clone();
             let permit = shared.work.clone().acquire_owned().await.map_err(err)?;
-            // Read only the small fixed header before admission. Large bodies
-            // share the same bounded budget as API requests and proof jobs.
-            let mut body = vec![0; len];
-            recv.read_exact(&mut body).await.map_err(err)?;
-            // The permit lives in the blocking task, so cancelling a timed-out
-            // network future cannot start more expensive verifications.
+            // The permit and the body live in the blocking task, so cancelling
+            // a timed-out network future cannot start more expensive
+            // verifications, nor free the body's memory before it is done.
             let response = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                handle_request(&shared, tag, &body)
+                let (_permit, body) = (permit, body);
+                handle_request(&shared, tag, &body.bytes)
             })
             .await
             .map_err(err)?;
@@ -680,6 +939,15 @@ fn mempool_answer(state: &NodeState) -> Result<Vec<u8>, String> {
         .concat())
 }
 
+/// What `SUBMIT_TX` answers: the payment's txid once it is in the mempool.
+/// Caller holds a crypto permit and not the gate (`NodeState::admit`).
+fn submit_tx_answer(state: &NodeState, body: &[u8]) -> Result<Vec<u8>, String> {
+    let tx = Transaction::decode(body).map_err(err)?;
+    let txid = tx.txid();
+    state.admit(tx)?;
+    Ok(txid.to_vec())
+}
+
 fn handle_request(state: &NodeState, tag: u8, body: &[u8]) -> Result<Vec<u8>, String> {
     let _gate = state.gate.lock().map_err(|_| "STARK state lock poisoned")?;
     match tag {
@@ -708,13 +976,6 @@ fn handle_request(state: &NodeState, tag: u8, body: &[u8]) -> Result<Vec<u8>, St
                 .map_err(err)?
                 .unwrap_or_default()
                 .into_bytes())
-        }
-        SUBMIT_TX => {
-            let tx = Transaction::decode(body).map_err(err)?;
-            let txid = tx.txid();
-            let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
-            state.admit(&ledger, tx)?;
-            Ok(txid.to_vec())
         }
         MEMPOOL => mempool_answer(state),
         GET_TX => {
@@ -750,7 +1011,12 @@ fn handle_request(state: &NodeState, tag: u8, body: &[u8]) -> Result<Vec<u8>, St
 
 /// Caller holds the shared mutation gate. A validated side branch is persisted
 /// even when it has not yet accumulated more work than the current tip.
-fn import_block_locked(state: &NodeState, block: &Block) -> Result<bool, String> {
+/// Returns `(fresh, orphaned_transfers)` so the caller can re-admit orphaned
+/// transfers after releasing the gate.
+fn import_block_locked(
+    state: &NodeState,
+    block: &Block,
+) -> Result<(bool, Vec<Transaction>), String> {
     use crate::state::chain::ChainError;
     let (_, previous) = tip_id(state)?;
     let fresh = match apply_block(&state.storage, state.profile.chain_id, block) {
@@ -758,15 +1024,18 @@ fn import_block_locked(state: &NodeState, block: &Block) -> Result<bool, String>
         Err(ChainError::BlockAlreadyKnown(_)) => false,
         Err(error) => return Err(err(error)),
     };
+    let mut orphaned = Vec::new();
     if tip_id(state)?.1 != previous {
-        let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
+        let new_tip = tip(state)?;
+        let ledger = stark::branch(&state.storage, state.profile, &new_tip)?;
         state
             .mempool
             .lock()
             .map_err(|_| "STARK mempool lock poisoned")?
             .revalidate(&ledger);
+        orphaned = super::stark_node::collect_orphaned_transfers(state, &previous, &new_tip);
     }
-    Ok(fresh)
+    Ok((fresh, orphaned))
 }
 
 fn client_work() -> Arc<Semaphore> {
@@ -1069,8 +1338,23 @@ impl Client {
                     })
                     .await
                     .map_err(err)??;
-                    if with_state(state, move |state| import_block_locked(state, &block)).await? {
+                    let (fresh, orphaned) =
+                        with_state(state, move |state| import_block_locked(state, &block)).await?;
+                    if !orphaned.is_empty() {
+                        let shared = state.clone();
+                        let permit = client_work().acquire_owned().await.map_err(err)?;
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            super::stark_node::resurrect_transfers(&shared, orphaned);
+                        })
+                        .await
+                        .map_err(err)?;
+                    }
+                    if fresh {
                         fresh_blocks += 1;
+                        // The peer backs what it says of its tip with blocks
+                        // (`stark_peers::CLAIM_GRACE`).
+                        state.peers.book().delivered(self.connection.remote_id());
                     }
                 }
                 Ok::<_, String>(fresh_blocks)
@@ -1920,6 +2204,11 @@ mod tests {
         let limited = client.submit_address(&record).await.unwrap_err();
         assert!(limited.contains("per minute"), "{limited}");
         assert!(client.get_address(&short.digest).await.unwrap().is_some());
+        let mut ex = Exchange::default();
+        for _ in 0..BLOCK_SUBMITS_PER_MINUTE {
+            assert!(ex.block_submit_allowed());
+        }
+        assert!(!ex.block_submit_allowed());
         client.close().await;
         server.close().await;
     }
@@ -1960,7 +2249,8 @@ mod tests {
         let shared = genesis.clone();
         assert!(with_state(&remote, move |state| import_block_locked(state, &shared))
             .await
-            .unwrap());
+            .unwrap()
+            .0);
         let second = mine_on(&local, genesis.clone(), vec![], 1_700_000_120).await;
         let third = mine_on(&local, second.clone(), vec![], 1_700_000_240).await;
         let checkpoint = SignedCheckpoint::sign_hybrid(&key, CHAIN, 2, &second.header.hash);
@@ -1989,12 +2279,575 @@ mod tests {
 
         // What `SUBMIT_BLOCK` runs for a block a peer pushes.
         let pushed = theirs.clone();
-        let refused = with_state(&local, move |state| import_block_locked(state, &pushed))
-            .await
-            .unwrap_err();
+        let refused = with_state(&local, move |state| {
+            import_block_locked(state, &pushed).map(|(fresh, _)| fresh)
+        })
+        .await
+        .unwrap_err();
         assert!(refused.contains("checkpoint"), "{refused}");
         assert!(!local.storage.block_exists(&theirs.header.hash).unwrap());
         client.close().await;
         server.close().await;
+    }
+
+    /// What a peer says of its tip counts while it backs it with blocks
+    /// (`stark_peers::CLAIM_GRACE`, bug bounty 26/12/2026): a pull that
+    /// imports a new block renews the peer's word; one that imports nothing,
+    /// as from the peer below our checkpoint above, does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pulled_block_backs_what_the_peer_says_of_its_tip() {
+        let (local, _local_dir) = state();
+        let (remote, _remote_dir) = state();
+        let genesis = mine_on(&remote, Profile::REGTEST.genesis_parent(), vec![], 1_700_000_000).await;
+        let second = mine_on(&remote, genesis, vec![], 1_700_000_120).await;
+        mine_on(&remote, second, vec![], 1_700_000_240).await;
+        let server = serve(
+            remote.clone(),
+            ServerIdentity::from_seed(&[82; 32]).unwrap(),
+            presets::Minimal,
+        )
+        .await
+        .unwrap();
+        let mut client = Client::connect(&localhost(&server), presets::Minimal)
+            .await
+            .unwrap();
+        let peer = client.connection.remote_id();
+        let backed = || local.peers.book().backed_until(peer);
+        local.peers.book().connected(peer);
+        let start = backed().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(client.pull_limited(&local, 1).await.unwrap(), 1);
+        let first = backed().unwrap();
+        assert!(first > start, "a new block renews the peer's word");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(client.pull(&local).await.unwrap(), 2);
+        let caught_up = backed().unwrap();
+        assert!(caught_up > first);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(client.pull(&local).await.unwrap(), 0);
+        assert_eq!(backed(), Some(caught_up), "nothing new renews nothing");
+        local.peers.book().disconnected(peer);
+        assert_eq!(backed(), None);
+        client.close().await;
+        server.close().await;
+    }
+}
+
+/// Pruebas de la auditoría de disponibilidad (26/12/2026). Solo locales.
+#[cfg(test)]
+mod aud_disponibilidad {
+    use super::*;
+    use iroh::endpoint::presets;
+
+    fn state() -> (NodeState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::storage::RocksDbStorage::new(dir.path()).unwrap());
+        storage
+            .put_raw(
+                super::super::stark_api::DB_MARKER,
+                Profile::REGTEST.chain_id.as_bytes().to_vec(),
+            )
+            .unwrap();
+        (NodeState::new(storage).unwrap(), dir)
+    }
+
+    fn localhost(server: &Server) -> NodeDescriptor {
+        let mut descriptor = server.descriptor.clone();
+        let socket = server
+            .endpoint
+            .bound_sockets()
+            .into_iter()
+            .find(|a| a.is_ipv4())
+            .unwrap();
+        descriptor.endpoint_addr = EndpointAddr::new(server.endpoint.id()).with_ip_addr(
+            std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), socket.port()),
+        );
+        descriptor
+    }
+
+    async fn attacker_endpoint() -> Endpoint {
+        Endpoint::builder(RequiredPostQuantumTls(presets::Minimal))
+            .transport_config(transport_config())
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    /// A session as an attacker opens it: the magic, then the server's key
+    /// and signature read and ignored (nothing obliges a client to check them).
+    async fn raw_session(
+        endpoint: &Endpoint,
+        descriptor: &NodeDescriptor,
+    ) -> (Connection, SendStream, RecvStream) {
+        let connection = endpoint
+            .connect(descriptor.endpoint_addr.clone(), ALPN)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        send.write_all(MAGIC).await.unwrap();
+        let mut hello = vec![0; ML_DSA_65_PUBLIC_KEY_BYTES + ML_DSA_65_SIGNATURE_BYTES];
+        recv.read_exact(&mut hello).await.unwrap();
+        (connection, send, recv)
+    }
+
+    async fn read_resp(recv: &mut RecvStream) -> (u8, Vec<u8>) {
+        let mut header = [0u8; 5];
+        recv.read_exact(&mut header).await.unwrap();
+        let len = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+        let mut body = vec![0; len];
+        recv.read_exact(&mut body).await.unwrap();
+        (header[0], body)
+    }
+
+    /// ZQ-07: two connections that announce an 8-byte GET_BLOCK and send 7
+    /// bytes, and a third that announces a 2 MB payment and sends 1 KB. Until
+    /// 5.5.1 the first two held both crypto permits for two minutes, honest
+    /// work waited, new peers could not finish the handshake, and the attacker
+    /// renewed them on the same connections (bug bounty ZQ-07, 26/12/2026).
+    /// Now a body is read before any permit: the permits stay free, an honest
+    /// peer is answered and a new one authenticates, and the short bodies'
+    /// connections are closed once their deadline passes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn zq07_slow_bodies_hold_no_work_permit() {
+        let (state, _dir) = state();
+        let server = serve(
+            state.clone(),
+            ServerIdentity::from_seed(&[91; 32]).unwrap(),
+            presets::Minimal,
+        )
+        .await
+        .unwrap();
+        let descriptor = localhost(&server);
+        let mut honest = Client::connect(&descriptor, presets::Minimal).await.unwrap();
+        assert_eq!(honest.head().await.unwrap().height, 0);
+        assert_eq!(state.work.available_permits(), super::super::stark_api::MAX_CRYPTO_WORKERS);
+
+        let endpoint = attacker_endpoint().await;
+        let mut attackers = Vec::new();
+        let start = Instant::now();
+        for _ in 0..2 {
+            let (connection, mut send, recv) = raw_session(&endpoint, &descriptor).await;
+            send.write_all(&[GET_BLOCK, 0, 0, 0, 8]).await.unwrap();
+            send.write_all(&[0u8; 7]).await.unwrap();
+            attackers.push((connection, send, recv));
+        }
+        let (big, mut big_send, _big_recv) = raw_session(&endpoint, &descriptor).await;
+        big_send.write_all(&[SUBMIT_TX]).await.unwrap();
+        big_send.write_all(&2_000_000u32.to_be_bytes()).await.unwrap();
+        big_send.write_all(&[0u8; 1024]).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        eprintln!(
+            "ZQ07 permisos libres con 3 cuerpos lentos: {}",
+            state.work.available_permits()
+        );
+        assert_eq!(state.work.available_permits(), super::super::stark_api::MAX_CRYPTO_WORKERS);
+
+        let t = Instant::now();
+        let answered = tokio::time::timeout(Duration::from_secs(5), honest.head()).await;
+        eprintln!("ZQ07 HEAD de un par honesto ya conectado: {:?} tras {:?}", answered.is_ok(), t.elapsed());
+        assert_eq!(answered.unwrap().unwrap().height, 0);
+        let t = Instant::now();
+        let fresh =
+            tokio::time::timeout(Duration::from_secs(10), Client::connect(&descriptor, presets::Minimal)).await;
+        eprintln!("ZQ07 conexión nueva de un par honesto: {:?} tras {:?}", fresh.as_ref().map(|r| r.is_ok()), t.elapsed());
+        let mut fresh = fresh.unwrap().unwrap();
+        assert_eq!(fresh.head().await.unwrap().height, 0);
+
+        // The short bodies run out of time: the server drops their
+        // connections, so nothing is renewed on them.
+        for (connection, _, _) in &attackers {
+            let closed =
+                tokio::time::timeout(BODY_TIMEOUT + Duration::from_secs(5), connection.closed()).await;
+            eprintln!("ZQ07 conexión del cuerpo lento: cerrada a los {:?}", start.elapsed());
+            assert!(closed.is_ok(), "a stalled body keeps its connection");
+        }
+        assert!(start.elapsed() >= BODY_TIMEOUT);
+        // The large one is still within its own deadline and holds no permit.
+        assert!(big.close_reason().is_none());
+        assert_eq!(state.work.available_permits(), super::super::stark_api::MAX_CRYPTO_WORKERS);
+        assert_eq!(honest.head().await.unwrap().height, 0);
+        fresh.close().await;
+        endpoint.close().await;
+        server.close().await;
+    }
+
+    /// A session as an attacker opens it, or the error that stops it: a
+    /// server over the endpoint's share closes the connection after TLS.
+    async fn try_raw_session(
+        endpoint: &Endpoint,
+        descriptor: &NodeDescriptor,
+    ) -> Result<(Connection, SendStream, RecvStream), String> {
+        let connection = endpoint
+            .connect(descriptor.endpoint_addr.clone(), ALPN)
+            .await
+            .map_err(err)?;
+        let (mut send, mut recv) = connection.open_bi().await.map_err(err)?;
+        send.write_all(MAGIC).await.map_err(err)?;
+        let mut hello = vec![0; ML_DSA_65_PUBLIC_KEY_BYTES + ML_DSA_65_SIGNATURE_BYTES];
+        recv.read_exact(&mut hello).await.map_err(err)?;
+        Ok((connection, send, recv))
+    }
+
+    /// ZQ-07b: until 5.5.1 the 64 inbound sessions were for everyone, and one
+    /// endpoint took them all and kept them past REQUEST_TIMEOUT with PEERS,
+    /// which needs no permit: everyone else was refused (bug bounty ZQ-07b,
+    /// 26/12/2026). Now one endpoint gets MAX_SESSIONS_PER_ENDPOINT, an
+    /// honest peer still gets in, and sessions that only ask PEERS close once
+    /// REQUEST_TIMEOUT has passed, while one that asks for the chain stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn zq07b_one_endpoint_holds_its_share_and_only_while_it_works() {
+        let (state, _dir) = state();
+        let server = serve(
+            state.clone(),
+            ServerIdentity::from_seed(&[92; 32]).unwrap(),
+            presets::Minimal,
+        )
+        .await
+        .unwrap();
+        let descriptor = localhost(&server);
+        let endpoint = attacker_endpoint().await;
+        let mut held = Vec::new();
+        let mut refused = 0;
+        let start = Instant::now();
+        for _ in 0..MAX_CONNECTIONS {
+            match tokio::time::timeout(Duration::from_secs(10), try_raw_session(&endpoint, &descriptor)).await {
+                Ok(Ok(session)) => held.push(session),
+                _ => refused += 1,
+            }
+        }
+        eprintln!(
+            "ZQ07b {} sesiones de UN endpoint y {refused} rechazadas en {:?}; estado: {}",
+            held.len(),
+            start.elapsed(),
+            state.peers.status(0)
+        );
+        assert_eq!(held.len(), MAX_SESSIONS_PER_ENDPOINT);
+        let start = Instant::now();
+        let mut honest = Client::connect(&descriptor, presets::Minimal).await.unwrap();
+        assert_eq!(honest.head().await.unwrap().height, 0);
+
+        // The held sessions ask only PEERS; the honest one asks HEAD.
+        for _ in 0..2 {
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            for (_, send, recv) in held.iter_mut() {
+                send.write_all(&[PEERS, 0, 0, 0, 0]).await.unwrap();
+                let (status, _) = read_resp(recv).await;
+                assert_eq!(status, 0);
+            }
+            assert_eq!(honest.head().await.unwrap().height, 0);
+        }
+        for (connection, _, _) in &held {
+            let closed = tokio::time::timeout(
+                (REQUEST_TIMEOUT + Duration::from_secs(10)).saturating_sub(start.elapsed()),
+                connection.closed(),
+            )
+            .await;
+            assert!(closed.is_ok(), "a session that only asks PEERS keeps its slot");
+        }
+        eprintln!(
+            "ZQ07b a los {:?} las sesiones que solo piden PEERS están cerradas; la honesta responde",
+            start.elapsed()
+        );
+        assert_eq!(honest.head().await.unwrap().height, 0);
+        // Their slots are free again.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let again = try_raw_session(&endpoint, &descriptor).await;
+        assert!(again.is_ok(), "{:?}", again.err());
+        honest.close().await;
+        endpoint.close().await;
+        server.close().await;
+    }
+
+    /// The shares of [`Slots`]: per endpoint, per direct IP (IPv6 by /64),
+    /// none by address through a relay, and given back when a session ends.
+    #[test]
+    fn zq07b_slots_bound_each_endpoint_and_each_address() {
+        let slots = Arc::new(Slots::default());
+        let endpoint = |seed: u8| ServerIdentity::from_seed(&[seed; 32]).unwrap().endpoint_id();
+        let ip: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+        let mut taken: Vec<_> = (0..MAX_SESSIONS_PER_ENDPOINT)
+            .map(|_| slots.take(endpoint(1), Some(ip)).unwrap())
+            .collect();
+        assert!(slots.take(endpoint(1), Some(ip)).is_none(), "the endpoint's share");
+        assert!(slots.take(endpoint(1), None).is_none(), "through a relay too");
+        for seed in 2..=(MAX_SESSIONS_PER_IP - MAX_SESSIONS_PER_ENDPOINT + 1) as u8 {
+            taken.push(slots.take(endpoint(seed), Some(ip)).unwrap());
+        }
+        assert!(slots.take(endpoint(99), Some(ip)).is_none(), "the address's share");
+        assert!(slots.take(endpoint(99), Some("203.0.113.10".parse().unwrap())).is_some());
+        assert!(slots.take(endpoint(99), None).is_some(), "a relay shows no address");
+        taken.pop();
+        assert!(slots.take(endpoint(98), Some(ip)).is_some(), "given back when it ends");
+
+        let a: std::net::IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: std::net::IpAddr = "2001:db8:1:2:bbbb::2".parse().unwrap();
+        let c: std::net::IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(ip_group(a), ip_group(b));
+        assert_ne!(ip_group(a), ip_group(c));
+        let mapped: std::net::IpAddr = "::ffff:203.0.113.9".parse().unwrap();
+        assert_eq!(ip_group(mapped), ip);
+        // This machine's own tools: bounded by endpoint only.
+        let local: Vec<_> = (100..100 + MAX_SESSIONS_PER_IP as u8 + 4)
+            .map(|seed| slots.take(endpoint(seed), Some("127.0.0.1".parse().unwrap())))
+            .collect();
+        assert!(local.iter().all(Option::is_some), "loopback has no share of its own");
+    }
+
+    async fn mine_here(state: &NodeState, parent: Block, txs: Vec<Transaction>, timestamp: u64) -> Block {
+        with_state(state, move |state| {
+            let alice = stark::protocol::wallet::Account::from_seed(&[31; 32], 3, 0).map_err(err)?;
+            let block = stark::mine(&state.storage, state.profile, &parent, &alice.address(), txs, timestamp)?;
+            import_block_locked(state, &block)?;
+            Ok(block)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// #18/F5: what a transfer costs the node before it is refused, by where
+    /// it fails. A forged proof of the right shape costs a full verification,
+    /// and until 5.5.1 the node paid it holding its gate and the mempool's
+    /// lock, frozen for that long on every one a peer sent (bug bounty
+    /// #18/F5, 26/12/2026). Now the proof is verified outside both: the gate
+    /// stays free while forged payments are refused over P2P, the connection
+    /// still answers, the valid payment gets in, and of two payments of the
+    /// same note verified at once only one does. Control: a wrong fee is
+    /// refused before the proof.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn f5_a_refused_proof_is_verified_outside_the_gate() {
+        use stark::protocol::{
+            ledger::{check_transfer, ATOMS, PREMINE},
+            model::Input,
+            transaction::{transfer, Payment},
+            wallet::Account,
+        };
+        let (state, _dir) = state();
+        let genesis = mine_here(&state, Profile::REGTEST.genesis_parent(), vec![], 1_700_000_000).await;
+        let for_payment = genesis.clone();
+        let t = std::time::Instant::now();
+        // Proved off the node's work and without with_state's deadline: two
+        // proofs in a debug build take a while on a loaded machine.
+        let prover = state.clone();
+        let (payment, twin) = tokio::task::spawn_blocking(move || {
+            let state = &prover;
+            let alice = Account::from_seed(&[31; 32], 3, 0).map_err(err)?;
+            let ledger = stark::full_ledger(&state.storage, state.profile, &for_payment)?;
+            let cb = stark::decode(&for_payment)?.remove(0);
+            let (note, _) = alice.receive(cb.statement.commitments[0], &cb.envelopes[0]).map_err(err)?;
+            let pay = |to: u8| {
+                let to = Account::from_seed(&[to; 32], 3, 0).map_err(err)?;
+                transfer(
+                    &alice,
+                    ledger.tree.root(),
+                    vec![Input { key: alice.spend.clone(), note: note.clone(), path: ledger.tree.path(0).map_err(err)? }],
+                    vec![Payment::new(to.address(), ATOMS), Payment::new(alice.address(), PREMINE - ATOMS - 200)],
+                    200,
+                    zoka_pq_pool::ledger::proof_version_for(3, ledger.height + 1),
+                )
+                .map_err(err)
+            };
+            Ok::<_, String>((pay(32)?, pay(33)?))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_ne!(payment.txid(), twin.txid());
+        // The same note, so the same first nullifier (the second is the
+        // random padding input's).
+        assert_eq!(payment.statement.nullifiers[0], twin.statement.nullifiers[0]);
+        let encoded = payment.encode().unwrap();
+        eprintln!(
+            "F5 dos pagos de la misma nota: probados en {:?}; {} bytes, prueba v{} de {} bytes, comisión {} átomos",
+            t.elapsed(),
+            encoded.len(),
+            payment.proof.version,
+            payment.proof.proof.len(),
+            payment.statement.fee,
+        );
+        let ledger = stark::full_ledger(&state.storage, state.profile, &genesis).unwrap();
+        let cb = stark::decode(&genesis).unwrap().remove(0);
+        let rebind = |tx: &mut Transaction| tx.statement.binding = tx.effects_digest().unwrap();
+        let mut wrong_fee = payment.clone();
+        wrong_fee.statement.fee = 201;
+        rebind(&mut wrong_fee);
+        let mut fake_nullifier = payment.clone();
+        fake_nullifier.statement.nullifiers[0] = cb.statement.commitments[0];
+        rebind(&mut fake_nullifier);
+        let mut middle_byte = payment.clone();
+        let index = middle_byte.proof.proof.len() / 2;
+        middle_byte.proof.proof[index] ^= 1;
+        let cases: [(&str, &Transaction); 4] = [
+            ("control: válido", &payment),
+            ("control: comisión 201", &wrong_fee),
+            ("nullifier inventado, binding rehecho", &fake_nullifier),
+            ("byte del medio de la prueba cambiado", &middle_byte),
+        ];
+        for (label, tx) in cases {
+            let bytes = tx.encode().unwrap();
+            let t = std::time::Instant::now();
+            let outcome = match Transaction::decode(&bytes) {
+                Err(e) => format!("decode: {e}"),
+                Ok(tx) => match check_transfer(&ledger, &tx) {
+                    Ok(()) => "aceptada".into(),
+                    Err(e) => format!("{e}"),
+                },
+            };
+            eprintln!("F5 {label}: {} bytes, {:?} -> {outcome}", bytes.len(), t.elapsed());
+        }
+        let refused = state.admit(wrong_fee.clone()).unwrap_err();
+        assert!(refused.contains("fee"), "{refused}");
+
+        // Over P2P: forged proofs on one connection, which stays open, while
+        // a thread measures the longest wait for the node's gate.
+        let server = serve(state.clone(), ServerIdentity::from_seed(&[93; 32]).unwrap(), presets::Minimal)
+            .await
+            .unwrap();
+        let mut client = Client::connect(&localhost(&server), presets::Minimal).await.unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = {
+            let (state, stop) = (state.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut worst = Duration::ZERO;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t = std::time::Instant::now();
+                    drop(state.gate.lock().unwrap());
+                    worst = worst.max(t.elapsed());
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                worst
+            })
+        };
+        let t = std::time::Instant::now();
+        for _ in 0..4 {
+            let refused = client.submit_tx(&middle_byte).await.unwrap_err();
+            assert!(refused.contains("rejected"), "{refused}");
+        }
+        let per = t.elapsed() / 4;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let worst = probe.join().unwrap();
+        eprintln!("F5 por P2P: cada prueba falsa rechazada en {per:?}; el gate estuvo tomado hasta {worst:?} seguidos");
+        assert!(worst * 3 < per, "the gate was held {worst:?} of each {per:?}");
+        assert_eq!(client.head().await.unwrap().height, 1);
+        assert!(state.mempool.lock().unwrap().is_empty());
+
+        // Two payments of one note, verified at the same time: one gets in.
+        let barrier = std::sync::Barrier::new(2);
+        let outcomes: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            [payment.clone(), twin.clone()]
+                .map(|tx| {
+                    let (state, barrier) = (&state, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        state.admit(tx)
+                    })
+                })
+                .map(|handle| handle.join().unwrap())
+                .into()
+        });
+        eprintln!("F5 dos pagos de la misma nota a la vez: {outcomes:?}");
+        assert_eq!(outcomes.iter().filter(|o| o.is_ok()).count(), 1, "{outcomes:?}");
+        let loser = outcomes.iter().find_map(|o| o.as_ref().err()).unwrap();
+        assert!(loser.contains("conflicting mempool nullifier"), "{loser}");
+        assert_eq!(state.mempool.lock().unwrap().len(), 1);
+        // The one that got in is acknowledged again over P2P only as known.
+        let inside = if state.mempool.lock().unwrap().contains(&payment.txid()) { &payment } else { &twin };
+        let again = client.submit_tx(inside).await.unwrap_err();
+        assert!(again.contains("already in mempool"), "{again}");
+        eprintln!(
+            "F5 tope del mempool: {} MiB = unos {} pagos como este; un bloque entra {} pagos",
+            stark::MEMPOOL_BYTES >> 20,
+            stark::MEMPOOL_BYTES / encoded.len(),
+            stark::protocol::ledger::MAX_BLOCK_TRANSACTIONS
+        );
+        client.close().await;
+        server.close().await;
+    }
+
+    fn rss() -> u64 {
+        let pid = sysinfo::get_current_pid().unwrap();
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        sys.process(pid).unwrap().memory()
+    }
+
+    /// `count` synthetic canonical blocks of 16 bodies of `tx_bytes` each.
+    fn synthetic_chain(state: &NodeState, count: u64, tx_bytes: usize) {
+        use rand::RngCore;
+        let mut parent = Profile::REGTEST.genesis_parent();
+        let mut rng = rand::thread_rng();
+        for height in 1..=count {
+            let mut block = parent.clone();
+            block.header.block_height = height;
+            block.header.prev_hash = parent.header.hash.clone();
+            block.header.timestamp = 1_700_000_000 + 120 * height;
+            block.header.hash = format!("{:064x}", 0xb10c_0000u64 + height);
+            block.quantic_transactions = (0..16)
+                .map(|_| {
+                    let mut tx = vec![0u8; tx_bytes];
+                    rng.fill_bytes(&mut tx);
+                    tx
+                })
+                .collect();
+            state.storage.save_block(&block).unwrap();
+            parent = block;
+        }
+        state.storage.set_chain_height(count).unwrap();
+    }
+
+    /// GET_BLOCK, SCAN_PAGE, SUBMIT_ADDRESS: what one 13-byte request
+    /// costs, and what a reader that never reads the answer keeps pinned
+    /// (the whole answer, until REQUEST_TIMEOUT closes the connection).
+    async fn unread_answers(tx_bytes: usize, sessions: usize, label: &str) {
+        let (state, _dir) = state();
+        synthetic_chain(&state, 4, tx_bytes);
+        let server = serve(state.clone(), ServerIdentity::from_seed(&[94; 32]).unwrap(), presets::Minimal)
+            .await
+            .unwrap();
+        let descriptor = localhost(&server);
+        let attacker = attacker_endpoint().await;
+        // One answer read to the end: its size and time.
+        let (_c, mut send, mut recv) = raw_session(&attacker, &descriptor).await;
+        let t = std::time::Instant::now();
+        send.write_all(&[GET_BLOCK, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 4]).await.unwrap();
+        let (status, body) = read_resp(&mut recv).await;
+        eprintln!(
+            "AUD amplificación [{label}] GET_BLOCK leído entero: pedido de 13 bytes, respuesta {status} de {} KB en {:?}",
+            body.len() >> 10,
+            t.elapsed()
+        );
+        let before = rss();
+        let mut held = Vec::new();
+        // One endpoint each: since ZQ-07b one endpoint holds at most
+        // MAX_SESSIONS_PER_ENDPOINT sessions, so this is what a Sybil pins.
+        for _ in 0..sessions {
+            let attacker = attacker_endpoint().await;
+            let (connection, mut send, recv) = raw_session(&attacker, &descriptor).await;
+            send.write_all(&[GET_BLOCK, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 4]).await.unwrap();
+            held.push((connection, send, recv, attacker));
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let grown = rss().saturating_sub(before);
+        eprintln!(
+            "AUD amplificación [{label}] {sessions} conexiones piden GET_BLOCK y no leen: +{} MB en el proceso del nodo ({} KB por conexión), permisos libres {}",
+            grown >> 20,
+            (grown >> 10) / sessions as u64,
+            state.work.available_permits()
+        );
+        drop(held);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        eprintln!(
+            "AUD amplificación [{label}] tras cerrar las conexiones: {} MB sobre el inicio",
+            rss().saturating_sub(before) >> 20
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_amplification_get_block_full_blocks() {
+        unread_answers(800_000, 12, "bloques llenos").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_amplification_get_block_small_blocks_control() {
+        unread_answers(200, 12, "bloques chicos").await;
     }
 }

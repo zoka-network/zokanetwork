@@ -5,6 +5,11 @@ will use the same software, so a bug found now protects real funds later.
 
 ## Reporting a vulnerability
 
+> **Submissions paused (27 December 2026):** The bug bounty program is
+> temporarily paused while we review existing reports and prepare release
+> `5.6.0`. Please do not send new reports until we announce reopening. Reports
+> already received are still being triaged under the rules below.
+
 **Do not open a public issue.** Write to **zokanetwork@proton.me** with:
 
 - what is affected (component, file, version or commit);

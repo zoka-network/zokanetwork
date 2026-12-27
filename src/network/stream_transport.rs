@@ -58,8 +58,13 @@ const LINK_QUEUE: usize = 256;
 const INCOMING_QUEUE: usize = 1024;
 /// Streams a listener keeps at once.
 const MAX_INBOUND: usize = 64;
+/// Unauthenticated TCP accepts waiting for their hello frame at once.
+const MAX_PENDING_HELLOS: usize = 32;
 const MAX_TARGET: usize = 255;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a stream that sent hello has to send its first QUIC frame
+/// (bug bounty ZB-EXHNJY: hello-only streams must not hold slots for 60 s).
+const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(15);
 /// A link that receives nothing for this long is dropped (and redialed).
 const LINK_IDLE: Duration = Duration::from_secs(60);
 
@@ -112,6 +117,21 @@ pub type DialFuture = Pin<Box<dyn Future<Output = io::Result<Box<dyn ByteStream>
 /// How a stream to `host:port` is opened: plain TCP in tests, Tor in the node.
 pub trait Dialer: fmt::Debug + Send + Sync + 'static {
     fn dial(&self, target: String) -> DialFuture;
+}
+
+/// Dialer that refuses every outbound target (for listen-only onion seeds,
+/// preventing learned descriptors from aiming plain TCP dials at local IPs).
+#[derive(Debug, Clone, Copy)]
+pub struct NoDialer;
+impl Dialer for NoDialer {
+    fn dial(&self, _target: String) -> DialFuture {
+        Box::pin(async move {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "outbound stream dialing disabled",
+            ))
+        })
+    }
 }
 
 /// Plain TCP, for tests and for a listener's own loopback checks.
@@ -201,6 +221,7 @@ impl StreamTransport {
     /// forwards to) until the returned task is aborted.
     pub fn listen(&self, listener: TcpListener) -> JoinHandle<()> {
         let shared = self.shared.clone();
+        let hellos = Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HELLOS));
         tokio::spawn(async move {
             loop {
                 let Ok((stream, _)) = listener.accept().await else {
@@ -214,10 +235,14 @@ impl StreamTransport {
                 if inbound >= MAX_INBOUND {
                     continue;
                 }
+                let Ok(hello_permit) = hellos.clone().try_acquire_owned() else {
+                    continue;
+                };
                 let shared = shared.clone();
                 tokio::spawn(async move {
                     let (mut reader, writer) = tokio::io::split(stream);
                     let hello = tokio::time::timeout(HELLO_TIMEOUT, read_frame(&mut reader)).await;
+                    drop(hello_permit);
                     let Some(token) = hello
                         .ok()
                         .and_then(Result::ok)
@@ -453,9 +478,9 @@ async fn run_link<R, W>(
 {
     let incoming = shared.incoming.clone();
     let inbound = async {
-        while let Ok(Ok(Some(frame))) =
-            tokio::time::timeout(LINK_IDLE, read_frame(&mut reader)).await
-        {
+        let mut wait = FIRST_FRAME_TIMEOUT;
+        while let Ok(Ok(Some(frame))) = tokio::time::timeout(wait, read_frame(&mut reader)).await {
+            wait = LINK_IDLE;
             // A full queue drops the datagram, as a full UDP socket would.
             if let Err(mpsc::error::TrySendError::Closed(_)) =
                 incoming.try_send((peer.clone(), frame))
@@ -680,5 +705,14 @@ mod tests {
         connection.close(0u32.into(), b"done");
         router.shutdown().await.unwrap();
         client.close().await;
+    }
+
+    #[tokio::test]
+    async fn no_dialer_refuses_outbound_targets() {
+        let err = match NoDialer.dial("127.0.0.1:9140".to_string()).await {
+            Ok(_) => panic!("NoDialer must refuse outbound targets"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 }

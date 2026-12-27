@@ -374,8 +374,111 @@ async fn with_state<T: Send + 'static>(
     .map_err(err)?
 }
 
-/// Caller holds the gate. Returns whether `block` became the canonical tip.
-pub(crate) fn import_mined_locked(state: &NodeState, block: &Block) -> Result<bool, String> {
+/// [`with_state`] without the gate, for work that takes it only when it must:
+/// admitting a payment verifies its proof outside it (`NodeState::admit`).
+async fn with_work<T: Send + 'static>(
+    state: &NodeState,
+    action: impl FnOnce(&NodeState) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let permit = state.work.clone().acquire_owned().await.map_err(err)?;
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        action(&state)
+    })
+    .await
+    .map_err(err)?
+}
+
+/// Maximum orphaned blocks walked back when resurrecting transfers after a reorg.
+const MAX_RESURRECT_DEPTH: usize = stark::protocol::ledger::ANCHOR_WINDOW;
+/// Maximum transfers collected per reorg so proof re-verification stays bounded.
+const MAX_RESURRECT_TXS: usize = 64;
+
+/// Caller holds `state.gate`. Collects non-coinbase transfers from the branch
+/// abandoned by a reorganization (`previous_hash` back to the fork with `new_tip`)
+/// that are not already mined on the new canonical branch. Call
+/// [`resurrect_transfers`] only after dropping `state.gate`.
+pub(crate) fn collect_orphaned_transfers(
+    state: &NodeState,
+    previous_hash: &str,
+    new_tip: &BlockHeader,
+) -> Vec<stark::protocol::transaction::Transaction> {
+    if previous_hash == new_tip.hash
+        || previous_hash == state.profile.genesis_parent().header.hash
+    {
+        return Vec::new();
+    }
+    let mut hash = previous_hash.to_string();
+    let mut candidates = Vec::new();
+    let mut fork_height = 0u64;
+    for _ in 0..MAX_RESURRECT_DEPTH {
+        let Ok(Some(block)) = state.storage.get_block(&hash) else {
+            break;
+        };
+        let height = block.header.block_height;
+        if height == 0 {
+            break;
+        }
+        let canonical = state
+            .storage
+            .get_canonical_block_hash_at_height(height)
+            .ok()
+            .flatten();
+        if canonical.as_deref() == Some(block.header.hash.as_str()) {
+            fork_height = height;
+            break;
+        }
+        if let Ok(txs) = stark::decode(&block) {
+            for tx in txs.into_iter().skip(1) {
+                if candidates.len() >= MAX_RESURRECT_TXS {
+                    break;
+                }
+                candidates.push(tx);
+            }
+        }
+        hash = block.header.prev_hash;
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut mined = BTreeSet::new();
+    let mut walk_hash = new_tip.hash.clone();
+    for _ in 0..MAX_RESURRECT_DEPTH {
+        let Ok(Some(block)) = state.storage.get_block(&walk_hash) else {
+            break;
+        };
+        if block.header.block_height <= fork_height {
+            break;
+        }
+        if let Ok(txs) = stark::decode(&block) {
+            for tx in txs.into_iter().skip(1) {
+                mined.insert(tx.txid());
+            }
+        }
+        walk_hash = block.header.prev_hash;
+    }
+    candidates.retain(|tx| !mined.contains(&tx.txid()));
+    candidates
+}
+
+/// Re-admits orphaned transfers collected by [`collect_orphaned_transfers`].
+/// Caller must NOT hold `state.gate` (proof verification runs outside it).
+pub(crate) fn resurrect_transfers(
+    state: &NodeState,
+    candidates: Vec<stark::protocol::transaction::Transaction>,
+) {
+    for tx in candidates {
+        let _ = state.admit(tx);
+    }
+}
+
+/// Caller holds the gate. Returns whether `block` became the canonical tip
+/// and any orphaned transfers to re-admit after dropping the gate.
+pub(crate) fn import_mined_with_orphans_locked(
+    state: &NodeState,
+    block: &Block,
+) -> Result<(bool, Vec<stark::protocol::transaction::Transaction>), String> {
     let (_, previous) = stark_net::tip_id(state)?;
     match apply_block(&state.storage, state.profile.chain_id, block) {
         Ok(_)
@@ -384,15 +487,23 @@ pub(crate) fn import_mined_locked(state: &NodeState, block: &Block) -> Result<bo
         Err(error) => return Err(err(error)),
     }
     let (_, current) = stark_net::tip_id(state)?;
+    let mut orphaned = Vec::new();
     if previous != current {
-        let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
+        let new_tip = tip(state)?;
+        let ledger = stark::branch(&state.storage, state.profile, &new_tip)?;
         state
             .mempool
             .lock()
             .map_err(|_| "mempool poisoned")?
             .revalidate(&ledger);
+        orphaned = collect_orphaned_transfers(state, &previous, &new_tip);
     }
-    Ok(current == block.header.hash)
+    Ok((current == block.header.hash, orphaned))
+}
+
+/// Caller holds the gate. Returns whether `block` became the canonical tip.
+pub(crate) fn import_mined_locked(state: &NodeState, block: &Block) -> Result<bool, String> {
+    import_mined_with_orphans_locked(state, block).map(|(canonical, _)| canonical)
 }
 
 pub(crate) async fn mine_once(state: &NodeState, to: Address) -> Result<(Block, bool), String> {
@@ -421,8 +532,11 @@ pub(crate) async fn mine_once(state: &NodeState, to: Address) -> Result<(Block, 
             transactions,
             super::now_secs(),
         )?;
-        let _gate = state.gate.lock().map_err(|_| "node gate poisoned")?;
-        let canonical = import_mined_locked(&state, &block)?;
+        let (canonical, orphaned) = {
+            let _gate = state.gate.lock().map_err(|_| "node gate poisoned")?;
+            import_mined_with_orphans_locked(&state, &block)?
+        };
+        resurrect_transfers(&state, orphaned);
         Ok((block, canonical))
     })
     .await
@@ -476,6 +590,12 @@ struct CheckpointRelay {
     pushed: BTreeSet<(u64, String, Vec<u8>)>,
     /// Digest of the peer's partial signatures last taken from it.
     pulled: Option<String>,
+    /// The lowest of those partials left aside because it was too far above
+    /// this node's tip (`checkpoint_authority::MAX_PARTIAL_LEAD`): taken again
+    /// once the tip gets there, though the peer's digest has not changed. A
+    /// node that dials the signers while it catches up adds their signatures
+    /// up once it has.
+    ahead: Option<u64>,
 }
 
 /// Bring the newer of the two latest checkpoints to the side that lacks it.
@@ -546,9 +666,16 @@ async fn exchange_checkpoint(
             }
             relay.pushed.insert(mark);
         }
-        if remote.partials.is_some() && remote.partials != relay.pulled {
+        let reached = match relay.ahead {
+            Some(height) => {
+                let tip = with_state(state, |state| state.storage.get_chain_height().map_err(err)).await?;
+                tip.saturating_add(checkpoint_authority::MAX_PARTIAL_LEAD) >= height
+            }
+            None => false,
+        };
+        if remote.partials.is_some() && (remote.partials != relay.pulled || reached) {
             match client.partial_checkpoints().await {
-                Ok(partials) => take_partials(client, state, partials).await?,
+                Ok(partials) => relay.ahead = take_partials(client, state, partials).await?,
                 Err(reason) if rejected(&reason) => {
                     eprintln!("STARK partial checkpoints from a peer: {reason}")
                 }
@@ -562,16 +689,28 @@ async fn exchange_checkpoint(
 
 /// Keep the peer's partial signatures above this node's checkpoint. Each one
 /// is verified on its way in; one that completes a block is the checkpoint.
+/// Those too far above this node's tip to be kept are left aside without a
+/// word: returns the lowest of them, to take again once the tip gets there.
 async fn take_partials(
     client: &Client,
     state: &NodeState,
     partials: Vec<SignedCheckpoint>,
-) -> Result<(), String> {
-    let outcome = with_state(state, move |state| {
+) -> Result<Option<u64>, String> {
+    let (outcome, ahead) = with_state(state, move |state| {
         let mut floor = state.latest_checkpoint()?.map(|cp| cp.height);
+        let ceiling = state
+            .storage
+            .get_chain_height()
+            .map_err(err)?
+            .saturating_add(checkpoint_authority::MAX_PARTIAL_LEAD);
         let mut outcome = Vec::new();
+        let mut ahead: Option<u64> = None;
         for partial in partials {
             if floor.is_some_and(|height| height >= partial.height) {
+                continue;
+            }
+            if partial.height > ceiling {
+                ahead = Some(ahead.map_or(partial.height, |lowest| lowest.min(partial.height)));
                 continue;
             }
             let accepted = state.accept_checkpoint(&partial);
@@ -580,7 +719,7 @@ async fn take_partials(
             }
             outcome.push((partial.height, partial.block_hash, accepted));
         }
-        Ok(outcome)
+        Ok((outcome, ahead))
     })
     .await?;
     for (height, hash, accepted) in outcome {
@@ -593,7 +732,7 @@ async fn take_partials(
             Err(reason) => eprintln!("STARK partial checkpoint {height} from a peer refused: {reason}"),
         }
     }
-    Ok(())
+    Ok(ahead)
 }
 
 #[derive(Default)]
@@ -815,11 +954,7 @@ async fn pull_mempool(
             Err(reason) if rejected(&reason) => continue,
             Err(reason) => return Err(reason),
         };
-        let accepted = with_state(state, move |state| {
-            let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
-            state.admit(&ledger, tx)
-        })
-        .await;
+        let accepted = with_work(state, move |state| state.admit(tx)).await;
         match accepted {
             Ok(()) => {}
             Err(reason) if reason.contains("already in mempool") => {}
@@ -1384,7 +1519,8 @@ fn refuse_mainnet_keys_before_genesis(profile: Profile, signer: &CheckpointSigne
 /// corrects the branch (signed by hand) is not signed over again higher up:
 /// signing resumes once the node reorganizes. One key of a k-of-n authority
 /// signs every block `COSIGNED_CONFIRMATIONS` below the tip, the heights all
-/// of them sign, each only once (`checkpoint_authority::record_own_cosignature`);
+/// of them sign, each only once and only on the branch of the block it signed
+/// last (`checkpoint_authority::record_own_cosignature`);
 /// a single key signs every `AUTHORITY_SIGN_INTERVAL` blocks,
 /// `AUTHORITY_CONFIRMATIONS` below the tip. Hold `gate`.
 fn sign_due(
@@ -1428,7 +1564,7 @@ fn sign_due(
         return if keys.is_cosigned() { Ok(None) } else { Err("nothing signed".into()) };
     };
     if keys.is_cosigned() {
-        checkpoint_authority::record_own_cosignature(&state.storage, height).map_err(err)?;
+        checkpoint_authority::record_own_cosignature(&state.storage, height, &hash).map_err(err)?;
     }
     let acceptance = state.accept_checkpoint(&checkpoint)?;
     Ok(Some((checkpoint, acceptance)))
@@ -1940,8 +2076,10 @@ async fn serve(options: Options) -> Result<(), String> {
         let transport = StreamTransport::new(None, Arc::new(SocksDialer { proxy })).map_err(err)?;
         stark_net::serve(state.clone(), identity, StreamOnly(transport)).await?
     } else if let Some((_, address)) = &stream_listen {
-        use crate::network::stream_transport::{AlsoStream, StreamTransport, TcpDialer};
-        let transport = StreamTransport::new(Some(address), Arc::new(TcpDialer)).map_err(err)?;
+        use crate::network::stream_transport::{AlsoStream, NoDialer, StreamTransport};
+        // Listen-only onion seeds accept inbound streams; they never dial out
+        // over plain TCP, so a peer descriptor cannot aim them at local IPs.
+        let transport = StreamTransport::new(Some(address), Arc::new(NoDialer)).map_err(err)?;
         stream_transport = Some(transport.clone());
         if relay {
             stark_net::serve_bound(state.clone(), identity, AlsoStream(crate::network::relays::ZokaN0, transport), p2p_bind).await?
@@ -3399,12 +3537,9 @@ mod tests {
         tokio::time::sleep(CYCLE_EVERY).await;
 
         let started = tokio::time::Instant::now();
-        with_state(&wallet.state, move |state| {
-            let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
-            state.admit(&ledger, payment)
-        })
-        .await
-        .unwrap();
+        with_work(&wallet.state, move |state| state.admit(payment))
+            .await
+            .unwrap();
         while !seed.state.mempool.lock().unwrap().contains(&id) {
             assert!(
                 started.elapsed() < CYCLE_EVERY / 2,
@@ -3460,6 +3595,101 @@ mod tests {
             state.work.available_permits(),
             stark_api::MAX_CRYPTO_WORKERS
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn orphaned_transfers_are_resurrected_after_reorg() {
+        use stark::protocol::{
+            ledger::{ATOMS, PREMINE},
+            model::Input,
+            transaction::{transfer, Payment},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(dir.path().join("chain"), None).await.unwrap();
+        let alice = Account::from_seed(&[83; 32], 3, 0).unwrap();
+        let bob = Account::from_seed(&[84; 32], 3, 0).unwrap().address();
+        let (genesis, canonical) = mine_once(&state, alice.address()).await.unwrap();
+        assert!(canonical);
+
+        // Build a payment spending the premine.
+        let payment = with_state(&state, move |state| {
+            let ledger = stark::full_ledger(&state.storage, state.profile, &tip(state)?)?;
+            let reward = stark::decode(&genesis)?.remove(0);
+            let (note, _) = alice
+                .receive(reward.statement.commitments[0], &reward.envelopes[0])
+                .map_err(err)?;
+            transfer(
+                &alice,
+                ledger.tree.root(),
+                vec![Input {
+                    key: alice.spend.clone(),
+                    note,
+                    path: ledger.tree.path(0).map_err(err)?,
+                }],
+                vec![
+                    Payment::new(bob.clone(), ATOMS),
+                    Payment::new(alice.address(), PREMINE - ATOMS - 200),
+                ],
+                200,
+                zoka_pq_pool::ledger::proof_version_for(3, ledger.height + 1),
+            )
+            .map_err(err)
+        })
+        .await
+        .unwrap();
+        let txid = payment.txid();
+
+        // Mine branch A containing `payment` (height 2): mempool becomes empty.
+        let storage = state.storage.clone();
+        let parent_a = state.storage.get_canonical_block_by_height(1).unwrap().unwrap();
+        let bob_addr = Account::from_seed(&[84; 32], 3, 0).unwrap().address();
+        let tx_copy = payment.clone();
+        let a2 = tokio::task::spawn_blocking(move || {
+            stark::mine(&storage, P, &parent_a, &bob_addr, vec![tx_copy], 1_700_000_120).unwrap()
+        })
+        .await
+        .unwrap();
+        let (canon_a2, _) = with_state(&state, move |state| import_mined_with_orphans_locked(state, &a2))
+            .await
+            .unwrap();
+        assert!(canon_a2);
+        assert!(state.mempool.lock().unwrap().is_empty());
+
+        // Mine heavier branch B (heights 2 and 3) without `payment`.
+        let storage = state.storage.clone();
+        let parent_b = state.storage.get_canonical_block_by_height(1).unwrap().unwrap();
+        let bob_addr = Account::from_seed(&[84; 32], 3, 0).unwrap().address();
+        let b2 = tokio::task::spawn_blocking(move || {
+            stark::mine(&storage, P, &parent_b, &bob_addr, vec![], 1_700_000_121).unwrap()
+        })
+        .await
+        .unwrap();
+        let b2_parent = b2.clone();
+        let (canon_b2, _) = with_state(&state, move |state| import_mined_with_orphans_locked(state, &b2))
+            .await
+            .unwrap();
+        assert!(!canon_b2);
+        let storage = state.storage.clone();
+        let bob_addr = Account::from_seed(&[84; 32], 3, 0).unwrap().address();
+        let b3 = tokio::task::spawn_blocking(move || {
+            stark::mine(&storage, P, &b2_parent, &bob_addr, vec![], 1_700_000_241).unwrap()
+        })
+        .await
+        .unwrap();
+        let (canon_b3, orphaned) =
+            with_state(&state, move |state| import_mined_with_orphans_locked(state, &b3))
+                .await
+                .unwrap();
+        assert!(canon_b3);
+        assert_eq!(orphaned.len(), 1);
+        assert_eq!(orphaned[0].txid(), txid);
+
+        // Resurrect outside `state.gate`.
+        let shared = state.clone();
+        tokio::task::spawn_blocking(move || resurrect_transfers(&shared, orphaned))
+            .await
+            .unwrap();
+        assert!(state.mempool.lock().unwrap().contains(&txid));
     }
 
     /// A node on loopback with its pinned loops, peer manager and, given a
@@ -3742,6 +3972,9 @@ mod tests {
         std::env::remove_var(AUTHORITY_PASSWORD_ENV);
     }
 
+    /// A checkpoint on a block this node lacks pauses its mining until the
+    /// block comes; one on a lighter branch it already holds moves it there
+    /// as it is accepted, and mining goes on (bug bounty #17).
     #[tokio::test]
     async fn a_checkpoint_on_another_branch_pauses_mining_until_the_node_moves_to_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -3758,32 +3991,45 @@ mod tests {
                 stark::mine(&storage, P, &parent, &to, vec![], super::super::now_secs())
             })
         };
-        // A lighter branch from the genesis parent, then a checkpoint on it.
+        let accept = |checkpoint: SignedCheckpoint| {
+            with_state(&state, move |state| state.accept_checkpoint(&checkpoint))
+        };
+        // A lighter branch from the genesis parent, and a checkpoint on it
+        // before the node has its block.
         let side = mine_on(P.genesis_parent(), bob.clone()).await.unwrap().unwrap();
-        let shared = side.clone();
-        assert!(!with_state(&state, move |state| import_mined_locked(state, &shared))
-            .await
-            .unwrap());
         let checkpoint = signer.sign_all(&keys, CHAIN, 1, &side.header.hash).remove(0);
-        let accepted = checkpoint.clone();
-        with_state(&state, move |state| state.accept_checkpoint(&accepted))
-            .await
-            .unwrap();
+        accept(checkpoint.clone()).await.unwrap();
         let paused = mine_once(&state, alice.clone()).await.unwrap_err();
         assert!(paused.contains("mining paused"), "{paused}");
 
-        // The checkpointed branch wins with equal work as soon as it grows.
-        let next = mine_on(side, bob).await.unwrap().unwrap();
-        let shared = next.clone();
+        // The signed block arrives: the node goes there and mines on it.
+        let shared = side.clone();
         assert!(with_state(&state, move |state| import_mined_locked(state, &shared))
             .await
             .unwrap());
+        let signed = checkpoint.clone();
+        assert!(with_state(&state, move |state| state.follows(&signed))
+            .await
+            .unwrap());
+        let (resumed, canonical) = mine_once(&state, alice.clone()).await.unwrap();
+        assert!(canonical);
+        assert_eq!(resumed.header.prev_hash, side.header.hash);
+
+        // A block of a branch it holds aside, then a checkpoint on it: the
+        // node moves as it accepts it, with no block to wait for.
+        let aside = mine_on(side, bob).await.unwrap().unwrap();
+        let shared = aside.clone();
+        assert!(!with_state(&state, move |state| import_mined_locked(state, &shared))
+            .await
+            .unwrap());
+        let checkpoint = signer.sign_all(&keys, CHAIN, 2, &aside.header.hash).remove(0);
+        accept(checkpoint.clone()).await.unwrap();
         assert!(with_state(&state, move |state| state.follows(&checkpoint))
             .await
             .unwrap());
-        let (resumed, canonical) = mine_once(&state, alice).await.unwrap();
+        let (next, canonical) = mine_once(&state, alice).await.unwrap();
         assert!(canonical);
-        assert_eq!(resumed.header.prev_hash, next.header.hash);
+        assert_eq!(next.header.prev_hash, aside.header.hash);
     }
 
     /// The team's node signs once a peer confirms its tip; a follower gets the

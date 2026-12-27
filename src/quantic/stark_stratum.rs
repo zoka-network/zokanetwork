@@ -330,8 +330,12 @@ impl Backend for StarkBackend {
 
     fn found(&self, block: Block, reward_atoms: u64, network_difficulty: u128) -> bool {
         let imported = self.permit().and_then(|_permit| {
-            let _gate = self.state.gate.lock().map_err(|_| "node gate poisoned")?;
-            super::stark_node::import_mined_locked(&self.state, &block)
+            let (canonical, orphaned) = {
+                let _gate = self.state.gate.lock().map_err(|_| "node gate poisoned")?;
+                super::stark_node::import_mined_with_orphans_locked(&self.state, &block)?
+            };
+            super::stark_node::resurrect_transfers(&self.state, orphaned);
+            Ok(canonical)
         });
         match imported {
             Ok(canonical) => {
@@ -437,6 +441,12 @@ impl Backend for StarkBackend {
         if let Some(pool) = &self.pool {
             pool.tick();
         }
+    }
+
+    /// The pool's first template pays the connected miners for want of
+    /// shares; once the window has one, the next pays who works (#22).
+    fn template_outdated(&self, payout: &str) -> bool {
+        payout == POOL && self.pool.as_ref().is_some_and(|pool| pool.bootstrap_outdated())
     }
 }
 
@@ -894,8 +904,8 @@ mod tests {
             .is_err());
 
         let (nonce, result) = solve(&job);
-        // A nonce is hashed once per job, even when its result was wrong (so a
-        // miner cannot make the node recompute it); try the bad result on another.
+        // A wrong result is refused, and its nonce is not recorded: only an
+        // accepted share's is (ZQ-09C).
         let mut other: [u8; 4] = hex::decode(&nonce).unwrap().try_into().unwrap();
         other[0] ^= 1;
         let rejected = call(&mut writer, &mut lines, json!({"id":3,"method":"submit",

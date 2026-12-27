@@ -712,6 +712,102 @@ fn maybe_promote_known_side_branch(
     Ok(None)
 }
 
+/// Move the node onto the branch of an accepted checkpoint that its canonical
+/// chain contradicts, when it already holds the signed block: the stored
+/// block of most work that descends from it becomes the tip, as if it had
+/// been sent again. Call it after accepting a checkpoint. Until 5.5.1 nothing
+/// moved until some block of the signed branch arrived (a new one, or a
+/// known one sent again), and meanwhile the node had no template on its tip:
+/// its miners paused for up to a block (bug bounty #17, 26/12/2026). Without
+/// the signed block in hand nothing changes: its branch moves the node as it
+/// comes. Local fork choice only: the same promotion a resend makes.
+pub fn follow_accepted_checkpoint(
+    storage: &RocksDbStorage,
+    chain_id: &str,
+) -> Result<Option<ChainHead>, ChainError> {
+    let (height, signed) = match validate_mainnet_checkpoint_history(storage, chain_id) {
+        Ok(()) => return Ok(None),
+        Err(ChainError::MainnetCheckpointMismatch { height, expected, .. }) => (height, expected),
+        Err(other) => return Err(other),
+    };
+    if get_block_meta(storage, &signed)?.is_none() {
+        return Ok(None);
+    }
+    let tip = heaviest_stored_descendant(storage, height, &signed)?;
+    let Some(block) = storage.get_block(&tip)? else {
+        return Ok(None);
+    };
+    let head = read_chain_head(storage)?;
+    maybe_promote_known_side_branch(storage, chain_id, &block, head.as_ref())
+}
+
+/// The validated block of most work whose branch holds `hash` at `height`
+/// (`hash` itself when nothing stored above descends from it). Every
+/// validated block, on any branch, has its metadata, so this is one pass over
+/// them and a few header reads: only for a checkpoint that lands on a side
+/// branch.
+fn heaviest_stored_descendant(
+    storage: &RocksDbStorage,
+    height: u64,
+    hash: &str,
+) -> Result<String, ChainError> {
+    const PREFIX: &str = "chain:block_meta:";
+    const PAGE: usize = 1024;
+    let work = get_block_meta(storage, hash)?.map_or(0, |meta| meta.cumulative_work);
+    let mut best = (work, hash.to_string());
+    let mut descends = std::collections::HashMap::from([(hash.to_string(), true)]);
+    let mut after: Option<String> = None;
+    loop {
+        let page = storage.raw_with_prefix(PREFIX, after.as_deref(), PAGE)?;
+        for (key, bytes) in &page {
+            let Ok(meta) = serde_json::from_slice::<BlockChainMeta>(bytes) else {
+                continue;
+            };
+            if meta.height <= height || meta.cumulative_work <= best.0 {
+                continue;
+            }
+            let candidate = &key[PREFIX.len()..];
+            if descends_from(storage, candidate, height, hash, &mut descends)? {
+                best = (meta.cumulative_work, candidate.to_string());
+            }
+        }
+        match page.last() {
+            Some((last, _)) if page.len() == PAGE => after = Some(last.clone()),
+            _ => break,
+        }
+    }
+    Ok(best.1)
+}
+
+/// Whether the branch of stored block `start` holds `hash` at `height`,
+/// walking headers down to that height; `memo` keeps every answer on the way.
+fn descends_from(
+    storage: &RocksDbStorage,
+    start: &str,
+    height: u64,
+    hash: &str,
+    memo: &mut std::collections::HashMap<String, bool>,
+) -> Result<bool, ChainError> {
+    let mut path = Vec::new();
+    let mut cursor = start.to_string();
+    let answer = loop {
+        if let Some(known) = memo.get(&cursor) {
+            break *known;
+        }
+        let Some(header) = storage.get_block_header(&cursor)? else {
+            break false;
+        };
+        if header.block_height <= height {
+            break header.block_height == height && cursor == hash;
+        }
+        path.push(std::mem::replace(&mut cursor, header.prev_hash));
+    };
+    for block in path {
+        memo.insert(block, answer);
+    }
+    Ok(answer)
+}
+
 /// Production ingress point. Derives the canonical expected difficulty
 /// from `mining::difficulty::expected_for_next_block(storage)` so that
 /// every node — miner or verifier — applies the same rule, then forwards
@@ -924,7 +1020,22 @@ fn apply_block_inner(
     }
 
     let head = read_chain_head(storage)?;
-    if storage.block_exists(&candidate.header.hash)? {
+    // A hash this node already holds is judged on its own stored copy, never
+    // on what a peer just sent under that hash. Until 5.5.1 the promotion
+    // below took the received block, whose prev_hash, height and nullifiers
+    // nobody checked again (the hash is not recomputed on this path): a forged
+    // resend could graft a branch onto the node and spend a note twice
+    // (bug bounty ZQ-05, 26/12/2026). From here on `candidate` is the stored
+    // copy whenever there is one, also when an interrupted tip write makes the
+    // block go through validation again.
+    let known = storage.block_exists(&candidate.header.hash)?;
+    let stored_copy = if known {
+        storage.get_block(&candidate.header.hash)?
+    } else {
+        None
+    };
+    let candidate = stored_copy.as_ref().unwrap_or(candidate);
+    if known {
         if let Some(promoted) =
             maybe_promote_known_side_branch(storage, chain_id, candidate, head.as_ref())?
         {
@@ -1181,6 +1292,9 @@ pub fn prune_below_head(
     }
 
     let retained_from = head_height.saturating_sub(effective_keep).saturating_add(1);
+    let signed_height = crate::checkpoint_authority::latest_signed_checkpoint(storage)
+        .map_err(|e| ChainError::Storage(e.to_string()))?
+        .map(|cp| cp.height);
     let mut blocks_pruned = 0u64;
     let mut indices_pruned = 0u64;
     let mut metas_pruned = 0u64;
@@ -1189,6 +1303,7 @@ pub fn prune_below_head(
         if crate::economics::MAINNET_EMERGENCY_CHECKPOINTS
             .iter()
             .any(|(checkpoint_height, _)| *checkpoint_height == height)
+            || signed_height == Some(height)
         {
             continue;
         }
@@ -2150,6 +2265,32 @@ mod tests {
                 "height {h} must remain"
             );
         }
+    }
+
+    #[test]
+    fn prune_preserves_signed_checkpoint_height() {
+        let (storage, _dir, _) = build_chain_with_n_blocks(15);
+        let hash = storage.get_block_by_height(3).unwrap().unwrap().header.hash;
+        let checkpoint = crate::checkpoint_authority::SignedCheckpoint {
+            version: 1,
+            chain_id: "zoka-test-net".to_string(),
+            height: 3,
+            block_hash: hash,
+            signature: String::new(),
+            mldsa_signature: None,
+            cosignatures: Vec::new(),
+        };
+        storage
+            .put_raw(
+                "checkpoint:signed:latest",
+                serde_json::to_vec(&checkpoint).unwrap(),
+            )
+            .unwrap();
+        let report = prune_below_head(&storage, 10, false).expect("prune");
+        assert_eq!(report.blocks_pruned, 4);
+        assert!(storage.get_block_by_height(3).expect("query").is_some());
+        assert!(storage.get_block_by_height(2).expect("query").is_none());
+        assert!(storage.get_block_by_height(4).expect("query").is_none());
     }
 
     #[test]

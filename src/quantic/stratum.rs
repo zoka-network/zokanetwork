@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use num_bigint::BigUint;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use zoka_quantic::address::Recipient;
@@ -57,6 +57,11 @@ pub const TEMPLATE_REFRESH: Duration = Duration::from_secs(30);
 pub const MAX_PAYOUT_ADDRESSES: usize = 16;
 /// Trabajos viejos que todavía aceptan aciertos (los que llegan tarde).
 const RECENT_JOBS: usize = 8;
+/// The accepted shares one job keeps against replays (ZQ-09C), about a
+/// megabyte. More than a job ever gets: it takes shares for [`RECENT_JOBS`]
+/// refreshes at most, and in a pool each connection sends one every
+/// [`POOL_SHARE_SECS`]. A full job takes no more, as if it were stale.
+const MAX_JOB_SHARES: usize = 1 << 16;
 /// Una línea de JSON más larga que esto no es de un minero.
 const MAX_LINE_BYTES: usize = 8 * 1024;
 /// Conexiones a la vez. Abierto a la red local, nadie llena el nodo de
@@ -71,6 +76,24 @@ pub const POOL_START_DIFFICULTY: u64 = 8_192;
 /// Una granja detrás de una IP usa xmrig-proxy (`docs/XMRIG-PROXY.md`).
 pub const POOL_MAX_CONNECTIONS: usize = 1024;
 pub const POOL_MAX_PER_IP: usize = 16;
+/// A connection has this long to send its login. XMRig sends it as soon as
+/// it connects (behind the TLS proxy too: the proxy dials the Stratum only
+/// after its own handshake). Bug bounty 26/12/2026 (ZQ-09D): before, a socket
+/// that never sent a byte kept its slot for as long as it stayed open.
+pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// Pool mode: a logged-in connection without an accepted share for this long
+/// is closed. Vardiff asks for a share every [`POOL_SHARE_SECS`] and halves
+/// its difficulty down to the floor (4,096 hashes) when they do not come, so
+/// even a 25 H/s CPU misses the window less than once in a hundred times. A
+/// `keepalived` does not count: holding a slot of the pool costs work, which
+/// the pool then pays for like any other. Outside pool mode there is no such
+/// limit: a solo miner's shares (a 16th of a block) can be hours apart.
+pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Pool mode: connections still without a login, at once and from one IP.
+/// They count apart from the rest (ZQ-09D): with [`LOGIN_TIMEOUT`], idle
+/// sockets can neither pile up nor last.
+pub const POOL_MAX_PENDING: usize = 64;
+pub const POOL_MAX_PENDING_PER_IP: usize = 4;
 /// Modo pool: aciertos inválidos (no los viejos) que se le pasan a una
 /// conexión mientras sean menos de la mitad de los buenos. Después se corta.
 pub const POOL_INVALID_LIMIT: u32 = 10;
@@ -266,6 +289,12 @@ pub trait Backend: Send + Sync + 'static {
     fn tip_changed(&self) {}
     /// Modo pool: cerca de una vez por segundo (guarda lo que cambió).
     fn tick(&self) {}
+    /// Whether the job of `payout` has to be rebuilt now although the tip did
+    /// not change: in pool mode, a template made before anyone had a share
+    /// (bug bounty 26/12/2026, #22).
+    fn template_outdated(&self, _payout: &str) -> bool {
+        false
+    }
 }
 
 /// La cadena de Ironwood: el mempool y el runtime del nodo de siempre.
@@ -349,9 +378,18 @@ struct Job {
     seed: Vec<u8>,
     tip: String,
     created: Instant,
+    /// The nonces (extranonce and nonce) of the shares accepted on this job.
+    /// They live and go with the job, so a share is credited once for as
+    /// long as its job takes shares (ZQ-09C).
+    seen: Mutex<HashSet<u64>>,
 }
 
 impl Job {
+    /// The nonces of the shares accepted on this job ([`Job::seen`]).
+    fn accepted(&self) -> Result<std::sync::MutexGuard<'_, HashSet<u64>>, String> {
+        self.seen.lock().map_err(|_| "shares lock poisoned".to_string())
+    }
+
     fn blob(&self, chain_id: &str, extranonce: u32) -> Vec<u8> {
         let header = &self.block.header;
         pow::quantic_pow_blob_without_nonce(
@@ -391,7 +429,6 @@ struct Hub {
     recent: Mutex<VecDeque<Arc<Job>>>,
     /// Conexiones activas por dirección de cobro.
     miners: Mutex<HashMap<String, usize>>,
-    seen: Mutex<HashSet<(String, u64)>>,
     next_extranonce: AtomicU32,
     next_job: AtomicU64,
     engine: Mutex<Option<(Vec<u8>, Box<dyn PowEngine>)>>,
@@ -401,8 +438,76 @@ struct Hub {
     blocks: AtomicU64,
     /// Modo pool ([`Backend::pool_mode`]).
     pool: bool,
-    /// Modo pool: conexiones abiertas por IP ([`ip_key`]).
-    per_ip: Mutex<HashMap<[u8; 16], usize>>,
+    /// Modo pool: conexiones abiertas por IP ([`ip_key`]), y las que todavía
+    /// no hicieron login.
+    admissions: Mutex<Admissions>,
+    limits: Limits,
+}
+
+/// The time limits of a connection and the ceiling of those without a login
+/// (the tests shorten them).
+#[derive(Clone, Copy, Debug)]
+struct Limits {
+    login_timeout: Duration,
+    idle_timeout: Duration,
+    max_pending: usize,
+    max_pending_per_ip: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            login_timeout: LOGIN_TIMEOUT,
+            idle_timeout: POOL_IDLE_TIMEOUT,
+            max_pending: POOL_MAX_PENDING,
+            max_pending_per_ip: POOL_MAX_PENDING_PER_IP,
+        }
+    }
+}
+
+/// Pool mode: the connections open by IP, and those still without a login.
+#[derive(Default)]
+struct Admissions {
+    per_ip: HashMap<[u8; 16], usize>,
+    pending: usize,
+    pending_per_ip: HashMap<[u8; 16], usize>,
+}
+
+fn decrement(map: &mut HashMap<[u8; 16], usize>, ip: [u8; 16]) {
+    if let Some(count) = map.get_mut(&ip) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            map.remove(&ip);
+        }
+    }
+}
+
+/// Pool mode: a connection's place in [`Admissions`]. Its place among those
+/// without a login is given back at its login; the rest, when it closes.
+struct Admission {
+    hub: Arc<Hub>,
+    ip: [u8; 16],
+    pending: bool,
+}
+
+impl Admission {
+    fn logged_in(&mut self) {
+        if std::mem::take(&mut self.pending) {
+            if let Ok(mut open) = self.hub.admissions.lock() {
+                open.pending = open.pending.saturating_sub(1);
+                decrement(&mut open.pending_per_ip, self.ip);
+            }
+        }
+    }
+}
+
+impl Drop for Admission {
+    fn drop(&mut self) {
+        self.logged_in();
+        if let Ok(mut open) = self.hub.admissions.lock() {
+            decrement(&mut open.per_ip, self.ip);
+        }
+    }
 }
 
 impl Hub {
@@ -411,12 +516,12 @@ impl Hub {
         Self {
             chain_id: backend.chain_id().to_string(),
             pool: backend.pool_mode(),
-            per_ip: Mutex::new(HashMap::new()),
+            admissions: Mutex::new(Admissions::default()),
+            limits: Limits::default(),
             backend,
             current: Mutex::new(HashMap::new()),
             recent: Mutex::new(VecDeque::new()),
             miners: Mutex::new(HashMap::new()),
-            seen: Mutex::new(HashSet::new()),
             next_extranonce: AtomicU32::new(rand::random::<u32>() | 1),
             next_job: AtomicU64::new(1),
             engine: Mutex::new(None),
@@ -456,6 +561,7 @@ impl Hub {
             share_target,
             seed,
             created: Instant::now(),
+            seen: Mutex::new(HashSet::new()),
         });
         if let Ok(mut recent) = self.recent.lock() {
             recent.push_back(Arc::clone(&job));
@@ -530,13 +636,13 @@ impl Hub {
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or_else(|| "nonce must be 4 bytes of hex".to_string())?;
         let nonce = (u64::from(extranonce) << 32) | u64::from(u32::from_le_bytes(nonce_bytes));
-        if let Ok(mut seen) = self.seen.lock() {
-            if !seen.insert((job.id.clone(), nonce)) {
-                return Err("duplicate share".to_string());
-            }
-            if seen.len() > 100_000 {
-                seen.clear();
-            }
+        // Bug bounty 26/12/2026 (ZQ-09C): before, every submission entered
+        // one set of nonces for all jobs, wrong ones too, and the set was
+        // emptied whole past 100,000: junk could empty it and a share be
+        // credited twice. Now only a share that reaches its target enters,
+        // in its own job's set, which goes with the job.
+        if job.accepted()?.contains(&nonce) {
+            return Err("duplicate share".to_string());
         }
         let header = &job.block.header;
         let blob = pow::build_quantic_pow_input(
@@ -554,6 +660,17 @@ impl Hub {
         }
         if !difficulty::hash_meets_target(&hash, share_target) {
             return Err("low difficulty share".to_string());
+        }
+        {
+            // Checked again under the lock: the same share may have come
+            // twice at once.
+            let mut seen = job.accepted()?;
+            if seen.len() >= MAX_JOB_SHARES {
+                return Err(STALE.to_string());
+            }
+            if !seen.insert(nonce) {
+                return Err("duplicate share".to_string());
+            }
         }
         if let Some((miner, weight)) = credit {
             self.backend.pool_share(miner, weight, job.network_difficulty);
@@ -664,6 +781,11 @@ pub async fn serve_backend(bind: SocketAddr, backend: Arc<dyn Backend>) -> Resul
 pub(crate) async fn serve_listener(listener: TcpListener, backend: Arc<dyn Backend>) -> Result<(), String> {
     let hub = Arc::new(Hub::new(backend));
     let _ = HUB.set(Arc::clone(&hub));
+    serve_hub(listener, hub).await
+}
+
+/// [`serve_listener`] with a hub of its own (the tests keep it to look in).
+async fn serve_hub(listener: TcpListener, hub: Arc<Hub>) -> Result<(), String> {
     let next = hub.backend.storage().get_chain_height().unwrap_or(0).saturating_add(1);
     hub.warm(&pow::epoch_seed(&hub.chain_id, next));
     tokio::spawn(refresh_templates(Arc::clone(&hub)));
@@ -686,37 +808,75 @@ pub(crate) async fn serve_listener(listener: TcpListener, backend: Arc<dyn Backe
             drop(stream);
             continue;
         };
-        // Modo pool: un tope por IP, para que nadie ocupe todas las conexiones.
-        let ip = ip_key(peer.ip());
-        if hub.pool {
-            let Ok(mut open) = hub.per_ip.lock() else {
-                continue;
-            };
-            let count = open.entry(ip).or_insert(0);
-            if *count >= POOL_MAX_PER_IP {
-                tracing::debug!(target: "zoka.stratum", "miner {peer}: too many connections from that IP");
-                drop(stream);
-                continue;
+        // Modo pool: un tope por IP, para que nadie ocupe todas las conexiones,
+        // y otro más bajo para las que todavía no hicieron login.
+        let admission = if hub.pool {
+            match hub.admit(ip_key(peer.ip())) {
+                Ok(admission) => Some(admission),
+                Err(why) => {
+                    tracing::debug!(target: "zoka.stratum", "miner {peer}: {why}");
+                    drop(stream);
+                    continue;
+                }
             }
-            *count += 1;
-        }
+        } else {
+            None
+        };
         let hub = Arc::clone(&hub);
         tokio::spawn(async move {
-            if let Err(error) = session(Arc::clone(&hub), stream).await {
+            if let Err(error) = session(hub, stream, admission).await {
                 tracing::debug!(target: "zoka.stratum", "miner {peer}: {error}");
-            }
-            if hub.pool {
-                if let Ok(mut open) = hub.per_ip.lock() {
-                    if let Some(count) = open.get_mut(&ip) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            open.remove(&ip);
-                        }
-                    }
-                }
             }
             drop(slot);
         });
+    }
+}
+
+impl Hub {
+    /// Pool mode: a place for a new connection from `ip`, or why there is
+    /// none: [`POOL_MAX_PER_IP`] open, or too many still without a login.
+    fn admit(self: &Arc<Self>, ip: [u8; 16]) -> Result<Admission, &'static str> {
+        let mut open = self.admissions.lock().map_err(|_| "admissions lock poisoned")?;
+        if open.per_ip.get(&ip).copied().unwrap_or(0) >= POOL_MAX_PER_IP {
+            return Err("too many connections from that IP");
+        }
+        if open.pending >= self.limits.max_pending
+            || open.pending_per_ip.get(&ip).copied().unwrap_or(0) >= self.limits.max_pending_per_ip
+        {
+            return Err("too many connections waiting for their login");
+        }
+        *open.per_ip.entry(ip).or_default() += 1;
+        *open.pending_per_ip.entry(ip).or_default() += 1;
+        open.pending += 1;
+        Ok(Admission {
+            hub: Arc::clone(self),
+            ip,
+            pending: true,
+        })
+    }
+}
+
+/// Clears cached jobs and pauses Stratum template refreshes while the node is
+/// not ready (partitioned or behind peers); returns whether mining may proceed.
+fn pause_on_not_ready(hub: &Hub, ready: Result<(), String>, paused: &mut bool) -> bool {
+    match ready {
+        Ok(()) => {
+            if *paused {
+                tracing::info!(target: "zoka.stratum", "Stratum mining resumed");
+                *paused = false;
+            }
+            true
+        }
+        Err(reason) => {
+            if let Ok(mut jobs) = hub.current.lock() {
+                jobs.clear();
+            }
+            if !*paused {
+                tracing::warn!(target: "zoka.stratum", "Stratum mining paused: {reason}");
+                *paused = true;
+            }
+            false
+        }
     }
 }
 
@@ -725,6 +885,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, backend: Arc<dyn Backe
 async fn refresh_templates(hub: Arc<Hub>) {
     // Modo pool: la punta que el pool ya revisó.
     let mut reviewed: Option<String> = None;
+    let mut paused = false;
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         // Una cadena vacía no tiene punta guardada (dice "0"): sus plantillas
@@ -755,6 +916,15 @@ async fn refresh_templates(hub: Arc<Hub>) {
             .lock()
             .map(|miners| miners.iter().filter(|(_, count)| **count > 0).map(|(address, _)| address.clone()).collect())
             .unwrap_or_default();
+        if !active.is_empty() {
+            let checker = Arc::clone(&hub);
+            let ready = tokio::task::spawn_blocking(move || checker.backend.ready())
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            if !pause_on_not_ready(&hub, ready, &mut paused) {
+                continue;
+            }
+        }
         for key in active {
             let stale = hub
                 .current
@@ -762,7 +932,16 @@ async fn refresh_templates(hub: Arc<Hub>) {
                 .ok()
                 .and_then(|jobs| jobs.get(&key).cloned())
                 .is_none_or(|job| job.tip != tip || job.created.elapsed() >= refresh);
-            if !stale {
+            // Pool mode: the first template of a new pool pays the connected
+            // miners; it gives way as soon as somebody has a share (#22).
+            let outdated = hub.pool && !stale && {
+                let backend = Arc::clone(&hub.backend);
+                let payout = key.clone();
+                tokio::task::spawn_blocking(move || backend.template_outdated(&payout))
+                    .await
+                    .unwrap_or(false)
+            };
+            if !stale && !outdated {
                 continue;
             }
             let builder = Arc::clone(&hub);
@@ -770,8 +949,15 @@ async fn refresh_templates(hub: Arc<Hub>) {
             match tokio::task::spawn_blocking(move || builder.build_job(&payout)).await {
                 Ok(Ok(job)) => {
                     hub.warm(&job.seed);
-                    if let Ok(mut jobs) = hub.current.lock() {
-                        jobs.insert(key.clone(), job);
+                    // Not for an address whose last miner left meanwhile: its
+                    // job would stay behind (miners, then current: the order
+                    // of release_payout).
+                    if let Ok(miners) = hub.miners.lock() {
+                        if miners.contains_key(&key) {
+                            if let Ok(mut jobs) = hub.current.lock() {
+                                jobs.insert(key.clone(), job);
+                            }
+                        }
                     }
                     let _ = hub.jobs.send(key);
                 }
@@ -780,6 +966,62 @@ async fn refresh_templates(hub: Arc<Hub>) {
             }
         }
     }
+}
+
+/// How much a [`LineReader`] asks the socket for at a time.
+const READ_CHUNK: usize = 4 * 1024;
+
+/// A miner's lines, none longer than [`MAX_LINE_BYTES`]. Bug bounty
+/// 26/12/2026 (ZQ-09A): `BufReader::lines` keeps a line without a newline
+/// whole until its newline comes, and the limit was checked only then: one
+/// connection could fill the node's memory with a single endless line. This
+/// one gives up as soon as the line passes the limit, holding at most the
+/// limit and one chunk.
+struct LineReader<R> {
+    reader: R,
+    buffer: Vec<u8>,
+}
+
+impl<R: AsyncRead + Unpin> LineReader<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// The next line without its `\n` or `\r\n`, or `None` once the miner
+    /// closed (a last line without a newline still counts). Cancel safe, as
+    /// `Lines::next_line` is: what a cancelled call read stays in the buffer.
+    async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        loop {
+            if let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                let mut line: Vec<u8> = self.buffer.drain(..=end).collect();
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                return text(line).map(Some);
+            }
+            if self.buffer.len() > MAX_LINE_BYTES {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+            }
+            let mut chunk = [0u8; READ_CHUNK];
+            let read = self.reader.read(&mut chunk).await?;
+            if read == 0 {
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                }
+                return text(std::mem::take(&mut self.buffer)).map(Some);
+            }
+            self.buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
+}
+
+fn text(line: Vec<u8>) -> std::io::Result<String> {
+    String::from_utf8(line)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
 }
 
 async fn send(writer: &mut tokio::net::tcp::OwnedWriteHalf, message: &Value) -> Result<(), String> {
@@ -837,6 +1079,10 @@ fn job_params(hub: &Hub, job: &Arc<Job>, extranonce: u32, pool: &mut Option<Pool
     session.next_wire += 1;
     let wire = format!("{}-{:x}", job.id, session.next_wire);
     let params = job.notification(&hub.chain_id, extranonce, &wire, &target);
+    // Bug bounty ZB-CGFWMH / ZB-ZKPR0P: never keep two live difficulty targets
+    // for the same job template, or a miner can test both thresholds and earn
+    // 2-5x its work by picking the highest difficulty each share passes.
+    session.sent.retain(|sent| sent.job.id != job.id);
     session.sent.push_back(SentJob {
         wire,
         job: Arc::clone(job),
@@ -857,27 +1103,19 @@ fn job_key(job: &Job, pool: &Option<PoolSession>) -> (String, u64) {
     (job.id.clone(), difficulty)
 }
 
-async fn session(hub: Arc<Hub>, stream: TcpStream) -> Result<(), String> {
+async fn session(hub: Arc<Hub>, stream: TcpStream, mut admission: Option<Admission>) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
     let extranonce = hub.next_extranonce.fetch_add(1, Ordering::Relaxed);
     let mut payout: Option<String> = None;
     let mut pool: Option<PoolSession> = None;
-    let result = session_loop(&hub, stream, extranonce, &mut payout, &mut pool).await;
+    let result = session_loop(&hub, stream, extranonce, &mut payout, &mut pool, &mut admission).await;
     if let Some(session) = pool {
         hub.backend.pool_connection(&session.miner, false);
     }
     // Pase lo que pase, el minero deja de contar para su direccion de cobro.
     if let Some(key) = payout {
         if let Ok(mut miners) = hub.miners.lock() {
-            if let Some(count) = miners.get_mut(&key) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    miners.remove(&key);
-                    if let Ok(mut jobs) = hub.current.lock() {
-                        jobs.remove(&key);
-                    }
-                }
-            }
+            release_payout(&mut miners, &hub, &key);
         }
     }
     result
@@ -889,11 +1127,17 @@ async fn session_loop(
     extranonce: u32,
     payout: &mut Option<String>,
     pool: &mut Option<PoolSession>,
+    admission: &mut Option<Admission>,
 ) -> Result<(), String> {
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
+    let mut lines = LineReader::new(reader);
     let mut jobs = hub.jobs.subscribe();
     let session_id = format!("{extranonce:08x}");
+    // Bug bounty 26/12/2026 (ZQ-09D): the login comes within LOGIN_TIMEOUT
+    // and, in pool mode, an accepted share within the idle limit after it
+    // (or after the last one); otherwise the connection gives its slot back.
+    let login_deadline = tokio::time::Instant::now() + hub.limits.login_timeout;
+    let mut worked = tokio::time::Instant::now();
     // Mientras se contesta un acierto, los avisos de trabajo se acumulan, y
     // cada uno manda el trabajo vigente: XMRig, al ver dos veces el mismo, se
     // desconecta («duplicate job received, reconnect»).
@@ -923,6 +1167,12 @@ async fn session_loop(
                         let first = payout.is_none();
                         match login(hub, &params, payout, pool).await? {
                             Ok(job) => {
+                                if first {
+                                    if let Some(admission) = admission.as_mut() {
+                                        admission.logged_in();
+                                    }
+                                    worked = tokio::time::Instant::now();
+                                }
                                 let (params, key) = job_params(hub, &job, extranonce, pool);
                                 sent_job = Some(key);
                                 json!({
@@ -986,6 +1236,7 @@ async fn session_loop(
                                     session.valid = session.valid.saturating_add(1);
                                     let network = session.sent.back().map_or(0, |sent| sent.job.network_difficulty);
                                     retarget = session.vardiff.share(Instant::now(), network);
+                                    worked = tokio::time::Instant::now();
                                 }
                                 json!({"id": id, "jsonrpc": "2.0", "error": null, "result": {"status": "OK"}})
                             }
@@ -1045,6 +1296,12 @@ async fn session_loop(
                     sent_job = Some(key);
                 }
             }
+            _ = tokio::time::sleep_until(login_deadline), if payout.is_none() => {
+                return Err("no login in time".to_string());
+            }
+            _ = tokio::time::sleep_until(worked + hub.limits.idle_timeout), if pool.is_some() => {
+                return Err("no accepted share in time".to_string());
+            }
         }
     }
 }
@@ -1066,6 +1323,44 @@ pub fn worker_name(raw: &str) -> String {
     }
 }
 
+/// Whether a login for `key` passes [`Backend::max_payout_addresses`]: a new
+/// address takes a slot, but the address it leaves (`previous`) gives its
+/// slot back if this connection was its only miner.
+fn too_many_payouts(miners: &HashMap<String, usize>, key: &str, previous: Option<&str>, limit: usize) -> bool {
+    if miners.contains_key(key) {
+        return false;
+    }
+    let freed = previous.is_some_and(|previous| previous != key && miners.get(previous).is_some_and(|count| *count <= 1));
+    miners.len() - usize::from(freed) >= limit
+}
+
+/// A connection stops mining for `key`: with its last miner, the address and
+/// its job go, and so does its slot of [`Backend::max_payout_addresses`].
+/// Bug bounty 26/12/2026: before, a login with another address on the same
+/// connection left the old one counted at zero for good, so 16 logins on one
+/// connection kept every other address out of the node.
+fn release_payout(miners: &mut HashMap<String, usize>, hub: &Hub, key: &str) {
+    if let Some(count) = miners.get_mut(key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            miners.remove(key);
+            if let Ok(mut jobs) = hub.current.lock() {
+                jobs.remove(key);
+            }
+        }
+    }
+}
+
+/// Drops a template cached for `key` if no miner owns `key` under `miners`.
+/// Keeps lock order `miners` -> `current`, matching [`release_payout`].
+fn drop_unowned_job(miners: &HashMap<String, usize>, hub: &Hub, key: &str) {
+    if !miners.contains_key(key) {
+        if let Ok(mut jobs) = hub.current.lock() {
+            jobs.remove(key);
+        }
+    }
+}
+
 /// Un login: el trabajo de la conexión, o el error para el minero (el `Err`
 /// de afuera es un error de la conexión).
 async fn login(
@@ -1084,6 +1379,7 @@ async fn login(
         .unwrap_or("")
         .to_string();
     let resolver = Arc::clone(hub);
+    let previous = payout.clone();
     let built = tokio::task::spawn_blocking(move || {
         resolver.backend.ready()?;
         // Modo pool: el login tiene que ser una dirección; la conexión cuenta
@@ -1103,7 +1399,7 @@ async fn login(
             let busy = resolver
                 .miners
                 .lock()
-                .map(|miners| miners.len() >= resolver.backend.max_payout_addresses() && !miners.contains_key(&key))
+                .map(|miners| too_many_payouts(&miners, &key, previous.as_deref(), resolver.backend.max_payout_addresses()))
                 .unwrap_or(true);
             if busy {
                 return Err("too many payout addresses on this node".to_string());
@@ -1127,17 +1423,17 @@ async fn login(
     hub.warm(&job.seed);
     if payout.as_deref() != Some(key.as_str()) {
         let mut miners = hub.miners.lock().map_err(|_| "miners lock poisoned".to_string())?;
-        if miners.len() >= hub.backend.max_payout_addresses() && !miners.contains_key(&key) {
+        if too_many_payouts(&miners, &key, payout.as_deref(), hub.backend.max_payout_addresses()) {
+            // `job_for` may have cached a template before this lock; clear it if unowned.
+            drop_unowned_job(&miners, hub, &key);
             drop(miners);
             if let Some(miner) = &miner {
                 hub.backend.pool_connection(miner, false);
             }
             return Ok(Err("too many payout addresses on this node".to_string()));
         }
-        if let Some(previous) = payout.as_ref() {
-            if let Some(count) = miners.get_mut(previous) {
-                *count = count.saturating_sub(1);
-            }
+        if let Some(previous) = payout.as_deref() {
+            release_payout(&mut miners, hub, previous);
         }
         *miners.entry(key.clone()).or_insert(0) += 1;
         *payout = Some(key);
@@ -1226,6 +1522,31 @@ mod tests {
         assert_eq!(worker_name(&"a".repeat(80)).len(), 32);
     }
 
+    // ZQ-09A: lines come without their `\n` or `\r\n`, the last one even
+    // without a newline; a line past MAX_LINE_BYTES is an error as soon as it
+    // passes the limit, with no wait for its newline, and the reader never
+    // holds much more than the limit.
+    #[tokio::test]
+    async fn lines_are_read_up_to_the_limit() {
+        let input = b"{\"id\":1}\r\n{\"id\":2}\n\nlast".to_vec();
+        let mut lines = LineReader::new(input.as_slice());
+        for expected in ["{\"id\":1}", "{\"id\":2}", "", "last"] {
+            assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(expected));
+        }
+        assert_eq!(lines.next_line().await.unwrap(), None);
+        let mut fits = vec![b'a'; MAX_LINE_BYTES];
+        fits.push(b'\n');
+        let line = LineReader::new(fits.as_slice()).next_line().await.unwrap();
+        assert_eq!(line.map(|line| line.len()), Some(MAX_LINE_BYTES));
+        let endless = vec![b'a'; 64 * MAX_LINE_BYTES];
+        let mut lines = LineReader::new(endless.as_slice());
+        let error = lines.next_line().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(lines.buffer.len() <= MAX_LINE_BYTES + READ_CHUNK, "{}", lines.buffer.len());
+        assert!(lines.buffer.capacity() <= 2 * (MAX_LINE_BYTES + READ_CHUNK), "{}", lines.buffer.capacity());
+        assert!(LineReader::new(&[0xff, b'\n'][..]).next_line().await.is_err(), "not UTF-8");
+    }
+
     // Las conexiones de una IPv6 cuentan por su /64; las IPv4, cada una.
     #[test]
     fn connections_count_by_ip_or_by_ipv6_prefix() {
@@ -1246,5 +1567,677 @@ mod tests {
         for login in ["x", "worker1", "rig-01", "zka1abc", ""] {
             assert!(!looks_like_quantic_address(login), "{login}");
         }
+    }
+}
+
+/// Pruebas de la auditoría de disponibilidad (26/12/2026). Cada una en su
+/// propio proceso (`--exact`): el `HUB` es uno por proceso.
+
+/// Audit: the difficulty a Stratum job's 8-byte target stands for.
+#[cfg(all(test, feature = "quantic-pq"))]
+pub(crate) fn aud_target_difficulty(job: &Value) -> u64 {
+    let target: [u8; 8] = hex::decode(job["target"].as_str().unwrap_or("")).ok().and_then(|b| b.try_into().ok()).unwrap_or([0xff; 8]);
+    u64::MAX / u64::from_le_bytes(target).max(1)
+}
+
+#[cfg(all(test, feature = "quantic-pq"))]
+mod aud_disponibilidad {
+    use super::*;
+    use crate::quantic::{
+        stark::{
+            protocol::{ledger::REGTEST_COINBASE_OUTPUTS_HEIGHT, wallet::Account},
+            Profile,
+        },
+        stark_api::NodeState,
+        stark_cli::open_db,
+        stark_pool::{Pool, PoolConfig},
+        stark_stratum::StarkBackend,
+    };
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+
+    const P: Profile = Profile::REGTEST;
+    type Lines = tokio::io::Lines<BufReader<OwnedReadHalf>>;
+
+    fn state(dir: &tempfile::TempDir) -> NodeState {
+        let (db, _) = open_db(&dir.path().join("chain"), Some(P)).unwrap();
+        NodeState::new(Arc::new(db)).unwrap()
+    }
+
+    async fn connect(bind: SocketAddr) -> (OwnedWriteHalf, Lines) {
+        let (reader, writer) = TcpStream::connect(bind).await.unwrap().into_split();
+        (writer, BufReader::new(reader).lines())
+    }
+
+    /// The reply to `request`, keeping the latest job notification.
+    async fn call(writer: &mut OwnedWriteHalf, lines: &mut Lines, request: Value, latest: &mut Option<Value>) -> Value {
+        let mut line = request.to_string();
+        line.push('\n');
+        writer.write_all(line.as_bytes()).await.unwrap();
+        loop {
+            let reply = tokio::time::timeout(Duration::from_secs(120), lines.next_line())
+                .await
+                .expect("stratum reply")
+                .unwrap()
+                .expect("connection open");
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            if reply["method"] == "job" {
+                *latest = Some(reply["params"].clone());
+                continue;
+            }
+            return reply;
+        }
+    }
+
+    fn solve(job: &Value) -> (String, String) {
+        solve_from(job, 0)
+    }
+
+    fn solve_from(job: &Value, start: u32) -> (String, String) {
+        let mut blob = hex::decode(job["blob"].as_str().unwrap()).unwrap();
+        let seed = hex::decode(job["seed_hash"].as_str().unwrap()).unwrap();
+        let target: [u8; 8] = hex::decode(job["target"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let target = u64::from_le_bytes(target);
+        let engine = pow::build_engine(P.pow_algorithm(), &seed).unwrap();
+        let offset = pow::QUANTIC_POW_NONCE_OFFSET;
+        for nonce in start.. {
+            blob[offset..offset + 4].copy_from_slice(&nonce.to_le_bytes());
+            let hash = engine.calculate_hash(&blob).unwrap();
+            if u64::from_le_bytes(hash[24..32].try_into().unwrap()) < target {
+                return (hex::encode(nonce.to_le_bytes()), hex::encode(hash));
+            }
+        }
+        unreachable!()
+    }
+
+    fn rss() -> u64 {
+        let pid = sysinfo::get_current_pid().unwrap();
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        sys.process(pid).unwrap().memory()
+    }
+
+    /// ZQ-09A (bug bounty 26/12/2026): before, a line without a newline was
+    /// kept whole, because MAX_LINE_BYTES was checked only at its newline
+    /// (256 MiB took 256 MiB of the node's memory). Now the connection is cut
+    /// as soon as its line passes the limit. Control: 9000 bytes with a
+    /// newline close it as before. The login timeout is long here, so it is
+    /// not what closes them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zq09a_a_line_without_newline_is_cut_at_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        let backend = Arc::new(StarkBackend::new(state, None).unwrap());
+        let limits = Limits { login_timeout: Duration::from_secs(600), ..Limits::default() };
+        let (bind, _hub) = serve_with(backend, limits).await;
+        let gone = |read: &Result<std::io::Result<Option<String>>, tokio::time::error::Elapsed>| matches!(read, Ok(Ok(None)) | Ok(Err(_)));
+        let (mut writer, mut lines) = connect(bind).await;
+        writer.write_all(&vec![b'a'; 9000]).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
+        assert!(gone(&closed), "{closed:?}");
+        let before = rss();
+        let (mut writer, mut lines) = connect(bind).await;
+        let chunk = vec![b'a'; 1 << 20];
+        let mut sent = 0usize;
+        for _ in 0..256 {
+            match tokio::time::timeout(Duration::from_secs(5), writer.write_all(&chunk)).await {
+                Ok(Ok(())) => sent += chunk.len(),
+                _ => break,
+            }
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
+        eprintln!(
+            "ZQ-09A 256 MiB without a newline: {} MiB went in before the cut; process memory {} MiB -> {} MiB",
+            sent >> 20,
+            before >> 20,
+            rss() >> 20
+        );
+        assert!(sent < 64 << 20, "{sent} bytes went in");
+        assert!(gone(&closed), "{closed:?}");
+    }
+
+    /// Payout slots (Stratum without --pool, bug bounty 26/12/2026): before,
+    /// a login with another address on the same connection left the old one
+    /// counted at zero, and nothing removed it: 16 logins on one connection
+    /// kept every other address out for good. Now an address and its job go
+    /// with their last miner. Control: 16 miners with 16 addresses still
+    /// keep a 17th out, and one of them may move to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zq09_payout_slots_are_given_back_on_relogin() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        let backend = Arc::new(StarkBackend::new(state, None).unwrap());
+        let (bind, hub) = serve_with(backend, Limits::default()).await;
+        let addresses: Vec<String> = (0..17u8)
+            .map(|i| Account::from_seed(&[100 + i; 32], 3, 0).unwrap().address().encode().unwrap())
+            .collect();
+        let count = |hub: &Hub| {
+            let miners = hub.miners.lock().unwrap();
+            (miners.len(), miners.values().filter(|c| **c == 0).count())
+        };
+        let jobs = |hub: &Hub| hub.current.lock().unwrap().len();
+        let login = |i: usize, address: &str| json!({"id": i, "method": "login", "params": {"login": address, "pass": "x"}});
+        let (mut writer, mut lines) = connect(bind).await;
+        let mut latest = None;
+        for (i, address) in addresses.iter().enumerate() {
+            let reply = call(&mut writer, &mut lines, login(i, address), &mut latest).await;
+            assert!(reply["error"].is_null(), "login {i}: {reply}");
+        }
+        assert_eq!((count(&hub), jobs(&hub)), ((1, 0), 1), "one connection, one address and its job");
+        drop(writer);
+        drop(lines);
+        assert!(eventually(|| count(&hub) == (0, 0) && jobs(&hub) == 0).await, "{:?}", count(&hub));
+
+        let mut keep = Vec::new();
+        for (i, address) in addresses.iter().take(MAX_PAYOUT_ADDRESSES).enumerate() {
+            let (mut writer, mut lines) = connect(bind).await;
+            let reply = call(&mut writer, &mut lines, login(100 + i, address), &mut latest).await;
+            assert!(reply["error"].is_null(), "miner {i}: {reply}");
+            keep.push((writer, lines));
+        }
+        let (mut writer, mut lines) = connect(bind).await;
+        let refused = call(&mut writer, &mut lines, login(200, &addresses[16]), &mut latest).await;
+        assert!(refused["error"]["message"].as_str().unwrap().contains("too many payout addresses"), "{refused}");
+        let (writer, lines) = &mut keep[0];
+        let moved = call(writer, lines, login(201, &addresses[16]), &mut latest).await;
+        assert!(moved["error"].is_null(), "{moved}");
+        assert_eq!((count(&hub), jobs(&hub)), ((MAX_PAYOUT_ADDRESSES, 0), MAX_PAYOUT_ADDRESSES));
+
+        // A rejected login after `job_for` cached a template must drop the unowned job,
+        // without touching a job that an active miner owns.
+        let orphan = "orphan-payout-key";
+        let owner = &addresses[16];
+        let template = hub.current.lock().unwrap().get(owner).cloned().unwrap();
+        hub.current.lock().unwrap().insert(orphan.to_string(), Arc::clone(&template));
+        {
+            let miners = hub.miners.lock().unwrap();
+            drop_unowned_job(&miners, &hub, orphan);
+            drop_unowned_job(&miners, &hub, owner);
+        }
+        assert!(!hub.current.lock().unwrap().contains_key(orphan));
+        assert!(hub.current.lock().unwrap().contains_key(owner));
+
+        // Falling out of step pauses refreshes and clears cached jobs until ready again.
+        let mut paused = false;
+        assert!(!pause_on_not_ready(&hub, Err("node behind peers".into()), &mut paused));
+        assert!(paused);
+        assert!(hub.current.lock().unwrap().is_empty());
+        assert!(pause_on_not_ready(&hub, Ok(()), &mut paused));
+        assert!(!paused);
+    }
+
+    /// ZQ-09C (bug bounty 26/12/2026): before, every submission, wrong ones
+    /// too, entered one set of nonces for all jobs, and the set was emptied
+    /// whole past 100,000: junk could empty it and a share already credited
+    /// was credited again. Now each job keeps the nonces of its accepted
+    /// shares while it takes shares; junk never enters, and a full job takes
+    /// no new share. The job is filled directly here; over the network that
+    /// costs 65,536 real shares.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn zq09c_a_share_is_credited_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        mined_to_pool_start(&state);
+        let alice = Account::from_seed(&[81; 32], 3, 0).unwrap();
+        let mallory = Account::from_seed(&[82; 32], 3, 0).unwrap();
+        let config = PoolConfig { stratum: "127.0.0.1:3333".into(), ..PoolConfig::default() };
+        let pool = Pool::open(state.storage.clone(), P, config).unwrap();
+        let backend = Arc::new(StarkBackend::new(state.clone(), None).unwrap().with_pool(Arc::clone(&pool)).unwrap());
+        let (bind, hub) = serve_with(backend, Limits::default()).await;
+        // The job behind a connection's job id ("<job>-<n>").
+        let job_of = |wire: &Value| hub.find_job(wire.as_str().unwrap().split('-').next().unwrap()).unwrap();
+
+        let (mut aw, mut al) = connect(bind).await;
+        let mut alatest = None;
+        let login = call(&mut aw, &mut al, json!({"id":1,"method":"login","params":{"login":alice.address().encode().unwrap(),"pass":"x"}}), &mut alatest).await;
+        assert!(login["error"].is_null(), "{login}");
+        let session = login["result"]["id"].as_str().unwrap().to_string();
+        let job = login["result"]["job"].clone();
+        let (nonce, result) = solve(&job);
+        let submit = json!({"id":2,"method":"submit","params":{"id":session,"job_id":job["job_id"],"nonce":nonce,"result":result}});
+        let ok = call(&mut aw, &mut al, submit.clone(), &mut alatest).await;
+        assert_eq!(ok["result"]["status"], "OK", "{ok}");
+        let key = alice.address().short().unwrap();
+        let tip = state.storage.get_chain_height().unwrap();
+        let before = pool.miner(&key, tip).unwrap().unwrap();
+        let dup = call(&mut aw, &mut al, submit.clone(), &mut alatest).await;
+        assert_eq!(dup["error"]["message"], "duplicate share", "{dup}");
+        let ajob = job_of(&job["job_id"]);
+        assert_eq!(ajob.accepted().unwrap().len(), 1, "Alice's one share");
+
+        // Mallory, no work at all: her wrong result is refused each time and
+        // her nonce is not recorded.
+        let (mut mw, mut ml) = connect(bind).await;
+        let mut mlatest = None;
+        let login = call(&mut mw, &mut ml, json!({"id":1,"method":"login","params":{"login":mallory.address().encode().unwrap(),"pass":"x"}}), &mut mlatest).await;
+        assert!(login["error"].is_null(), "{login}");
+        let msession = login["result"]["id"].as_str().unwrap().to_string();
+        let extranonce = u64::from_str_radix(&msession, 16).unwrap();
+        let mjob = login["result"]["job"].clone();
+        let junk = json!({"id":3,"method":"submit","params":{"id":msession,"job_id":mjob["job_id"],"nonce":hex::encode(7u32.to_le_bytes()),"result":"00".repeat(32)}});
+        for _ in 0..2 {
+            let refused = call(&mut mw, &mut ml, junk.clone(), &mut mlatest).await;
+            assert!(refused["error"]["message"].as_str().unwrap().contains("does not match"), "{refused}");
+        }
+        assert!(!job_of(&mjob["job_id"]).accepted().unwrap().contains(&((extranonce << 32) | 7)), "junk is not recorded");
+
+        // Alice's job full: her share is still a duplicate and weighs nothing
+        // again...
+        {
+            let mut seen = ajob.accepted().unwrap();
+            let mut n = 0;
+            while seen.len() < MAX_JOB_SHARES {
+                seen.insert(u64::MAX - n);
+                n += 1;
+            }
+        }
+        let replay = call(&mut aw, &mut al, submit, &mut alatest).await;
+        assert_eq!(replay["error"]["message"], "duplicate share", "{replay}");
+        let after = pool.miner(&key, tip).unwrap().unwrap();
+        assert_eq!(after["window_difficulty"], before["window_difficulty"]);
+        // ...and a new share on it is stale, as if the job were gone.
+        let first = u32::from_le_bytes(hex::decode(&nonce).unwrap().try_into().unwrap());
+        let (late, late_result) = solve_from(&job, first + 1);
+        let full = call(&mut aw, &mut al, json!({"id":4,"method":"submit","params":{"id":session,"job_id":job["job_id"],"nonce":late,"result":late_result}}), &mut alatest).await;
+        assert_eq!(full["error"]["message"], STALE, "{full}");
+        assert_eq!(ajob.accepted().unwrap().len(), MAX_JOB_SHARES);
+        assert_eq!(pool.miner(&key, tip).unwrap().unwrap()["window_difficulty"], before["window_difficulty"]);
+    }
+
+    /// Share accounting: an accepted share weighs the difficulty its job was
+    /// sent with; the same nonce and result on another connection (another
+    /// extranonce) or with a job never sent to it earn nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_share_accounting_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        mined_to_pool_start(&state);
+        let alice = Account::from_seed(&[91; 32], 3, 0).unwrap();
+        let mallory = Account::from_seed(&[92; 32], 3, 0).unwrap();
+        let config = PoolConfig { stratum: "127.0.0.1:3333".into(), ..PoolConfig::default() };
+        let pool = Pool::open(state.storage.clone(), P, config).unwrap();
+        let backend = Arc::new(StarkBackend::new(state.clone(), None).unwrap().with_pool(Arc::clone(&pool)).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = listener.local_addr().unwrap();
+        tokio::spawn(serve_listener(listener, backend));
+        let (mut aw, mut al) = connect(bind).await;
+        let mut alatest = None;
+        let login = call(&mut aw, &mut al, json!({"id":1,"method":"login","params":{"login":alice.address().encode().unwrap(),"pass":"x"}}), &mut alatest).await;
+        let asession = login["result"]["id"].as_str().unwrap().to_string();
+        let ajob = login["result"]["job"].clone();
+        let (mut mw, mut ml) = connect(bind).await;
+        let mut mlatest = None;
+        let login = call(&mut mw, &mut ml, json!({"id":1,"method":"login","params":{"login":mallory.address().encode().unwrap(),"pass":"x"}}), &mut mlatest).await;
+        let msession = login["result"]["id"].as_str().unwrap().to_string();
+        let mjob = login["result"]["job"].clone();
+        let (nonce, result) = solve(&ajob);
+        let tip = || state.storage.get_chain_height().unwrap();
+        let weight = |key: &str| {
+            pool.miner(key, tip()).unwrap().map(|m| m["window_difficulty"].clone()).unwrap_or(Value::Null)
+        };
+        let akey = alice.address().short().unwrap();
+        let mkey = mallory.address().short().unwrap();
+        // Mallory first, with Alice's work: on its own job, and on Alice's.
+        let own = call(&mut mw, &mut ml, json!({"id":2,"method":"submit","params":{"id":msession,"job_id":mjob["job_id"],"nonce":nonce,"result":result}}), &mut mlatest).await;
+        let theirs = call(&mut mw, &mut ml, json!({"id":3,"method":"submit","params":{"id":msession,"job_id":ajob["job_id"],"nonce":nonce,"result":result}}), &mut mlatest).await;
+        let low = call(&mut mw, &mut ml, json!({"id":4,"method":"submit","params":{"id":msession,"job_id":mjob["job_id"],"nonce":"ffffffff","result":""}}), &mut mlatest).await;
+        eprintln!(
+            "AUD aciertos: el trabajo de Alice en la conexión de Mallory: con su trabajo -> {} ; con el de Alice -> {} ; un nonce cualquiera sin resultado -> {}",
+            own["error"]["message"], theirs["error"]["message"], low["error"]["message"]
+        );
+        let ok = call(&mut aw, &mut al, json!({"id":2,"method":"submit","params":{"id":asession,"job_id":ajob["job_id"],"nonce":nonce,"result":result}}), &mut alatest).await;
+        eprintln!(
+            "AUD aciertos: Alice con su trabajo -> {}; dificultad del trabajo {}; peso en la ventana: Alice {} , Mallory {}",
+            ok["result"]["status"],
+            crate::quantic::stratum::aud_target_difficulty(&ajob),
+            weight(&akey),
+            weight(&mkey)
+        );
+    }
+
+    /// Drains what the server sent for `secs` seconds, keeping the latest job.
+    async fn drain(lines: &mut Lines, secs: u64, latest: &mut Option<Value>) {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match tokio::time::timeout(left, lines.next_line()).await {
+                Ok(Ok(Some(line))) => {
+                    let notice: Value = serde_json::from_str(&line).unwrap();
+                    if notice["method"] == "job" {
+                        *latest = Some(notice["params"].clone());
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn mined_to_pool_start(state: &NodeState) {
+        let solo = Account::from_seed(&[84; 32], 3, 0).unwrap();
+        let first = StarkBackend::new(state.clone(), None).unwrap();
+        let solo_full = solo.address().encode().unwrap();
+        while state.tip().unwrap().block_height + 1 < u64::from(REGTEST_COINBASE_OUTPUTS_HEIGHT) {
+            let (mut block, _) = first.template(&solo_full).unwrap();
+            let parent = state.tip().unwrap();
+            let target = crate::quantic::compact_target_for_child(&state.storage, P.chain_id, &parent).unwrap();
+            crate::quantic::solve_pow(P.chain_id, &mut block, target).unwrap();
+            crate::state::chain::apply_block(&state.storage, P.chain_id, &block).unwrap();
+        }
+    }
+
+    /// Who a block's coinbase pays among `accounts`, in atoms (index -> value).
+    fn paid(block: &Block, accounts: &[&Account]) -> (usize, Vec<u64>) {
+        let cb = crate::quantic::stark::decode(block).unwrap().remove(0);
+        let mut values = vec![0u64; accounts.len()];
+        for (i, commitment) in cb.statement.commitments.iter().enumerate() {
+            for (k, account) in accounts.iter().enumerate() {
+                if let Ok((note, _)) = account.receive(*commitment, &cb.envelopes[i]) {
+                    values[k] += note.value;
+                }
+            }
+        }
+        (cb.statement.commitments.len(), values)
+    }
+
+    /// ZQ-09B: in a pool, rotating logins on one connection counts one miner
+    /// (control), but miners connected without work share the first block
+    /// while the window is empty; once it has shares, they get nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_zq09b_login_rotation_and_the_first_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        mined_to_pool_start(&state);
+        let config = PoolConfig { stratum: "127.0.0.1:3333".into(), ..PoolConfig::default() };
+        let pool = Pool::open(state.storage.clone(), P, config).unwrap();
+        let backend = Arc::new(StarkBackend::new(state.clone(), None).unwrap().with_pool(Arc::clone(&pool)).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = listener.local_addr().unwrap();
+        tokio::spawn(serve_listener(listener, backend));
+        let tip = || state.storage.get_chain_height().unwrap();
+        let rotating: Vec<Account> = (0..20u8).map(|i| Account::from_seed(&[150 + i; 32], 3, 0).unwrap()).collect();
+        let sybils: Vec<Account> = (0..14u8).map(|i| Account::from_seed(&[190 + i; 32], 3, 0).unwrap()).collect();
+        let honest = Account::from_seed(&[230; 32], 3, 0).unwrap();
+        let (mut rw, mut rl) = connect(bind).await;
+        let mut rlatest = None;
+        for (i, account) in rotating.iter().enumerate() {
+            let reply = call(&mut rw, &mut rl, json!({"id": i, "method": "login",
+                "params": {"login": account.address().encode().unwrap(), "pass": "x"}}), &mut rlatest).await;
+            assert!(reply["error"].is_null(), "{reply}");
+        }
+        let stats = pool.stats(tip(), 256, 2.0).unwrap();
+        eprintln!("AUD ZQ09B una conexión, 20 logins rotando: miners={} workers={}", stats["miners"], stats["workers"]);
+        let mut keep = Vec::new();
+        for (i, account) in sybils.iter().enumerate() {
+            let (mut w, mut l) = connect(bind).await;
+            let mut latest = None;
+            let reply = call(&mut w, &mut l, json!({"id": i, "method": "login",
+                "params": {"login": account.address().encode().unwrap(), "pass": "x"}}), &mut latest).await;
+            assert!(reply["error"].is_null(), "{reply}");
+            keep.push((w, l));
+        }
+        let (mut hw, mut hl) = connect(bind).await;
+        let mut hlatest = None;
+        let login = call(&mut hw, &mut hl, json!({"id": 1, "method": "login",
+            "params": {"login": honest.address().encode().unwrap(), "pass": "x"}}), &mut hlatest).await;
+        let session = login["result"]["id"].as_str().unwrap().to_string();
+        hlatest = Some(login["result"]["job"].clone());
+        let stats = pool.stats(tip(), 256, 2.0).unwrap();
+        eprintln!("AUD ZQ09B + 14 conexiones sin trabajo y 1 honesta: miners={} workers={}", stats["miners"], stats["workers"]);
+        // A template rebuilt with everyone connected (TEMPLATE_REFRESH).
+        drain(&mut hl, TEMPLATE_REFRESH.as_secs() + 5, &mut hlatest).await;
+        let mut everyone: Vec<&Account> = vec![&honest];
+        everyone.extend(rotating.iter());
+        everyone.extend(sybils.iter());
+        for round in 0..2 {
+            let job = hlatest.clone().unwrap();
+            let height = tip() + 1;
+            let (nonce, result) = solve(&job);
+            let ok = call(&mut hw, &mut hl, json!({"id": 10 + round, "method": "submit",
+                "params": {"id": session, "job_id": job["job_id"], "nonce": nonce, "result": result}}), &mut hlatest).await;
+            assert_eq!(ok["result"]["status"], "OK", "{ok}");
+            assert_eq!(tip(), height);
+            let block = state.storage.get_canonical_block_by_height(height).unwrap().unwrap();
+            let (outputs, values) = paid(&block, &everyone);
+            let others: u64 = values[1..].iter().sum();
+            let paid_rotating = values[1..21].iter().filter(|v| **v > 0).count();
+            let paid_sybils = values[21..].iter().filter(|v| **v > 0).count();
+            eprintln!(
+                "AUD ZQ09B bloque {height} (lo encontró el honesto): {outputs} salidas; honesto {} átomos; sin trabajo {} átomos (direcciones rotadas pagadas: {paid_rotating}, sybils pagados: {paid_sybils})",
+                values[0], others
+            );
+            // The next job, on the new tip.
+            drain(&mut hl, 3, &mut hlatest).await;
+        }
+        let credits = pool.credits();
+        let negative: i64 = credits.values().filter(|v| **v < 0).sum();
+        let positive: i64 = credits.values().filter(|v| **v > 0).sum();
+        eprintln!("AUD ZQ09B cuenta del pool: créditos positivos {positive}, deudas {negative} (suman {})", positive + negative);
+        drop(keep);
+    }
+
+    /// Waits up to two seconds for `done`: a session gives its places back
+    /// just after its socket closes.
+    async fn eventually(done: impl Fn() -> bool) -> bool {
+        for _ in 0..40 {
+            if done() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        done()
+    }
+
+    /// A Stratum on `backend` with `limits`, and its hub to look in (not the
+    /// process's `HUB`: these tests may share a process).
+    async fn serve_with(backend: Arc<dyn Backend>, limits: Limits) -> (SocketAddr, Arc<Hub>) {
+        let mut hub = Hub::new(backend);
+        hub.limits = limits;
+        let hub = Arc::new(hub);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = listener.local_addr().unwrap();
+        tokio::spawn(serve_hub(listener, Arc::clone(&hub)));
+        (bind, hub)
+    }
+
+    /// ZQ-09D (bug bounty 26/12/2026): before, the pool's Stratum had 1 024
+    /// connections, 16 per IP, and no timeout before or after the login, so
+    /// 64 addresses holding sockets that never sent a byte took them all.
+    /// Now those without a login count apart (64 at once, 4 per IP) and last
+    /// the login timeout; a logged-in one without an accepted share (a
+    /// `keepalived` does not count) lasts the idle timeout. Control: the 17th
+    /// connection from one IP is still refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn zq09d_idle_connections_cannot_hold_the_pool_stratum() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        mined_to_pool_start(&state);
+        let config = PoolConfig { stratum: "127.0.0.1:3333".into(), ..PoolConfig::default() };
+        let pool = Pool::open(state.storage.clone(), P, config).unwrap();
+        let backend = Arc::new(StarkBackend::new(state.clone(), None).unwrap().with_pool(Arc::clone(&pool)).unwrap());
+        let limits = Limits {
+            login_timeout: Duration::from_secs(6),
+            idle_timeout: Duration::from_secs(4),
+            ..Limits::default()
+        };
+        assert_eq!((limits.max_pending, limits.max_pending_per_ip), (POOL_MAX_PENDING, POOL_MAX_PENDING_PER_IP));
+        let (bind, hub) = serve_with(backend, limits).await;
+        async fn from(ip: [u8; 4], bind: SocketAddr) -> TcpStream {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(SocketAddr::from((ip, 0))).unwrap();
+            socket.connect(bind).await.unwrap()
+        }
+        /// Whether the server closed `stream` (within `wait`).
+        async fn closed(stream: &mut TcpStream, wait: Duration) -> bool {
+            let mut buffer = [0u8; 4096];
+            loop {
+                match tokio::time::timeout(wait, stream.read(&mut buffer)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) => return true,
+                    Ok(Ok(_)) => continue,
+                    Err(_) => return false,
+                }
+            }
+        }
+        /// The same for a connection already split into lines (job
+        /// notifications are read past).
+        async fn lines_closed(lines: &mut Lines, wait: Duration) -> bool {
+            loop {
+                match tokio::time::timeout(wait, lines.next_line()).await {
+                    Ok(Ok(None)) | Ok(Err(_)) => return true,
+                    Ok(Ok(Some(_))) => continue,
+                    Err(_) => return false,
+                }
+            }
+        }
+        let pending = |hub: &Hub| hub.admissions.lock().unwrap().pending;
+        let miner = Account::from_seed(&[93; 32], 3, 0).unwrap().address().encode().unwrap();
+        let login = json!({"id": 1, "method": "login", "params": {"login": miner, "pass": "x"}});
+        let split = |stream: TcpStream| {
+            let (reader, writer) = stream.into_split();
+            (writer, BufReader::new(reader).lines())
+        };
+
+        // The attack of the report: 16 silent sockets from each of 64
+        // addresses. Only 64 are kept, 4 from each of the first 16 IPs.
+        let mut silent = Vec::new();
+        for k in 2..=65u8 {
+            for _ in 0..POOL_MAX_PER_IP {
+                silent.push(from([127, 0, 0, k], bind).await);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut open = 0;
+        for stream in silent.iter_mut() {
+            open += usize::from(!closed(stream, Duration::from_millis(10)).await);
+        }
+        assert_eq!((open, pending(&hub)), (POOL_MAX_PENDING, POOL_MAX_PENDING), "of {} silent sockets", silent.len());
+        // An honest miner meanwhile is refused (XMRig retries in 5 s)...
+        let mut early = from([127, 0, 0, 200], bind).await;
+        assert!(closed(&mut early, Duration::from_secs(1)).await);
+        // ...but the silent ones last only the login timeout.
+        tokio::time::sleep(limits.login_timeout + Duration::from_secs(1)).await;
+        for stream in silent.iter_mut() {
+            assert!(closed(stream, Duration::from_millis(500)).await, "a silent socket past the login timeout");
+        }
+        assert!(eventually(|| pending(&hub) == 0).await);
+        drop(silent);
+
+        // Control: 16 logged-in connections from one IP, and the 17th is refused.
+        let mut logged = Vec::new();
+        for _ in 0..POOL_MAX_PER_IP {
+            let (mut writer, mut lines) = split(from([127, 0, 0, 1], bind).await);
+            let reply = call(&mut writer, &mut lines, login.clone(), &mut None).await;
+            assert!(reply["error"].is_null(), "{reply}");
+            logged.push((writer, lines));
+        }
+        assert_eq!(pending(&hub), 0, "a login gives its pending place back");
+        let mut extra = from([127, 0, 0, 1], bind).await;
+        assert!(closed(&mut extra, Duration::from_secs(1)).await, "the 17th from one IP");
+
+        // The honest miner gets in, and so does one that only keeps alive;
+        // the 16 of the control never send a share.
+        let (mut hw, mut hl) = split(from([127, 0, 0, 200], bind).await);
+        let mut latest = None;
+        let reply = call(&mut hw, &mut hl, login.clone(), &mut latest).await;
+        assert!(reply["error"].is_null(), "{reply}");
+        let session = reply["result"]["id"].as_str().unwrap().to_string();
+        latest = Some(reply["result"]["job"].clone());
+        let (mut kw, mut kl) = split(from([127, 0, 0, 201], bind).await);
+        let reply = call(&mut kw, &mut kl, login.clone(), &mut None).await;
+        assert!(reply["error"].is_null(), "{reply}");
+        // Seven seconds: the honest one sends a share every second, the other
+        // a keepalived. A job sent again (a new difficulty) has the same blob:
+        // its nonces go on from the last one, or the share is a duplicate.
+        let mut last: Option<(Value, u32)> = None;
+        for second in 0..7u64 {
+            let job = latest.clone().unwrap();
+            let start = match &last {
+                Some((blob, nonce)) if *blob == job["blob"] => nonce + 1,
+                _ => 0,
+            };
+            let mut blob = hex::decode(job["blob"].as_str().unwrap()).unwrap();
+            let target = u64::from_le_bytes(hex::decode(job["target"].as_str().unwrap()).unwrap().try_into().unwrap());
+            let engine = pow::build_engine(P.pow_algorithm(), &hex::decode(job["seed_hash"].as_str().unwrap()).unwrap()).unwrap();
+            let offset = pow::QUANTIC_POW_NONCE_OFFSET;
+            let (nonce, hash) = (start..)
+                .find_map(|nonce| {
+                    blob[offset..offset + 4].copy_from_slice(&nonce.to_le_bytes());
+                    let hash = engine.calculate_hash(&blob).unwrap();
+                    (u64::from_le_bytes(hash[24..32].try_into().unwrap()) < target).then_some((nonce, hash))
+                })
+                .unwrap();
+            last = Some((job["blob"].clone(), nonce));
+            let ok = call(&mut hw, &mut hl, json!({"id": 10 + second, "method": "submit",
+                "params": {"id": session, "job_id": job["job_id"], "nonce": hex::encode(nonce.to_le_bytes()), "result": hex::encode(hash)}}), &mut latest).await;
+            assert_eq!(ok["result"]["status"], "OK", "{ok}");
+            if kw.write_all(b"{\"id\":2,\"method\":\"keepalived\"}\n").await.is_ok() {
+                let _ = tokio::time::timeout(Duration::from_millis(200), kl.next_line()).await;
+            }
+            drain(&mut hl, 1, &mut latest).await;
+        }
+        assert!(lines_closed(&mut kl, Duration::from_secs(2)).await, "keepalived is not work");
+        for (_, mut lines) in logged {
+            assert!(lines_closed(&mut lines, Duration::from_secs(2)).await, "logged in, never a share");
+        }
+        assert!(!lines_closed(&mut hl, Duration::from_millis(500)).await, "the working miner stays");
+        assert!(eventually(|| hub.admissions.lock().unwrap().per_ip.len() == 1).await, "only the working miner's IP counts");
+        drop(hw);
+    }
+
+    /// Lo que paga el pool por cada acierto y por cada cambio de semilla,
+    /// en modo liviano como corre `quantic-pq-node`.
+    #[test]
+    fn aud_randomx_light_mode_costs() {
+        pow::prefer_light_mode();
+        let chain = Profile::TESTNET.chain_id;
+        let algorithm = crate::economics::pow_algorithm_for_chain(chain);
+        let seeds = [
+            pow::epoch_seed(chain, 0),
+            pow::epoch_seed(chain, crate::economics::POW_KEY_EPOCH_BLOCKS),
+        ];
+        let t = Instant::now();
+        let engine = pow::build_engine(algorithm, &seeds[0]).unwrap();
+        let build = t.elapsed();
+        let t = Instant::now();
+        for i in 0..40u8 {
+            let mut blob = [7u8; pow::QUANTIC_POW_BLOB_BYTES];
+            blob[0] = i;
+            engine.calculate_hash(&blob).unwrap();
+        }
+        let per_hash = t.elapsed() / 40;
+        let t = Instant::now();
+        for k in 0..4 {
+            let _ = pow::build_engine(algorithm, &seeds[(k + 1) % 2]).unwrap();
+        }
+        let rebuild = t.elapsed() / 4;
+        eprintln!("AUD RandomX liviano: primera caché {build:?}, un hash {per_hash:?}, cambio de semilla {rebuild:?}");
+    }
+
+    /// Epoch thrash: what `validate_quantic_pow` pays per block
+    /// (`pow::engine_for` + one hash) when the heights alternate across an
+    /// epoch boundary, against the same epoch (control).
+    #[test]
+    fn aud_randomx_epoch_alternation_per_block() {
+        pow::prefer_light_mode();
+        let chain = Profile::TESTNET.chain_id;
+        let boundary = crate::economics::POW_KEY_EPOCH_BLOCKS * 5;
+        let blob = [3u8; pow::QUANTIC_POW_BLOB_BYTES];
+        let mut one = |height: u64| {
+            let t = Instant::now();
+            let engine = pow::engine_for(chain, height).unwrap();
+            engine.calculate_hash(&blob).unwrap();
+            t.elapsed()
+        };
+        one(boundary);
+        let same: Vec<Duration> = (0..6).map(|_| one(boundary + 1)).collect();
+        let alternating: Vec<Duration> = (0..6)
+            .map(|i| one(if i % 2 == 0 { boundary - 1 } else { boundary + 1 }))
+            .collect();
+        let avg = |v: &[Duration]| v.iter().sum::<Duration>() / v.len() as u32;
+        eprintln!(
+            "AUD RandomX por bloque: misma época {:?} (control), épocas alternadas {:?}; peor alternado {:?}",
+            avg(&same),
+            avg(&alternating),
+            alternating.iter().max().unwrap()
+        );
     }
 }

@@ -12,7 +12,7 @@
 //! públicas en PEM y OpenSSL 3.5 o posterior verifica cada mitad
 //! (docs/release-verification.md).
 //!
-//! Uso: zoka release <keygen | sign <SHA256SUMS.txt> | verify <SHA256SUMS.txt>
+//! Uso: zoka release <keygen | sign <SHA256SUMS.txt> | verify [--all] <SHA256SUMS.txt>
 //!      | fingerprint | public-key | export-pem | backup --out <archivo> | restore --from <archivo>>
 //!      [--dir <carpeta de la clave>] [--pubkey <hex o archivo>] [--sig <archivo>]
 
@@ -299,6 +299,9 @@ pub enum FileCheck {
 pub struct Verification {
     pub fingerprint: String,
     pub files: Vec<FileCheck>,
+    /// Files next to the list that it does not name, besides the list and its
+    /// signatures: nothing vouches for them.
+    pub unlisted: Vec<String>,
 }
 
 impl Verification {
@@ -307,6 +310,56 @@ impl Verification {
             .files
             .iter()
             .any(|check| matches!(check, FileCheck::Mismatch(_)))
+    }
+
+    /// How many listed files were read and matched.
+    pub fn verified(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|check| matches!(check, FileCheck::Ok(_)))
+            .count()
+    }
+
+    /// Listed files that were not read: not in the folder, or a name with
+    /// folders.
+    pub fn unchecked(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|check| matches!(check, FileCheck::Missing(_) | FileCheck::Skipped(_)))
+            .count()
+    }
+
+    /// Whether the verification passes. Until 5.5.1 `zoka release verify`
+    /// passed as long as nothing mismatched: with the list in a folder
+    /// without the downloads it checked no file at all and still said OK,
+    /// and it said nothing of the files the list skipped or does not name
+    /// (bug bounty, 26/12/2026). Now at least one listed file must match,
+    /// and with `all` every listed file must be there and match and every
+    /// other file of the folder must be listed (a whole release folder).
+    pub fn outcome(&self, all: bool) -> Result<(), String> {
+        if !self.all_present_match() {
+            return Err("a file does not match the signed checksum: do not run it".into());
+        }
+        if self.verified() == 0 {
+            return Err(
+                "no file of the list was checked: put SHA256SUMS.txt in the folder with the \
+                 downloads (only files in its own folder are read)"
+                    .into(),
+            );
+        }
+        if all && self.unchecked() > 0 {
+            return Err(format!(
+                "{} listed file(s) were not checked: --all needs every one of them here",
+                self.unchecked()
+            ));
+        }
+        if all && !self.unlisted.is_empty() {
+            return Err(format!(
+                "{} file(s) in this folder are not in the signed list (--all)",
+                self.unlisted.len()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -378,9 +431,14 @@ pub fn verify_file(
     }
     key.verify(RELEASE_DOMAIN, &bytes, &parsed.signature)
         .map_err(|e| format!("the signature is NOT valid: {e}"))?;
-    let dir = sums.parent().unwrap_or_else(|| Path::new("."));
+    let dir = match sums.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let entries = parse_sums(&bytes)?;
     let mut files = Vec::new();
-    for (hash, name) in parse_sums(&bytes)? {
+    for (hash, name) in &entries {
+        let name = name.clone();
         if name.contains('/') || name.contains('\\') || name.starts_with('.') {
             files.push(FileCheck::Skipped(name));
             continue;
@@ -388,15 +446,33 @@ pub fn verify_file(
         let path = dir.join(&name);
         if !path.is_file() {
             files.push(FileCheck::Missing(name));
-        } else if file_sha256(&path)? == hash {
+        } else if file_sha256(&path)? == *hash {
             files.push(FileCheck::Ok(name));
         } else {
             files.push(FileCheck::Mismatch(name));
         }
     }
+    // The list and its signatures (this one and SLH-DSA's) are not in it.
+    let mut own: Vec<String> = [sums, signature]
+        .iter()
+        .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
+        .map(str::to_string)
+        .collect();
+    if let Some(name) = sums.file_name().and_then(|name| name.to_str()) {
+        own.push(format!("{name}.slh-dsa.sig"));
+    }
+    let mut unlisted: Vec<String> = fs::read_dir(dir)
+        .map_err(|e| format!("cannot list {}: {e}", dir.display()))?
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().is_file())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !own.contains(name) && !entries.iter().any(|(_, listed)| listed == name))
+        .collect();
+    unlisted.sort();
     Ok(Verification {
         fingerprint: expected,
         files,
+        unlisted,
     })
 }
 
@@ -513,6 +589,9 @@ fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
+/// Options that take no value: the argument after one is not its value.
+const FLAGS: &[&str] = &["--all"];
+
 fn positional(args: &[String]) -> Option<&str> {
     let mut skip = false;
     for arg in args {
@@ -521,13 +600,20 @@ fn positional(args: &[String]) -> Option<&str> {
             continue;
         }
         if arg.starts_with("--") {
-            skip = true;
+            skip = !FLAGS.contains(&arg.as_str());
             continue;
         }
         return Some(arg);
     }
     None
 }
+
+fn flag(args: &[String], name: &str) -> bool {
+    args.iter().any(|arg| arg == name)
+}
+
+/// How many names of a long list are printed; the rest are counted.
+const SHOWN_UNLISTED: usize = 20;
 
 /// `--pubkey` en hex o como archivo que lo contiene; si no, la de la carpeta
 /// de `--dir`; si no, la compilada.
@@ -592,17 +678,37 @@ pub fn run(args: &[String]) -> Result<(), String> {
             );
             for check in &verification.files {
                 match check {
-                    FileCheck::Ok(name) => println!("  OK        {name}"),
-                    FileCheck::Mismatch(name) => println!("  MISMATCH  {name}"),
-                    FileCheck::Missing(name) => println!("  not here  {name}"),
-                    FileCheck::Skipped(name) => println!("  skipped   {name}"),
+                    FileCheck::Ok(name) => println!("  OK          {name}"),
+                    FileCheck::Mismatch(name) => println!("  MISMATCH    {name}"),
+                    FileCheck::Missing(name) => println!("  not here    {name}"),
+                    FileCheck::Skipped(name) => println!("  skipped     {name}"),
                 }
             }
-            if verification.all_present_match() {
-                Ok(())
-            } else {
-                Err("a file does not match the signed checksum: do not run it".into())
+            for name in verification.unlisted.iter().take(SHOWN_UNLISTED) {
+                println!("  not listed  {name}");
             }
+            if verification.unlisted.len() > SHOWN_UNLISTED {
+                println!("  not listed  ... and {} more", verification.unlisted.len() - SHOWN_UNLISTED);
+            }
+            println!(
+                "Checked {} of the {} listed files.",
+                verification.verified(),
+                verification.files.len()
+            );
+            if verification.unchecked() > 0 {
+                println!(
+                    "warning: {} listed file(s) were NOT checked (not in this folder, or a name with folders); \
+                     only the files marked OK are verified",
+                    verification.unchecked()
+                );
+            }
+            if !verification.unlisted.is_empty() {
+                println!(
+                    "warning: {} file(s) in this folder are not in the list: nothing vouches for them",
+                    verification.unlisted.len()
+                );
+            }
+            verification.outcome(flag(rest, "--all"))
         }
         "fingerprint" => {
             println!("{}", fingerprint(&chosen_key(rest)?));
@@ -639,7 +745,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
-pub const USAGE: &str = "zoka release <keygen | sign <SHA256SUMS.txt> | verify <SHA256SUMS.txt> | fingerprint | public-key | export-pem | backup --out <file> | restore --from <file>> [--dir <key folder>] [--pubkey <hex or file>] [--sig <file>] [--out-dir <folder>]";
+pub const USAGE: &str = "zoka release <keygen | sign <SHA256SUMS.txt> | verify [--all] <SHA256SUMS.txt> | fingerprint | public-key | export-pem | backup --out <file> | restore --from <file>> [--dir <key folder>] [--pubkey <hex or file>] [--sig <file>] [--out-dir <folder>]";
 
 #[cfg(test)]
 mod tests {
@@ -686,12 +792,60 @@ mod tests {
         );
         assert!(verification.all_present_match());
         assert_eq!(verification.fingerprint, fingerprint(&public));
+        // Two checked, one not here: it passes, unless every file is asked for.
+        assert_eq!((verification.verified(), verification.unchecked()), (2, 1));
+        assert!(verification.unlisted.is_empty(), "the list and its signature are not counted");
+        verification.outcome(false).unwrap();
+        assert!(verification.outcome(true).unwrap_err().contains("not checked"));
 
         // Un archivo cambiado después de firmar se marca.
         fs::write(sums.parent().unwrap().join("a.zip"), b"tampered").unwrap();
         let verification = verify_file(&sums, &sig, &public).unwrap();
         assert_eq!(verification.files[0], FileCheck::Mismatch("a.zip".into()));
         assert!(!verification.all_present_match());
+        assert!(verification.outcome(false).unwrap_err().contains("do not run it"));
+    }
+
+    /// Until 5.5.1 `verify` passed with nothing checked: the list away from
+    /// the downloads, or only names it skips, and it never told of the files
+    /// next to the list that the list does not name (bug bounty, 26/12/2026).
+    #[test]
+    fn a_verification_that_checks_nothing_fails_and_tells_what_it_left_out() {
+        let root = tempfile::tempdir().unwrap();
+        let keys = root.path().join("keys");
+        hex_key_dir(&keys, 13, 14);
+        let public = load_key(&keys).unwrap().verifying_key();
+        // The signed list and its signature alone, away from the downloads.
+        let sums = release_folder(root.path());
+        let sig = sign_file(&sums, &keys, None).unwrap();
+        let alone = root.path().join("alone");
+        fs::create_dir_all(&alone).unwrap();
+        let (alone_sums, alone_sig) = (alone.join("SHA256SUMS.txt"), alone.join("SHA256SUMS.txt.sig"));
+        fs::copy(&sums, &alone_sums).unwrap();
+        fs::copy(&sig, &alone_sig).unwrap();
+        let verification = verify_file(&alone_sums, &alone_sig, &public).unwrap();
+        assert!(verification.all_present_match(), "nothing mismatches...");
+        assert_eq!(verification.verified(), 0);
+        let refused = verification.outcome(false).unwrap_err();
+        assert!(refused.contains("no file of the list was checked"), "{refused}");
+        // A file next to the list that it does not name (and the SLH-DSA
+        // signature, which is not one of them) is told apart, and --all
+        // refuses it.
+        let folder = sums.parent().unwrap();
+        fs::write(folder.join("SHA256SUMS.txt.slh-dsa.sig"), b"slh").unwrap();
+        fs::write(folder.join("zoka-setup.exe"), b"planted").unwrap();
+        fs::write(folder.join("c.msi"), b"not here").unwrap();
+        let verification = verify_file(&sums, &sig, &public).unwrap();
+        assert_eq!(verification.unlisted, vec!["zoka-setup.exe".to_string()]);
+        assert_eq!((verification.verified(), verification.unchecked()), (3, 0));
+        verification.outcome(false).unwrap();
+        assert!(verification.outcome(true).unwrap_err().contains("not in the signed list"));
+        fs::remove_file(folder.join("zoka-setup.exe")).unwrap();
+        verify_file(&sums, &sig, &public).unwrap().outcome(true).unwrap();
+        // `--all` takes no value: the list after it is still the list.
+        assert_eq!(positional(&["--all".into(), "SHA256SUMS.txt".into()]), Some("SHA256SUMS.txt"));
+        assert_eq!(positional(&["--sig".into(), "x.sig".into(), "SHA256SUMS.txt".into()]), Some("SHA256SUMS.txt"));
+        assert!(flag(&["SHA256SUMS.txt".into(), "--all".into()], "--all"));
     }
 
     #[test]
@@ -773,6 +927,9 @@ mod tests {
             verification.files,
             vec![FileCheck::Skipped(format!("../keys/{ED25519_FILE}"))]
         );
+        // A skipped name is not a checked file.
+        assert_eq!((verification.verified(), verification.unchecked()), (0, 1));
+        assert!(verification.outcome(false).is_err());
     }
 
     #[test]

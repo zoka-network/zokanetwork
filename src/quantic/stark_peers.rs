@@ -14,6 +14,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard,
     },
+    time::{Duration, Instant},
 };
 
 use iroh::{EndpointAddr, EndpointId, RelayUrl};
@@ -39,6 +40,22 @@ const FORGET_FAILURES: u32 = 8;
 const FORGET_SECS: u64 = 7 * 24 * 3600;
 const RETRY_BASE_SECS: u64 = 60;
 const RETRY_MAX_SECS: u64 = 6 * 3600;
+/// How long what an outbound peer says of its tip counts on its word alone:
+/// from the start of its session, and again after each new block it
+/// delivers. Longer than one block's answer (stark_net's REQUEST_TIMEOUT,
+/// 120 s) and its import: an honest peer that is ahead delivers its next
+/// block within that, or its session fails. A claim above this node's tip
+/// that the peer does not back with blocks stops counting then. Until 5.5.1
+/// a peer that said it was at block 4294967295, on a branch that leaves this
+/// one below its checkpoint so that nothing is ever fetched from it, kept the
+/// node "still downloading", its miners without work and its authority
+/// without signing, for as long as its session lasted (bug bounty,
+/// 26/12/2026). A peer that has not told its tip yet holds the node back only
+/// as long, and one whose word ran out gets no grace in its next sessions
+/// until it delivers a block.
+pub const CLAIM_GRACE: Duration = Duration::from_secs(180);
+/// Peers remembered as having run out of grace ([`CLAIM_GRACE`]).
+const MAX_UNBACKED: usize = 2 * MAX_KNOWN;
 
 const MANIFEST_SCHEMA: &str = "zoka-quantic-stark-network-v1";
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
@@ -82,6 +99,11 @@ pub struct PeerBook {
     connected: BTreeSet<EndpointId>,
     /// The tip height each outbound session last reported.
     observed: BTreeMap<EndpointId, u64>,
+    /// Until when each outbound session's word counts on its own
+    /// ([`CLAIM_GRACE`]).
+    backed: BTreeMap<EndpointId, Instant>,
+    /// Peers whose word ran out of grace without a block behind it.
+    unbacked: BTreeSet<EndpointId>,
     dirty: bool,
 }
 
@@ -96,6 +118,8 @@ impl PeerBook {
             pending: VecDeque::new(),
             connected: BTreeSet::new(),
             observed: BTreeMap::new(),
+            backed: BTreeMap::new(),
+            unbacked: BTreeSet::new(),
             dirty: false,
         }
     }
@@ -313,16 +337,65 @@ impl PeerBook {
     }
 
     pub fn connected(&mut self, id: EndpointId) {
+        self.connected_at(id, Instant::now());
+    }
+    fn connected_at(&mut self, id: EndpointId, now: Instant) {
         self.connected.insert(id);
+        let grace = if self.unbacked.contains(&id) {
+            Duration::ZERO
+        } else {
+            CLAIM_GRACE
+        };
+        self.backed.insert(id, now + grace);
     }
     pub fn disconnected(&mut self, id: EndpointId) {
         self.connected.remove(&id);
         self.observed.remove(&id);
+        self.backed.remove(&id);
     }
     pub fn observe(&mut self, id: EndpointId, height: u64) {
         if self.connected.contains(&id) {
             self.observed.insert(id, height);
         }
+    }
+    /// Until when what `id` says of its tip counts on its word alone.
+    #[cfg(test)]
+    pub(crate) fn backed_until(&self, id: EndpointId) -> Option<Instant> {
+        self.backed.get(&id).copied()
+    }
+    /// A new block from this outbound peer passed validation here: what it
+    /// says of its tip counts for another [`CLAIM_GRACE`].
+    pub fn delivered(&mut self, id: EndpointId) {
+        self.delivered_at(id, Instant::now());
+    }
+    fn delivered_at(&mut self, id: EndpointId, now: Instant) {
+        if self.connected.contains(&id) {
+            self.backed.insert(id, now + CLAIM_GRACE);
+            self.unbacked.remove(&id);
+        }
+    }
+    /// How the outbound peers stand for a node at `height`: whether one that
+    /// has not told its tip yet still holds it back, and the highest tip that
+    /// counts. A tip counts if it is not above `height`, or while the peer's
+    /// word is backed ([`CLAIM_GRACE`]); a peer whose word ran out is
+    /// remembered, and gets no grace in its next sessions.
+    fn standing(&mut self, height: u64, now: Instant) -> (bool, Option<u64>) {
+        let (mut checking, mut best, mut lapsed) = (false, None, Vec::new());
+        for id in &self.connected {
+            let backed = self.backed.get(id).is_some_and(|until| now < *until);
+            match self.observed.get(id) {
+                None if backed => checking = true,
+                Some(&claimed) if claimed <= height || backed => best = best.max(Some(claimed)),
+                _ => lapsed.push(*id),
+            }
+        }
+        for id in lapsed {
+            if self.unbacked.len() >= MAX_UNBACKED {
+                self.unbacked.clear();
+            }
+            self.unbacked.insert(id);
+        }
+        (checking, best)
     }
     pub fn known_len(&self) -> usize {
         self.known.len()
@@ -359,6 +432,14 @@ impl Peers {
     }
     fn inbound_ids(&self) -> MutexGuard<'_, BTreeMap<EndpointId, usize>> {
         self.inbound_ids.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// Inbound sessions that finished their handshake: the only inbound ones
+    /// that count as the network for mining and signing. [`Self::inbound`]
+    /// counts from the moment a connection arrives, and until 5.5.1 one
+    /// handshake left open was enough for a lone authority to sign its own
+    /// branch (bug bounty ZQ-06B, 26/12/2026).
+    fn sessions_in(&self) -> usize {
+        self.inbound_ids().values().sum()
     }
     /// Names one authenticated inbound session for as long as the guard lives.
     pub fn inbound_session(self: &Arc<Self>, id: EndpointId) -> InboundSession {
@@ -410,13 +491,16 @@ impl Peers {
     /// session and no outbound peer reported a higher tip. A node alone would
     /// otherwise sign the branch it mines by itself and bind the network to it.
     pub fn confirm_tip(&self, height: u64) -> bool {
-        let book = self.book();
-        let connected = book.outbound_len() > 0 || self.inbound.load(Ordering::Relaxed) > 0;
+        self.confirm_tip_at(height, Instant::now())
+    }
+    fn confirm_tip_at(&self, height: u64, now: Instant) -> bool {
+        let mut book = self.book();
+        let connected = book.outbound_len() > 0 || self.sessions_in() > 0;
         // A peer in session that has not told its tip yet could be ahead:
-        // `connected` comes before the first checkpoint exchange.
-        connected
-            && book.observed.len() >= book.outbound_len()
-            && book.observed.values().all(|seen| *seen <= height)
+        // `connected` comes before the first checkpoint exchange. Either
+        // holds only while the peer's word counts (`CLAIM_GRACE`).
+        let (checking, best) = book.standing(height, now);
+        connected && !checking && best.is_none_or(|best| best <= height)
     }
     /// Whether a miner may get work from this node: some session with the
     /// network and no outbound peer more than [`MINING_SYNC_SLACK`] blocks
@@ -425,21 +509,26 @@ impl Peers {
     /// difficulty (ASERT lowers it when the tip is old) it grows side branches
     /// nobody follows.
     pub fn ready_to_mine(&self, height: u64) -> Result<(), String> {
-        let book = self.book();
-        if book.outbound_len() == 0 && self.inbound.load(Ordering::Relaxed) == 0 {
+        self.ready_to_mine_at(height, Instant::now())
+    }
+    fn ready_to_mine_at(&self, height: u64, now: Instant) -> Result<(), String> {
+        let mut book = self.book();
+        if book.outbound_len() == 0 && self.sessions_in() == 0 {
             return Err(
                 "the node is not connected to the network yet; mining starts once it is".to_string(),
             );
         }
         // A peer in session that has not told its tip yet could be far ahead:
-        // `connected` comes before the first checkpoint exchange.
-        if book.observed.len() < book.outbound_len() {
+        // `connected` comes before the first checkpoint exchange. Either
+        // holds only while the peer's word counts (`CLAIM_GRACE`).
+        let (checking, best) = book.standing(height, now);
+        if checking {
             return Err(
                 "the node is still checking the network's height; mining starts in a moment"
                     .to_string(),
             );
         }
-        let best = book.observed.values().copied().max().unwrap_or(0);
+        let best = best.unwrap_or(0);
         if best > height.saturating_add(MINING_SYNC_SLACK) {
             return Err(format!(
                 "the node is still downloading the chain (block {height} of {best}); mining starts when it catches up"
@@ -452,17 +541,23 @@ impl Peers {
         self.inbound.fetch_add(1, Ordering::Relaxed);
         Inbound(self.clone())
     }
-    pub fn status(&self) -> serde_json::Value {
-        let book = self.book();
+    /// What `/status` says of the peers of a node at `height`.
+    pub fn status(&self, height: u64) -> serde_json::Value {
+        self.status_at(height, Instant::now())
+    }
+    fn status_at(&self, height: u64, now: Instant) -> serde_json::Value {
+        let mut book = self.book();
+        let (_, best) = book.standing(height, now);
         serde_json::json!({
             "outbound": book.outbound_len(),
             "inbound": self.inbound.load(Ordering::Relaxed),
             "known": book.known_len(),
             "pending": book.pending_len(),
             "relay": book.relay,
-            // The highest tip an outbound peer reported: how far this node
-            // still has to sync. Zero without outbound sessions.
-            "best_height": book.observed.values().copied().max().unwrap_or(0),
+            // The highest tip an outbound peer reported that counts
+            // (`CLAIM_GRACE`): how far this node still has to sync. Zero
+            // without outbound sessions.
+            "best_height": best.unwrap_or(0),
         })
     }
 }
@@ -736,8 +831,9 @@ mod tests {
         let peers = Peers::new(PeerBook::new(P));
         assert!(!peers.confirm_tip(10), "alone");
         let inbound = peers.inbound();
+        let session = peers.inbound_session(id(9));
         assert!(peers.confirm_tip(10));
-        drop(inbound);
+        drop((session, inbound));
         peers.book().connected(id(1));
         assert!(!peers.confirm_tip(10), "a peer that has not told its tip yet");
         peers.book().observe(id(1), 12);
@@ -809,8 +905,9 @@ mod tests {
         let alone = peers.ready_to_mine(10).unwrap_err();
         assert!(alone.contains("not connected"), "{alone}");
         let inbound = peers.inbound();
+        let session = peers.inbound_session(id(9));
         assert!(peers.ready_to_mine(10).is_ok(), "an inbound session is the network too");
-        drop(inbound);
+        drop((session, inbound));
         peers.book().connected(id(1));
         let unknown = peers.ready_to_mine(10).unwrap_err();
         assert!(unknown.contains("checking"), "a peer that has not told its tip: {unknown}");
@@ -820,6 +917,85 @@ mod tests {
         assert!(peers.ready_to_mine(97).is_err());
         assert!(peers.ready_to_mine(98).is_ok(), "two blocks behind is in step");
         assert!(peers.ready_to_mine(100).is_ok());
+    }
+
+    /// A claimed height (bug bounty, 26/12/2026): until 5.5.1 the tip a peer
+    /// told was taken as it came, and one outbound peer that claimed a height
+    /// it did not have stopped the node's miners and its signer for as long
+    /// as its session lasted. Now a claim above this node's tip counts only
+    /// while the peer backs it with blocks ([`CLAIM_GRACE`]).
+    #[test]
+    fn a_claimed_height_counts_only_while_the_peer_delivers() {
+        let peers = Peers::new(PeerBook::new(P));
+        let start = Instant::now();
+        let lapsed = start + CLAIM_GRACE + Duration::from_secs(1);
+        peers.book().connected_at(id(1), start);
+        peers.book().observe(id(1), 10);
+        // Control: an honest peer at the same tip.
+        assert!(peers.ready_to_mine_at(10, start).is_ok());
+        assert!(peers.confirm_tip_at(10, start));
+        peers.book().connected_at(id(2), start);
+        peers.book().observe(id(2), u64::from(u32::MAX));
+        // Within its grace the claim holds the node back, as an honest peer
+        // that is ahead does until its first blocks arrive.
+        let stopped = peers.ready_to_mine_at(10, start).unwrap_err();
+        assert!(stopped.contains("downloading"), "{stopped}");
+        assert!(!peers.confirm_tip_at(10, start));
+        // It delivers nothing: once the grace is over it no longer counts.
+        assert!(peers.ready_to_mine_at(10, lapsed).is_ok());
+        assert!(peers.confirm_tip_at(10, lapsed));
+        assert_eq!(peers.status_at(10, lapsed)["best_height"], 10);
+        // A new session of the same peer starts without grace.
+        peers.book().disconnected(id(2));
+        peers.book().connected_at(id(2), lapsed);
+        peers.book().observe(id(2), u64::from(u32::MAX));
+        assert!(peers.ready_to_mine_at(10, lapsed).is_ok());
+        // Until it delivers a block: then its word counts again.
+        peers.book().delivered_at(id(2), lapsed);
+        assert!(peers.ready_to_mine_at(10, lapsed).is_err());
+        peers.book().disconnected(id(2));
+
+        // Control: a peer ahead that keeps delivering keeps counting, and
+        // stops counting when it stops delivering.
+        peers.book().connected_at(id(3), start);
+        peers.book().observe(id(3), 100);
+        peers.book().delivered_at(id(3), lapsed);
+        let behind = peers.ready_to_mine_at(10, lapsed + Duration::from_secs(30)).unwrap_err();
+        assert!(behind.contains("block 10 of 100"), "{behind}");
+        assert!(peers
+            .ready_to_mine_at(10, lapsed + CLAIM_GRACE + Duration::from_secs(1))
+            .is_ok());
+        peers.book().disconnected(id(3));
+
+        // A peer that does not tell its tip holds the node back only while
+        // its grace lasts.
+        peers.book().connected_at(id(4), start);
+        let checking = peers.ready_to_mine_at(10, start).unwrap_err();
+        assert!(checking.contains("checking"), "{checking}");
+        assert!(!peers.confirm_tip_at(10, start));
+        assert!(peers.ready_to_mine_at(10, lapsed).is_ok());
+        assert!(peers.confirm_tip_at(10, lapsed));
+    }
+
+    /// ZQ-06B, second part: until 5.5.1 an inbound connection counted as the
+    /// network from the moment it arrived, so a node alone signed and handed
+    /// out work while somebody kept a handshake open (bug bounty ZQ-06B,
+    /// 26/12/2026). Only a session that finished its handshake counts now.
+    #[test]
+    fn zq06b_a_handshake_in_progress_is_not_the_network() {
+        let peers = Peers::new(PeerBook::new(P));
+        let handshake = peers.inbound();
+        assert!(!peers.confirm_tip(10), "a handshake that has not finished signs nothing");
+        let refused = peers.ready_to_mine(10).unwrap_err();
+        assert!(refused.contains("not connected"), "{refused}");
+        assert_eq!(peers.status(10)["inbound"], 1, "still listed while it lasts");
+        // Control: the same connection once authenticated is the network.
+        let session = peers.inbound_session(id(7));
+        assert!(peers.confirm_tip(10));
+        assert!(peers.ready_to_mine(10).is_ok());
+        drop(session);
+        assert!(!peers.confirm_tip(10));
+        drop(handshake);
     }
 
     #[test]
