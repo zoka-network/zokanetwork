@@ -1,51 +1,81 @@
 # Running a Miner
 
-Build the binaries:
+> **Current for Zoka Quantic.** The rest of this GitBook is historical: it
+> describes Zenith, retired on 21 October 2026. Until 5.5.1 this page said
+> `zoka fullnode --network mainnet`, which opens a retired v1 chain, not the
+> Zoka Quantic mainnet.
+
+Zoka Quantic uses RandomX (`rx/0`). Blocks are mined through a Stratum server,
+so XMRig, or any `rx/0` miner that speaks the Monero pool protocol, does the
+hashing. There are three ways to mine.
+
+## 1. ZSilent (Windows)
+
+ZSilent is the desktop wallet. It runs its own node and miner. Install it from
+the releases page, make or restore a wallet, wait until the node is in step
+with the network, and turn mining on in the Mining screen.
+
+## 2. The official pool
+
+The pool keeps no funds: every block it finds pays the miners directly in the
+block's coinbase. The login is your wallet address.
+
+| Network | Stratum | Stratum over TLS | Site |
+| --- | --- | --- | --- |
+| Testnet | `stratum.testnet.pool.zoka.network:3333` | port 3335 | testnet-pool.zoka.network |
+| Mainnet | `stratum.pool.zoka.network:4444` | port 4445 | pool.zoka.network (opens with the mainnet) |
 
 ```sh
-cargo build --release --features randomx --bin zoka --bin zokahd
+xmrig -o stratum.testnet.pool.zoka.network:3333 -u <your zqtest2… address> -p x -a rx/0
 ```
 
-Run a mainnet miner using the network configuration:
+The pool's Connect page has the TLS line with the certificate fingerprint to
+pin (`--tls --tls-fingerprint`).
+
+## 3. Your own node
+
+The node opens a Stratum on the address you give it, and XMRig mines its
+templates. Build the binary:
 
 ```sh
-zoka fullnode \
-  --network mainnet \
-  --network-config docs/mainnet-network.v1.json \
-  --mine-interval-secs 30 \
-  --mine-blocks 1 \
-  --min-mine-peers 1 \
-  --address <your-zka1-address> \
-  --password <your-password>
+cargo build --release --bin zoka --features randomx,quantic-pq
 ```
 
-For production operation, prefer protected password channels where supported,
-such as environment-backed password options or stdin, instead of placing real
-passwords directly in shell history.
-
-## Sync Gate
-
-Standalone mining checks whether the local chain is aligned with configured
-public RPC state before mining. If the local database is behind the network,
-the miner should sync first instead of producing blocks from a stale view.
-
-The usual repair/bootstrap command is:
+Run a testnet node with a Stratum on loopback:
 
 ```sh
-zoka rpc-sync --network mainnet --limit 512
+zoka quantic-pq-node serve \
+  --network testnet \
+  --db ./testnet-node \
+  --identity ./testnet-node.identity.json \
+  --api 127.0.0.1:9140 \
+  --stratum 127.0.0.1:3333
 ```
 
-## Desktop Mining
+The node asks for its identity password the first time (or reads
+`ZOKA_PQ_PASSWORD`). Then, in another terminal:
 
-ZSilent Core is the preferred desktop control surface for users who want wallet,
-node, and miner controls in one application.
+```sh
+xmrig -o 127.0.0.1:3333 -u <your zqtest2… address> -p x -a rx/0
+```
 
-From the desktop app, the node can stay online while mining is started and
-stopped through local node control. This is useful for users who want to keep
-sync and monitoring active without relaunching the node process.
+On the mainnet the commands are the same with `--network mainnet` and a `ZQ…`
+address, once the mainnet is live.
 
-## Mining Pools
+Opening the Stratum to your local network (`0.0.0.0:3333`) is your choice:
+anyone who reaches the port can ask for templates.
 
-Mining pools are not part of the current documented public flow. Future pool
-support should be documented only after the implementation and payout model are
-reviewed.
+## When the node does not hand out work
+
+- While it is still downloading the chain, it answers that mining starts when
+  it catches up: work on an old tip would be wasted.
+- While its chain contradicts the latest checkpoint, it answers
+  `mining paused` until it is back on the signed chain.
+
+`GET /status` on the node's API shows the Stratum: miners connected, shares
+accepted and rejected, and blocks found.
+
+## Windows Defender
+
+Defender flags XMRig as a miner and may stop it. ZSilent explains what to do,
+but never changes Defender settings itself: that decision is yours.
