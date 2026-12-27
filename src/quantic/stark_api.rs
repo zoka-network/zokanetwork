@@ -92,8 +92,9 @@ const PUBLIC_WRITERS: usize = 2;
 /// A payment is about 2 MB (one input, two outputs, block 4079 of the
 /// testnet): a slow uplink takes a while to send one.
 const PUBLIC_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Payments relayed for every public client, and for each. One costs the
-/// node's gate the check of its STARK (about 15 ms).
+/// Payments relayed for every public client, and for each. One costs a
+/// public writer the check of its STARK, outside the node's gate since the
+/// bug bounty of 26/12/2026 (#18/F5).
 const SEND_RATE: f64 = 1.0 / 3.0;
 const SEND_BURST: f64 = 6.0;
 const CLIENT_SEND_RATE: f64 = 1.0 / 20.0;
@@ -176,14 +177,39 @@ impl NodeState {
         })
     }
 
-    /// Put a payment in the mempool, judged against `ledger`, and wake the
-    /// outbound sessions: they relay it now, not at their next cycle (load
-    /// test 13/12: a payment waited up to 5 s on each hop).
-    pub fn admit(&self, ledger: &impl LedgerState, tx: Transaction) -> Result<(), String> {
-        self.mempool
-            .lock()
-            .map_err(|_| "mempool poisoned")?
-            .insert(ledger, tx)?;
+    /// Put a payment in the mempool, judged against the canonical tip, and
+    /// wake the outbound sessions: they relay it now, not at their next cycle
+    /// (load test 13/12: a payment waited up to 5 s on each hop).
+    ///
+    /// Caller holds a permit that bounds this work (a crypto permit, or a
+    /// public writer's), and neither `gate` nor the mempool's lock: they are
+    /// taken here for the cheap checks only, before the proof and again
+    /// after it. Until 5.5.1 the proof was verified with both held,
+    /// ~130 ms, as long for a forged proof of the right shape, which costs
+    /// nothing to make: every such payment a peer sent froze the node's sync,
+    /// mining and API for that long (bug bounty #18/F5, 26/12/2026). Two
+    /// payments of the same note verified at once cannot both get in: the
+    /// checks after the proof run under the mempool's lock, and the second
+    /// finds the first there.
+    pub fn admit(&self, tx: Transaction) -> Result<(), String> {
+        let next_height = {
+            let _gate = self.gate.lock().map_err(|_| "node gate poisoned")?;
+            let ledger = stark::branch(&self.storage, self.profile, &self.tip()?)?;
+            self.mempool
+                .lock()
+                .map_err(|_| "mempool poisoned")?
+                .precheck(&ledger, &tx)?;
+            ledger.height().checked_add(1).ok_or("STARK height overflow")?
+        };
+        let proved = stark::ProvedTransfer::verify(tx, self.profile.network, next_height)?;
+        {
+            let _gate = self.gate.lock().map_err(|_| "node gate poisoned")?;
+            let ledger = stark::branch(&self.storage, self.profile, &self.tip()?)?;
+            self.mempool
+                .lock()
+                .map_err(|_| "mempool poisoned")?
+                .insert_proved(&ledger, proved)?;
+        }
         self.arrivals.send_modify(|n| *n = n.wrapping_add(1));
         Ok(())
     }
@@ -2051,22 +2077,29 @@ async fn submit_transaction(
     content_type(&headers, "application/octet-stream")?;
     blocking(permit, move || {
         let tx = Transaction::decode(&body).map_err(ApiError::invalid)?;
-        let id = hex::encode(tx.txid());
-        let _gate = state
-            .gate
-            .lock()
-            .map_err(|_| ApiError::internal("node gate poisoned"))?;
+        let txid = tx.txid();
+        let id = hex::encode(txid);
+        let held = |state: &NodeState| -> ApiResult<bool> {
+            Ok(state
+                .mempool
+                .lock()
+                .map_err(|_| ApiError::internal("mempool poisoned"))?
+                .contains(&txid))
+        };
         // Retrying an upload after a lost response must acknowledge the same
         // payment, not turn it into a rejection that frees the wallet's notes.
-        if state.mempool.lock().map_err(|_| ApiError::internal("mempool poisoned"))?
-            .contains(&tx.txid())
-        {
-            return json_response(StatusCode::OK,
-                &serde_json::json!({"txid":id,"accepted":true,"already_known":true}));
+        let known = || {
+            json_response(StatusCode::OK,
+                &serde_json::json!({"txid":id,"accepted":true,"already_known":true}))
+        };
+        if held(&state)? {
+            return known();
         }
-        let tip = current_tip(state.profile, &state.storage)?;
-        let ledger = stark::branch(&state.storage, state.profile, &tip).map_err(ApiError::internal)?;
-        state.admit(&ledger, tx).map_err(ApiError::invalid)?;
+        // The proof is verified without the gate (`NodeState::admit`): the
+        // same payment may have come in meanwhile, by a peer or a retry.
+        if let Err(reason) = state.admit(tx) {
+            return if held(&state)? { known() } else { Err(ApiError::invalid(reason)) };
+        }
         json_response(
             StatusCode::ACCEPTED,
             &serde_json::json!({"txid":id,"accepted":true}),

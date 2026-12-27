@@ -676,6 +676,22 @@ fn mempool_key(txid: &[u8; 32]) -> String {
     format!("{MEMPOOL_KEY}{}", hex::encode(txid))
 }
 
+/// A transfer whose proof verified: [`Transaction::verify`], the costly part
+/// of [`rules::check_transfer`] (~130 ms of a core, the same for a forged
+/// proof of the right shape). A node verifies it with none of its locks held
+/// and then hands it to [`Mempool::insert_proved`], which runs the cheap
+/// checks again on the tip of that moment. The proof does not depend on the
+/// tip; only the proof version a block accepts does, and those checks hold it.
+pub struct ProvedTransfer(Transaction);
+
+impl ProvedTransfer {
+    /// `next_height`: the height of the block the payment would enter now.
+    pub fn verify(tx: Transaction, network: u8, next_height: u32) -> Result<Self, String> {
+        tx.verify(network, next_height).map_err(err)?;
+        Ok(Self(tx))
+    }
+}
+
 /// Bounded mempool with proof validation, conflicting-spend rejection and
 /// revalidation against the canonical state after a tip change/reorganization.
 #[derive(Default)]
@@ -754,9 +770,12 @@ impl Mempool {
     pub fn get(&self, txid: &[u8; 32]) -> Option<&Transaction> {
         self.transactions.get(txid)
     }
-    pub fn insert(&mut self, state: &impl LedgerState, tx: Transaction) -> Result<(), String> {
-        let encoded = tx.encode().map_err(err)?;
-        let size = encoded.len();
+    /// Every check of [`Self::insert`] against this pool and `state`, the
+    /// proof aside: whether a payment is worth verifying at all. Cheap (no
+    /// proof), so a node runs it under its locks and verifies the proof
+    /// outside them ([`ProvedTransfer`]).
+    pub fn precheck(&self, state: &impl LedgerState, tx: &Transaction) -> Result<(), String> {
+        let size = tx.encode().map_err(err)?.len();
         if self.transactions.contains_key(&tx.txid()) {
             return Err("already in mempool".into());
         }
@@ -772,7 +791,33 @@ impl Mempool {
         }) {
             return Err("conflicting mempool nullifier".into());
         }
+        rules::check_transfer_unproved(state, tx).map_err(err)
+    }
+
+    pub fn insert(&mut self, state: &impl LedgerState, tx: Transaction) -> Result<(), String> {
+        self.precheck(state, &tx)?;
         rules::check_transfer(state, &tx).map_err(err)?;
+        self.keep(tx)
+    }
+
+    /// [`Self::insert`] of a payment whose proof was verified outside the
+    /// pool's lock: every other check runs again here, under it, against
+    /// `state` (the tip now), so whatever changed while the proof was being
+    /// checked (a block that spent a nullifier, an anchor out of the window,
+    /// another payment of the same note that got in first) is caught.
+    pub fn insert_proved(
+        &mut self,
+        state: &impl LedgerState,
+        proved: ProvedTransfer,
+    ) -> Result<(), String> {
+        self.precheck(state, &proved.0)?;
+        self.keep(proved.0)
+    }
+
+    /// Caller checked `tx` against this pool and the tip, proof included.
+    fn keep(&mut self, tx: Transaction) -> Result<(), String> {
+        let encoded = tx.encode().map_err(err)?;
+        let size = encoded.len();
         let txid = tx.txid();
         // On disk before it is in the pool: a payment the node accepted is
         // one a restart keeps.

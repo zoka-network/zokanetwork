@@ -790,6 +790,20 @@ async fn serve_requests(
                 .map_err(err)?;
                 return write_response(&mut send, response).await;
             }
+            if tag == SUBMIT_TX {
+                let shared = state.clone();
+                let permit = shared.work.clone().acquire_owned().await.map_err(err)?;
+                // `admit` takes the gate itself, around the cheap checks only:
+                // the proof is verified outside it (bug bounty #18/F5,
+                // 26/12/2026), so this is not `handle_request`.
+                let response = tokio::task::spawn_blocking(move || {
+                    let (_permit, body) = (permit, body);
+                    submit_tx_answer(&shared, &body.bytes)
+                })
+                .await
+                .map_err(err)?;
+                return write_response(&mut send, response).await;
+            }
             let shared = state.clone();
             let permit = shared.work.clone().acquire_owned().await.map_err(err)?;
             // The permit and the body live in the blocking task, so cancelling
@@ -882,6 +896,15 @@ fn mempool_answer(state: &NodeState) -> Result<Vec<u8>, String> {
         .concat())
 }
 
+/// What `SUBMIT_TX` answers: the payment's txid once it is in the mempool.
+/// Caller holds a crypto permit and not the gate (`NodeState::admit`).
+fn submit_tx_answer(state: &NodeState, body: &[u8]) -> Result<Vec<u8>, String> {
+    let tx = Transaction::decode(body).map_err(err)?;
+    let txid = tx.txid();
+    state.admit(tx)?;
+    Ok(txid.to_vec())
+}
+
 fn handle_request(state: &NodeState, tag: u8, body: &[u8]) -> Result<Vec<u8>, String> {
     let _gate = state.gate.lock().map_err(|_| "STARK state lock poisoned")?;
     match tag {
@@ -910,13 +933,6 @@ fn handle_request(state: &NodeState, tag: u8, body: &[u8]) -> Result<Vec<u8>, St
                 .map_err(err)?
                 .unwrap_or_default()
                 .into_bytes())
-        }
-        SUBMIT_TX => {
-            let tx = Transaction::decode(body).map_err(err)?;
-            let txid = tx.txid();
-            let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
-            state.admit(&ledger, tx)?;
-            Ok(txid.to_vec())
         }
         MEMPOOL => mempool_answer(state),
         GET_TX => {
@@ -2472,24 +2488,17 @@ mod aud_disponibilidad {
         .unwrap()
     }
 
-    /// The median of `runs` timings of `f`.
-    fn median(runs: usize, mut f: impl FnMut()) -> Duration {
-        let mut times: Vec<Duration> = (0..runs)
-            .map(|_| {
-                let t = std::time::Instant::now();
-                f();
-                t.elapsed()
-            })
-            .collect();
-        times.sort();
-        times[runs / 2]
-    }
-
-    /// #18: what a transfer costs the node before it is refused, by where it
-    /// fails, and whether the peer that sent it pays for it. Control: a
-    /// wrong fee is refused before the proof.
+    /// #18/F5: what a transfer costs the node before it is refused, by where
+    /// it fails. A forged proof of the right shape costs a full verification,
+    /// and until 5.5.1 the node paid it holding its gate and the mempool's
+    /// lock, frozen for that long on every one a peer sent (bug bounty
+    /// #18/F5, 26/12/2026). Now the proof is verified outside both: the gate
+    /// stays free while forged payments are refused over P2P, the connection
+    /// still answers, the valid payment gets in, and of two payments of the
+    /// same note verified at once only one does. Control: a wrong fee is
+    /// refused before the proof.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn aud_18_cost_of_a_refused_transfer() {
+    async fn f5_a_refused_proof_is_verified_outside_the_gate() {
         use stark::protocol::{
             ledger::{check_transfer, ATOMS, PREMINE},
             model::Input,
@@ -2500,33 +2509,44 @@ mod aud_disponibilidad {
         let genesis = mine_here(&state, Profile::REGTEST.genesis_parent(), vec![], 1_700_000_000).await;
         let for_payment = genesis.clone();
         let t = std::time::Instant::now();
-        let payment = with_state(&state, move |state| {
+        // Proved off the node's work and without with_state's deadline: two
+        // proofs in a debug build take a while on a loaded machine.
+        let prover = state.clone();
+        let (payment, twin) = tokio::task::spawn_blocking(move || {
+            let state = &prover;
             let alice = Account::from_seed(&[31; 32], 3, 0).map_err(err)?;
-            let bob = Account::from_seed(&[32; 32], 3, 0).map_err(err)?;
             let ledger = stark::full_ledger(&state.storage, state.profile, &for_payment)?;
             let cb = stark::decode(&for_payment)?.remove(0);
             let (note, _) = alice.receive(cb.statement.commitments[0], &cb.envelopes[0]).map_err(err)?;
-            transfer(
-                &alice,
-                ledger.tree.root(),
-                vec![Input { key: alice.spend.clone(), note, path: ledger.tree.path(0).map_err(err)? }],
-                vec![Payment::new(bob.address(), ATOMS), Payment::new(alice.address(), PREMINE - ATOMS - 200)],
-                200,
-                zoka_pq_pool::ledger::proof_version_for(3, ledger.height + 1),
-            )
-            .map_err(err)
+            let pay = |to: u8| {
+                let to = Account::from_seed(&[to; 32], 3, 0).map_err(err)?;
+                transfer(
+                    &alice,
+                    ledger.tree.root(),
+                    vec![Input { key: alice.spend.clone(), note: note.clone(), path: ledger.tree.path(0).map_err(err)? }],
+                    vec![Payment::new(to.address(), ATOMS), Payment::new(alice.address(), PREMINE - ATOMS - 200)],
+                    200,
+                    zoka_pq_pool::ledger::proof_version_for(3, ledger.height + 1),
+                )
+                .map_err(err)
+            };
+            Ok::<_, String>((pay(32)?, pay(33)?))
         })
         .await
+        .unwrap()
         .unwrap();
+        assert_ne!(payment.txid(), twin.txid());
+        // The same note, so the same first nullifier (the second is the
+        // random padding input's).
+        assert_eq!(payment.statement.nullifiers[0], twin.statement.nullifiers[0]);
         let encoded = payment.encode().unwrap();
         eprintln!(
-            "AUD 18 pago válido: probado en {:?}; {} bytes, prueba v{} de {} bytes, comisión {} átomos ({:.6} átomos por byte)",
+            "F5 dos pagos de la misma nota: probados en {:?}; {} bytes, prueba v{} de {} bytes, comisión {} átomos",
             t.elapsed(),
             encoded.len(),
             payment.proof.version,
             payment.proof.proof.len(),
             payment.statement.fee,
-            payment.statement.fee as f64 / encoded.len() as f64
         );
         let ledger = stark::full_ledger(&state.storage, state.profile, &genesis).unwrap();
         let cb = stark::decode(&genesis).unwrap().remove(0);
@@ -2537,62 +2557,94 @@ mod aud_disponibilidad {
         let mut fake_nullifier = payment.clone();
         fake_nullifier.statement.nullifiers[0] = cb.statement.commitments[0];
         rebind(&mut fake_nullifier);
-        let mut last_byte = payment.clone();
-        let index = last_byte.proof.proof.len() - 1;
-        last_byte.proof.proof[index] ^= 1;
         let mut middle_byte = payment.clone();
         let index = middle_byte.proof.proof.len() / 2;
         middle_byte.proof.proof[index] ^= 1;
-        let mut junk = payment.clone();
-        junk.proof.proof = vec![7u8; 15 * 1024 * 1024];
-        let cases: [(&str, &Transaction); 6] = [
+        let cases: [(&str, &Transaction); 4] = [
             ("control: válido", &payment),
             ("control: comisión 201", &wrong_fee),
             ("nullifier inventado, binding rehecho", &fake_nullifier),
-            ("último byte de la prueba cambiado", &last_byte),
             ("byte del medio de la prueba cambiado", &middle_byte),
-            ("prueba basura de 15 MiB", &junk),
         ];
         for (label, tx) in cases {
             let bytes = tx.encode().unwrap();
-            let mut outcome = String::new();
-            let took = median(5, || {
-                outcome = match Transaction::decode(&bytes) {
-                    Err(e) => format!("decode: {e}"),
-                    Ok(tx) => match check_transfer(&ledger, &tx) {
-                        Ok(()) => "aceptada".into(),
-                        Err(e) => format!("{e}"),
-                    },
-                };
-            });
-            eprintln!("AUD 18 {label}: {} bytes, {took:?} (mediana de 5) -> {outcome}", bytes.len());
+            let t = std::time::Instant::now();
+            let outcome = match Transaction::decode(&bytes) {
+                Err(e) => format!("decode: {e}"),
+                Ok(tx) => match check_transfer(&ledger, &tx) {
+                    Ok(()) => "aceptada".into(),
+                    Err(e) => format!("{e}"),
+                },
+            };
+            eprintln!("F5 {label}: {} bytes, {:?} -> {outcome}", bytes.len(), t.elapsed());
         }
-        // Over P2P: the refused ones on one connection, which stays open.
+        let refused = state.admit(wrong_fee.clone()).unwrap_err();
+        assert!(refused.contains("fee"), "{refused}");
+
+        // Over P2P: forged proofs on one connection, which stays open, while
+        // a thread measures the longest wait for the node's gate.
         let server = serve(state.clone(), ServerIdentity::from_seed(&[93; 32]).unwrap(), presets::Minimal)
             .await
             .unwrap();
         let mut client = Client::connect(&localhost(&server), presets::Minimal).await.unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = {
+            let (state, stop) = (state.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut worst = Duration::ZERO;
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let t = std::time::Instant::now();
+                    drop(state.gate.lock().unwrap());
+                    worst = worst.max(t.elapsed());
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                worst
+            })
+        };
         let t = std::time::Instant::now();
-        let mut refused = 0;
-        for _ in 0..20 {
-            if client.submit_tx(&fake_nullifier).await.is_err() {
-                refused += 1;
-            }
+        for _ in 0..4 {
+            let refused = client.submit_tx(&middle_byte).await.unwrap_err();
+            assert!(refused.contains("rejected"), "{refused}");
         }
-        let per = t.elapsed() / 20;
-        let head = client.head().await.map(|h| h.height);
+        let per = t.elapsed() / 4;
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let worst = probe.join().unwrap();
+        eprintln!("F5 por P2P: cada prueba falsa rechazada en {per:?}; el gate estuvo tomado hasta {worst:?} seguidos");
+        assert!(worst * 3 < per, "the gate was held {worst:?} of each {per:?}");
+        assert_eq!(client.head().await.unwrap().height, 1);
+        assert!(state.mempool.lock().unwrap().is_empty());
+
+        // Two payments of one note, verified at the same time: one gets in.
+        let barrier = std::sync::Barrier::new(2);
+        let outcomes: Vec<Result<(), String>> = std::thread::scope(|scope| {
+            [payment.clone(), twin.clone()]
+                .map(|tx| {
+                    let (state, barrier) = (&state, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        state.admit(tx)
+                    })
+                })
+                .map(|handle| handle.join().unwrap())
+                .into()
+        });
+        eprintln!("F5 dos pagos de la misma nota a la vez: {outcomes:?}");
+        assert_eq!(outcomes.iter().filter(|o| o.is_ok()).count(), 1, "{outcomes:?}");
+        let loser = outcomes.iter().find_map(|o| o.as_ref().err()).unwrap();
+        assert!(loser.contains("conflicting mempool nullifier"), "{loser}");
+        assert_eq!(state.mempool.lock().unwrap().len(), 1);
+        // The one that got in is acknowledged again over P2P only as known.
+        let inside = if state.mempool.lock().unwrap().contains(&payment.txid()) { &payment } else { &twin };
+        let again = client.submit_tx(inside).await.unwrap_err();
+        assert!(again.contains("already in mempool"), "{again}");
         eprintln!(
-            "AUD 18 por P2P: {refused}/20 pagos con nullifier inventado rechazados, {per:?} cada uno; la misma conexión sigue respondiendo HEAD = {head:?}; mempool {}",
-            state.mempool.lock().unwrap().len()
-        );
-        assert_eq!(client.submit_tx(&payment).await.unwrap(), payment.txid());
-        eprintln!("AUD 18 por P2P, control: el pago válido entra por la misma conexión; mempool {}", state.mempool.lock().unwrap().len());
-        eprintln!(
-            "AUD 18 tope del mempool: {} MiB = unos {} pagos como este; un bloque entra {} pagos",
+            "F5 tope del mempool: {} MiB = unos {} pagos como este; un bloque entra {} pagos",
             stark::MEMPOOL_BYTES >> 20,
             stark::MEMPOOL_BYTES / encoded.len(),
             stark::protocol::ledger::MAX_BLOCK_TRANSACTIONS
         );
+        client.close().await;
+        server.close().await;
     }
 
     fn rss() -> u64 {
