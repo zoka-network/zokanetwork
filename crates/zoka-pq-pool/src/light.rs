@@ -347,6 +347,10 @@ impl LightWallet {
         if !(1..=MAX_ADDRESSES).contains(&wallet.addresses) {
             return Err(Error::Encoding);
         }
+        // Keep next() = height() + 1 from overflowing or wrapping.
+        if wallet.height() == u32::MAX {
+            return Err(Error::Encoding);
+        }
         Ok(wallet)
     }
     /// Whether `state`, which [`Self::decode`] refused, is one an older
