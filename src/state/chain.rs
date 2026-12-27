@@ -1292,6 +1292,9 @@ pub fn prune_below_head(
     }
 
     let retained_from = head_height.saturating_sub(effective_keep).saturating_add(1);
+    let signed_height = crate::checkpoint_authority::latest_signed_checkpoint(storage)
+        .map_err(|e| ChainError::Storage(e.to_string()))?
+        .map(|cp| cp.height);
     let mut blocks_pruned = 0u64;
     let mut indices_pruned = 0u64;
     let mut metas_pruned = 0u64;
@@ -1300,6 +1303,7 @@ pub fn prune_below_head(
         if crate::economics::MAINNET_EMERGENCY_CHECKPOINTS
             .iter()
             .any(|(checkpoint_height, _)| *checkpoint_height == height)
+            || signed_height == Some(height)
         {
             continue;
         }
@@ -2261,6 +2265,32 @@ mod tests {
                 "height {h} must remain"
             );
         }
+    }
+
+    #[test]
+    fn prune_preserves_signed_checkpoint_height() {
+        let (storage, _dir, _) = build_chain_with_n_blocks(15);
+        let hash = storage.get_block_by_height(3).unwrap().unwrap().header.hash;
+        let checkpoint = crate::checkpoint_authority::SignedCheckpoint {
+            version: 1,
+            chain_id: "zoka-test-net".to_string(),
+            height: 3,
+            block_hash: hash,
+            signature: String::new(),
+            mldsa_signature: None,
+            cosignatures: Vec::new(),
+        };
+        storage
+            .put_raw(
+                "checkpoint:signed:latest",
+                serde_json::to_vec(&checkpoint).unwrap(),
+            )
+            .unwrap();
+        let report = prune_below_head(&storage, 10, false).expect("prune");
+        assert_eq!(report.blocks_pruned, 4);
+        assert!(storage.get_block_by_height(3).expect("query").is_some());
+        assert!(storage.get_block_by_height(2).expect("query").is_none());
+        assert!(storage.get_block_by_height(4).expect("query").is_none());
     }
 
     #[test]
