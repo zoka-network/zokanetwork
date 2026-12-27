@@ -390,8 +390,95 @@ async fn with_work<T: Send + 'static>(
     .map_err(err)?
 }
 
-/// Caller holds the gate. Returns whether `block` became the canonical tip.
-pub(crate) fn import_mined_locked(state: &NodeState, block: &Block) -> Result<bool, String> {
+/// Maximum orphaned blocks walked back when resurrecting transfers after a reorg.
+const MAX_RESURRECT_DEPTH: usize = stark::protocol::ledger::ANCHOR_WINDOW;
+/// Maximum transfers collected per reorg so proof re-verification stays bounded.
+const MAX_RESURRECT_TXS: usize = 64;
+
+/// Caller holds `state.gate`. Collects non-coinbase transfers from the branch
+/// abandoned by a reorganization (`previous_hash` back to the fork with `new_tip`)
+/// that are not already mined on the new canonical branch. Call
+/// [`resurrect_transfers`] only after dropping `state.gate`.
+pub(crate) fn collect_orphaned_transfers(
+    state: &NodeState,
+    previous_hash: &str,
+    new_tip: &BlockHeader,
+) -> Vec<stark::protocol::transaction::Transaction> {
+    if previous_hash == new_tip.hash
+        || previous_hash == state.profile.genesis_parent().header.hash
+    {
+        return Vec::new();
+    }
+    let mut hash = previous_hash.to_string();
+    let mut candidates = Vec::new();
+    let mut fork_height = 0u64;
+    for _ in 0..MAX_RESURRECT_DEPTH {
+        let Ok(Some(block)) = state.storage.get_block(&hash) else {
+            break;
+        };
+        let height = block.header.block_height;
+        if height == 0 {
+            break;
+        }
+        let canonical = state
+            .storage
+            .get_canonical_block_hash_at_height(height)
+            .ok()
+            .flatten();
+        if canonical.as_deref() == Some(block.header.hash.as_str()) {
+            fork_height = height;
+            break;
+        }
+        if let Ok(txs) = stark::decode(&block) {
+            for tx in txs.into_iter().skip(1) {
+                if candidates.len() >= MAX_RESURRECT_TXS {
+                    break;
+                }
+                candidates.push(tx);
+            }
+        }
+        hash = block.header.prev_hash;
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut mined = BTreeSet::new();
+    let mut walk_hash = new_tip.hash.clone();
+    for _ in 0..MAX_RESURRECT_DEPTH {
+        let Ok(Some(block)) = state.storage.get_block(&walk_hash) else {
+            break;
+        };
+        if block.header.block_height <= fork_height {
+            break;
+        }
+        if let Ok(txs) = stark::decode(&block) {
+            for tx in txs.into_iter().skip(1) {
+                mined.insert(tx.txid());
+            }
+        }
+        walk_hash = block.header.prev_hash;
+    }
+    candidates.retain(|tx| !mined.contains(&tx.txid()));
+    candidates
+}
+
+/// Re-admits orphaned transfers collected by [`collect_orphaned_transfers`].
+/// Caller must NOT hold `state.gate` (proof verification runs outside it).
+pub(crate) fn resurrect_transfers(
+    state: &NodeState,
+    candidates: Vec<stark::protocol::transaction::Transaction>,
+) {
+    for tx in candidates {
+        let _ = state.admit(tx);
+    }
+}
+
+/// Caller holds the gate. Returns whether `block` became the canonical tip
+/// and any orphaned transfers to re-admit after dropping the gate.
+pub(crate) fn import_mined_with_orphans_locked(
+    state: &NodeState,
+    block: &Block,
+) -> Result<(bool, Vec<stark::protocol::transaction::Transaction>), String> {
     let (_, previous) = stark_net::tip_id(state)?;
     match apply_block(&state.storage, state.profile.chain_id, block) {
         Ok(_)
@@ -400,15 +487,23 @@ pub(crate) fn import_mined_locked(state: &NodeState, block: &Block) -> Result<bo
         Err(error) => return Err(err(error)),
     }
     let (_, current) = stark_net::tip_id(state)?;
+    let mut orphaned = Vec::new();
     if previous != current {
-        let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
+        let new_tip = tip(state)?;
+        let ledger = stark::branch(&state.storage, state.profile, &new_tip)?;
         state
             .mempool
             .lock()
             .map_err(|_| "mempool poisoned")?
             .revalidate(&ledger);
+        orphaned = collect_orphaned_transfers(state, &previous, &new_tip);
     }
-    Ok(current == block.header.hash)
+    Ok((current == block.header.hash, orphaned))
+}
+
+/// Caller holds the gate. Returns whether `block` became the canonical tip.
+pub(crate) fn import_mined_locked(state: &NodeState, block: &Block) -> Result<bool, String> {
+    import_mined_with_orphans_locked(state, block).map(|(canonical, _)| canonical)
 }
 
 pub(crate) async fn mine_once(state: &NodeState, to: Address) -> Result<(Block, bool), String> {
@@ -437,8 +532,11 @@ pub(crate) async fn mine_once(state: &NodeState, to: Address) -> Result<(Block, 
             transactions,
             super::now_secs(),
         )?;
-        let _gate = state.gate.lock().map_err(|_| "node gate poisoned")?;
-        let canonical = import_mined_locked(&state, &block)?;
+        let (canonical, orphaned) = {
+            let _gate = state.gate.lock().map_err(|_| "node gate poisoned")?;
+            import_mined_with_orphans_locked(&state, &block)?
+        };
+        resurrect_transfers(&state, orphaned);
         Ok((block, canonical))
     })
     .await
@@ -3497,6 +3595,101 @@ mod tests {
             state.work.available_permits(),
             stark_api::MAX_CRYPTO_WORKERS
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn orphaned_transfers_are_resurrected_after_reorg() {
+        use stark::protocol::{
+            ledger::{ATOMS, PREMINE},
+            model::Input,
+            transaction::{transfer, Payment},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let state = new_state(dir.path().join("chain"), None).await.unwrap();
+        let alice = Account::from_seed(&[83; 32], 3, 0).unwrap();
+        let bob = Account::from_seed(&[84; 32], 3, 0).unwrap().address();
+        let (genesis, canonical) = mine_once(&state, alice.address()).await.unwrap();
+        assert!(canonical);
+
+        // Build a payment spending the premine.
+        let payment = with_state(&state, move |state| {
+            let ledger = stark::full_ledger(&state.storage, state.profile, &tip(state)?)?;
+            let reward = stark::decode(&genesis)?.remove(0);
+            let (note, _) = alice
+                .receive(reward.statement.commitments[0], &reward.envelopes[0])
+                .map_err(err)?;
+            transfer(
+                &alice,
+                ledger.tree.root(),
+                vec![Input {
+                    key: alice.spend.clone(),
+                    note,
+                    path: ledger.tree.path(0).map_err(err)?,
+                }],
+                vec![
+                    Payment::new(bob.clone(), ATOMS),
+                    Payment::new(alice.address(), PREMINE - ATOMS - 200),
+                ],
+                200,
+                zoka_pq_pool::ledger::proof_version_for(3, ledger.height + 1),
+            )
+            .map_err(err)
+        })
+        .await
+        .unwrap();
+        let txid = payment.txid();
+
+        // Mine branch A containing `payment` (height 2): mempool becomes empty.
+        let storage = state.storage.clone();
+        let parent_a = state.storage.get_canonical_block_by_height(1).unwrap().unwrap();
+        let bob_addr = Account::from_seed(&[84; 32], 3, 0).unwrap().address();
+        let tx_copy = payment.clone();
+        let a2 = tokio::task::spawn_blocking(move || {
+            stark::mine(&storage, P, &parent_a, &bob_addr, vec![tx_copy], 1_700_000_120).unwrap()
+        })
+        .await
+        .unwrap();
+        let (canon_a2, _) = with_state(&state, move |state| import_mined_with_orphans_locked(state, &a2))
+            .await
+            .unwrap();
+        assert!(canon_a2);
+        assert!(state.mempool.lock().unwrap().is_empty());
+
+        // Mine heavier branch B (heights 2 and 3) without `payment`.
+        let storage = state.storage.clone();
+        let parent_b = state.storage.get_canonical_block_by_height(1).unwrap().unwrap();
+        let bob_addr = Account::from_seed(&[84; 32], 3, 0).unwrap().address();
+        let b2 = tokio::task::spawn_blocking(move || {
+            stark::mine(&storage, P, &parent_b, &bob_addr, vec![], 1_700_000_121).unwrap()
+        })
+        .await
+        .unwrap();
+        let b2_parent = b2.clone();
+        let (canon_b2, _) = with_state(&state, move |state| import_mined_with_orphans_locked(state, &b2))
+            .await
+            .unwrap();
+        assert!(!canon_b2);
+        let storage = state.storage.clone();
+        let bob_addr = Account::from_seed(&[84; 32], 3, 0).unwrap().address();
+        let b3 = tokio::task::spawn_blocking(move || {
+            stark::mine(&storage, P, &b2_parent, &bob_addr, vec![], 1_700_000_241).unwrap()
+        })
+        .await
+        .unwrap();
+        let (canon_b3, orphaned) =
+            with_state(&state, move |state| import_mined_with_orphans_locked(state, &b3))
+                .await
+                .unwrap();
+        assert!(canon_b3);
+        assert_eq!(orphaned.len(), 1);
+        assert_eq!(orphaned[0].txid(), txid);
+
+        // Resurrect outside `state.gate`.
+        let shared = state.clone();
+        tokio::task::spawn_blocking(move || resurrect_transfers(&shared, orphaned))
+            .await
+            .unwrap();
+        assert!(state.mempool.lock().unwrap().contains(&txid));
     }
 
     /// A node on loopback with its pinned loops, peer manager and, given a

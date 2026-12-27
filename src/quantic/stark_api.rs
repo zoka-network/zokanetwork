@@ -247,6 +247,7 @@ impl NodeState {
     /// where it was and the signed branch's next block moves it, as before.
     /// Hold `gate`.
     fn follow_checkpoint(&self) {
+        let previous = self.tip().map(|t| t.hash).unwrap_or_default();
         match crate::state::chain::follow_accepted_checkpoint(&self.storage, self.profile.chain_id) {
             Ok(Some(head)) => {
                 println!(
@@ -259,10 +260,16 @@ impl NodeState {
                         .lock()
                         .map_err(|_| "mempool poisoned".to_string())?
                         .revalidate(&ledger);
-                    Ok(())
+                    Ok(super::stark_node::collect_orphaned_transfers(self, &previous, &tip))
                 });
-                if let Err(reason) = revalidated {
-                    eprintln!("STARK mempool after following a checkpoint: {reason}");
+                match revalidated {
+                    Ok(orphaned) => {
+                        let shared = self.clone();
+                        if !orphaned.is_empty() {
+                            std::thread::spawn(move || super::stark_node::resurrect_transfers(&shared, orphaned));
+                        }
+                    }
+                    Err(reason) => eprintln!("STARK mempool after following a checkpoint: {reason}"),
                 }
             }
             Ok(None) => {}
@@ -2242,22 +2249,28 @@ async fn submit_block(
     content_type(&headers, "application/json")?;
     blocking(permit, move || {
         let block: Block = serde_json::from_slice(&body).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, e.to_string()))?;
-        let _gate = state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"))?;
-        let old_tip = current_tip(state.profile, &state.storage)?;
-        let (status, known) = match apply_block(&state.storage, state.profile.chain_id, &block) {
-            Ok(_) => (StatusCode::ACCEPTED, false),
-            Err(ChainError::SideBranchNotHeavier { .. }) => (StatusCode::ACCEPTED, false),
-            Err(ChainError::BlockAlreadyKnown(_)) => (StatusCode::OK, true),
-            Err(ChainError::Storage(message)) => return Err(ApiError::internal(message)),
-            Err(e) => return Err(ApiError::invalid(e)),
+        let (status, known, canonical, tip, orphaned) = {
+            let _gate = state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"))?;
+            let old_tip = current_tip(state.profile, &state.storage)?;
+            let (status, known) = match apply_block(&state.storage, state.profile.chain_id, &block) {
+                Ok(_) => (StatusCode::ACCEPTED, false),
+                Err(ChainError::SideBranchNotHeavier { .. }) => (StatusCode::ACCEPTED, false),
+                Err(ChainError::BlockAlreadyKnown(_)) => (StatusCode::OK, true),
+                Err(ChainError::Storage(message)) => return Err(ApiError::internal(message)),
+                Err(e) => return Err(ApiError::invalid(e)),
+            };
+            let tip = current_tip(state.profile, &state.storage)?;
+            let mut orphaned = Vec::new();
+            if tip.hash != old_tip.hash {
+                let ledger = stark::branch(&state.storage, state.profile, &tip).map_err(ApiError::internal)?;
+                state.mempool.lock().map_err(|_| ApiError::internal("mempool poisoned"))?.revalidate(&ledger);
+                orphaned = super::stark_node::collect_orphaned_transfers(&state, &old_tip.hash, &tip);
+            }
+            let canonical = state.storage.get_canonical_block_by_height(block.header.block_height)
+                .map_err(ApiError::internal)?.is_some_and(|b| b.header.hash == block.header.hash);
+            (status, known, canonical, tip, orphaned)
         };
-        let tip = current_tip(state.profile, &state.storage)?;
-        if tip.hash != old_tip.hash {
-            let ledger = stark::branch(&state.storage, state.profile, &tip).map_err(ApiError::internal)?;
-            state.mempool.lock().map_err(|_| ApiError::internal("mempool poisoned"))?.revalidate(&ledger);
-        }
-        let canonical = state.storage.get_canonical_block_by_height(block.header.block_height)
-            .map_err(ApiError::internal)?.is_some_and(|b| b.header.hash == block.header.hash);
+        super::stark_node::resurrect_transfers(&state, orphaned);
         json_response(status, &serde_json::json!({"accepted":true,"hash":block.header.hash,"height":block.header.block_height,
             "canonical":canonical,"already_known":known,"tip_hash":tip.hash,"tip_height":tip.block_height}))
     }).await

@@ -142,6 +142,8 @@ pub const MAX_SHARED_PEERS: usize = 16;
 const MAX_PEERS_RESPONSE_BYTES: usize = MAX_SHARED_PEERS * MAX_ANNOUNCE_BYTES;
 /// One `PEERS` answer per connection and interval; earlier repeats get `[]`.
 const PEERS_INTERVAL: Duration = Duration::from_secs(60);
+/// Per-connection `SUBMIT_BLOCK` limit (pull uses `GET_BLOCK`, not this).
+const BLOCK_SUBMITS_PER_MINUTE: u32 = 60;
 /// Transport addresses a descriptor may carry.
 const MAX_ADDRESSES: usize = 8;
 const KEY_ID_CONTEXT: &str = "ZOKA STARK ML-DSA key id v2";
@@ -625,6 +627,8 @@ struct Exchange {
     answered: Option<Instant>,
     /// Start of the current minute and the records submitted in it.
     submitted: Option<(Instant, u32)>,
+    /// Start of the current minute and the blocks pushed in it.
+    blocks: Option<(Instant, u32)>,
 }
 
 impl Exchange {
@@ -639,6 +643,20 @@ impl Exchange {
         };
         let allowed = count < SUBMITS_PER_MINUTE;
         self.submitted = Some((start, count + u32::from(allowed)));
+        allowed
+    }
+
+    /// Count one `SUBMIT_BLOCK`, if this minute's budget has room.
+    fn block_submit_allowed(&mut self) -> bool {
+        let now = Instant::now();
+        let (start, count) = match self.blocks {
+            Some((start, count)) if now.duration_since(start) < Duration::from_secs(60) => {
+                (start, count)
+            }
+            _ => (now, 0),
+        };
+        let allowed = count < BLOCK_SUBMITS_PER_MINUTE;
+        self.blocks = Some((start, count + u32::from(allowed)));
         allowed
     }
 }
@@ -785,6 +803,31 @@ async fn serve_requests(
                 let response = tokio::task::spawn_blocking(move || {
                     let (_permit, body) = (permit, body);
                     accept_address(&shared, &body.bytes)
+                })
+                .await
+                .map_err(err)?;
+                return write_response(&mut send, response).await;
+            }
+            if tag == SUBMIT_BLOCK {
+                if !exchange.block_submit_allowed() {
+                    let limit = format!(
+                        "STARK block submissions are limited to {BLOCK_SUBMITS_PER_MINUTE} per minute"
+                    );
+                    return write_response(&mut send, Err(limit)).await;
+                }
+                let shared = state.clone();
+                let permit = shared.work.clone().acquire_owned().await.map_err(err)?;
+                // Verify orphaned transfers outside `state.gate` after importing.
+                let response = tokio::task::spawn_blocking(move || {
+                    let (_permit, body) = (permit, body);
+                    let block: Block = serde_json::from_slice(&body.bytes).map_err(err)?;
+                    let (reply, orphaned) = {
+                        let _gate = shared.gate.lock().map_err(|_| "STARK state lock poisoned")?;
+                        let (_, orphaned) = import_block_locked(&shared, &block)?;
+                        (serde_json::to_vec(&head(&shared)?).map_err(err)?, orphaned)
+                    };
+                    super::stark_node::resurrect_transfers(&shared, orphaned);
+                    Ok(reply)
                 })
                 .await
                 .map_err(err)?;
@@ -968,7 +1011,12 @@ fn handle_request(state: &NodeState, tag: u8, body: &[u8]) -> Result<Vec<u8>, St
 
 /// Caller holds the shared mutation gate. A validated side branch is persisted
 /// even when it has not yet accumulated more work than the current tip.
-fn import_block_locked(state: &NodeState, block: &Block) -> Result<bool, String> {
+/// Returns `(fresh, orphaned_transfers)` so the caller can re-admit orphaned
+/// transfers after releasing the gate.
+fn import_block_locked(
+    state: &NodeState,
+    block: &Block,
+) -> Result<(bool, Vec<Transaction>), String> {
     use crate::state::chain::ChainError;
     let (_, previous) = tip_id(state)?;
     let fresh = match apply_block(&state.storage, state.profile.chain_id, block) {
@@ -976,15 +1024,18 @@ fn import_block_locked(state: &NodeState, block: &Block) -> Result<bool, String>
         Err(ChainError::BlockAlreadyKnown(_)) => false,
         Err(error) => return Err(err(error)),
     };
+    let mut orphaned = Vec::new();
     if tip_id(state)?.1 != previous {
-        let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
+        let new_tip = tip(state)?;
+        let ledger = stark::branch(&state.storage, state.profile, &new_tip)?;
         state
             .mempool
             .lock()
             .map_err(|_| "STARK mempool lock poisoned")?
             .revalidate(&ledger);
+        orphaned = super::stark_node::collect_orphaned_transfers(state, &previous, &new_tip);
     }
-    Ok(fresh)
+    Ok((fresh, orphaned))
 }
 
 fn client_work() -> Arc<Semaphore> {
@@ -1287,7 +1338,19 @@ impl Client {
                     })
                     .await
                     .map_err(err)??;
-                    if with_state(state, move |state| import_block_locked(state, &block)).await? {
+                    let (fresh, orphaned) =
+                        with_state(state, move |state| import_block_locked(state, &block)).await?;
+                    if !orphaned.is_empty() {
+                        let shared = state.clone();
+                        let permit = client_work().acquire_owned().await.map_err(err)?;
+                        tokio::task::spawn_blocking(move || {
+                            let _permit = permit;
+                            super::stark_node::resurrect_transfers(&shared, orphaned);
+                        })
+                        .await
+                        .map_err(err)?;
+                    }
+                    if fresh {
                         fresh_blocks += 1;
                         // The peer backs what it says of its tip with blocks
                         // (`stark_peers::CLAIM_GRACE`).
@@ -2141,6 +2204,11 @@ mod tests {
         let limited = client.submit_address(&record).await.unwrap_err();
         assert!(limited.contains("per minute"), "{limited}");
         assert!(client.get_address(&short.digest).await.unwrap().is_some());
+        let mut ex = Exchange::default();
+        for _ in 0..BLOCK_SUBMITS_PER_MINUTE {
+            assert!(ex.block_submit_allowed());
+        }
+        assert!(!ex.block_submit_allowed());
         client.close().await;
         server.close().await;
     }
@@ -2181,7 +2249,8 @@ mod tests {
         let shared = genesis.clone();
         assert!(with_state(&remote, move |state| import_block_locked(state, &shared))
             .await
-            .unwrap());
+            .unwrap()
+            .0);
         let second = mine_on(&local, genesis.clone(), vec![], 1_700_000_120).await;
         let third = mine_on(&local, second.clone(), vec![], 1_700_000_240).await;
         let checkpoint = SignedCheckpoint::sign_hybrid(&key, CHAIN, 2, &second.header.hash);
@@ -2210,9 +2279,11 @@ mod tests {
 
         // What `SUBMIT_BLOCK` runs for a block a peer pushes.
         let pushed = theirs.clone();
-        let refused = with_state(&local, move |state| import_block_locked(state, &pushed))
-            .await
-            .unwrap_err();
+        let refused = with_state(&local, move |state| {
+            import_block_locked(state, &pushed).map(|(fresh, _)| fresh)
+        })
+        .await
+        .unwrap_err();
         assert!(refused.contains("checkpoint"), "{refused}");
         assert!(!local.storage.block_exists(&theirs.header.hash).unwrap());
         client.close().await;

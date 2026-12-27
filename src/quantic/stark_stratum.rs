@@ -330,8 +330,12 @@ impl Backend for StarkBackend {
 
     fn found(&self, block: Block, reward_atoms: u64, network_difficulty: u128) -> bool {
         let imported = self.permit().and_then(|_permit| {
-            let _gate = self.state.gate.lock().map_err(|_| "node gate poisoned")?;
-            super::stark_node::import_mined_locked(&self.state, &block)
+            let (canonical, orphaned) = {
+                let _gate = self.state.gate.lock().map_err(|_| "node gate poisoned")?;
+                super::stark_node::import_mined_with_orphans_locked(&self.state, &block)?
+            };
+            super::stark_node::resurrect_transfers(&self.state, orphaned);
+            Ok(canonical)
         });
         match imported {
             Ok(canonical) => {
