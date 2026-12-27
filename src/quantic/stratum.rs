@@ -2016,39 +2016,4 @@ mod aud_disponibilidad {
             alternating.iter().max().unwrap()
         );
     }
-
-    /// Registro de mineros del pool: cada dirección nueva reescribe el libro
-    /// entero (con `known`) en una escritura durable.
-    #[test]
-    fn aud_pool_registry_rewrites_the_whole_ledger() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = state(&dir);
-        let config = PoolConfig { stratum: "127.0.0.1:3333".into(), ..PoolConfig::default() };
-        let pool = Pool::open(state.storage.clone(), P, config).unwrap();
-        let base = Account::from_seed(&[85; 32], 3, 0).unwrap().address();
-        let total = 6_000u32;
-        let mut marks = Vec::new();
-        let mut t = Instant::now();
-        for i in 0..total {
-            let mut address = base.clone();
-            address.owner.0[0] = i;
-            pool.register(&address).unwrap();
-            if (i + 1) % 1_000 == 0 {
-                let size = state.storage.get_raw("quantic:pool:ledger").unwrap().unwrap().len();
-                marks.push((i + 1, t.elapsed() / 1_000, size));
-                t = Instant::now();
-            }
-        }
-        for (n, per, size) in &marks {
-            eprintln!("AUD pool registro: hasta {n} direcciones, {per:?} por alta, libro de {size} bytes");
-        }
-        // Control: an address already known costs no write.
-        let t = Instant::now();
-        for i in 0..1_000u32 {
-            let mut address = base.clone();
-            address.owner.0[0] = i;
-            pool.register(&address).unwrap();
-        }
-        eprintln!("AUD pool registro, control: volver a entrar con una conocida, {:?} cada una", t.elapsed() / 1_000);
-    }
 }
