@@ -9,6 +9,7 @@
 //! (`zkapriv/native/src/stark.rs`) con HTTPS en vez de P2P.
 #![forbid(unsafe_code)]
 
+use std::collections::VecDeque;
 use bip39::{Language, Mnemonic};
 use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
@@ -16,7 +17,7 @@ use zeroize::Zeroizing;
 use zoka_light::{checkpoint::SignedCheckpoint, directory::AddressRecord};
 use zoka_pq_pool::{
     integrated::{tag_memo, zoka_id_input, IntegratedAddress},
-    light::{LightWallet, Movement},
+    light::{LightWallet, Movement, Plan},
     scan::ScanPage2,
     transaction::Transaction,
     wallet::{Account, Address, ShortAddress},
@@ -223,6 +224,7 @@ pub struct WebWallet {
     accounts: Vec<Account>,
     wallet: LightWallet,
     last: Option<Transaction>,
+    queued: VecDeque<Plan>,
 }
 
 fn movement(m: &Movement, tip: u32) -> Value {
@@ -288,6 +290,7 @@ impl WebWallet {
             accounts,
             wallet,
             last: None,
+            queued: VecDeque::new(),
         })
     }
 
@@ -446,6 +449,10 @@ impl WebWallet {
             "immature_atoms": balance.immature_atoms,
             "reserved_atoms": balance.reserved_atoms,
             "max_sendable_atoms": balance.max_sendable_atoms,
+            "max_sendable_all_atoms": balance.max_sendable_all_atoms,
+            "max_sendable_all_txs": balance.max_sendable_all_txs,
+            "max_sendable_all_fee_atoms": balance.max_sendable_all_fee_atoms,
+            "spendable_notes": balance.spendable_notes,
             "notes": balance.notes,
             "verified": balance.verified,
             "pending": self.wallet.pending().map(|p| json!({
@@ -458,10 +465,40 @@ impl WebWallet {
     }
 
     /// La comisión de un pago de `amount_atoms`, o por qué no alcanza.
+    /// Divide automáticamente en varias transacciones de hasta 8 notas cuando
+    /// el monto excede una sola.
     pub fn quote(&self, amount_atoms: u64) -> String {
-        match self.wallet.quote(amount_atoms) {
-            Ok((fee, inputs)) => json!({"enough": true, "fee_atoms": fee, "inputs": inputs}),
-            Err(reason) => json!({"enough": false, "reason": reason.to_string()}),
+        let balance = self.wallet.balance();
+        match self.wallet.quote_multi(amount_atoms) {
+            Ok(quote) => {
+                let mut reply = json!({
+                    "enough": true,
+                    "fee_atoms": quote.fee_atoms,
+                    "inputs": quote.inputs,
+                    "transactions": quote.transactions,
+                    "tx_fees_atoms": quote.tx_fees_atoms,
+                    "per_tx_limit_atoms": balance.max_sendable_atoms,
+                    "max_sendable_all_atoms": balance.max_sendable_all_atoms,
+                    "max_sendable_all_txs": balance.max_sendable_all_txs,
+                    "spendable_notes": balance.spendable_notes,
+                });
+                if quote.transactions > 1 {
+                    reply["note"] = format!(
+                        "splits automatically into {} transactions (up to 8 notes each)",
+                        quote.transactions
+                    )
+                    .into();
+                }
+                reply
+            }
+            Err(reason) => json!({
+                "enough": false,
+                "reason": reason.to_string(),
+                "per_tx_limit_atoms": balance.max_sendable_atoms,
+                "max_sendable_all_atoms": balance.max_sendable_all_atoms,
+                "max_sendable_all_txs": balance.max_sendable_all_txs,
+                "spendable_notes": balance.spendable_notes,
+            }),
         }
         .to_string()
     }
@@ -471,6 +508,7 @@ impl WebWallet {
     /// expiry}`; los bytes para `POST /transactions`, con
     /// [`WebWallet::last_transaction`]. Si la red lo rechaza: [`WebWallet::release`].
     pub fn prove(&mut self, to: &str, amount_atoms: u64, memo: &str) -> Result<String, JsError> {
+        self.queued.clear();
         let to = Address::decode(to.trim(), self.network)
             .map_err(|_| JsError::new("that is not a full address of this network"))?;
         let plan = self
@@ -483,6 +521,80 @@ impl WebWallet {
         let txid = hex::encode(tx.txid());
         self.last = Some(tx);
         Ok(json!({"txid": txid, "amount_atoms": amount, "fee_atoms": fee, "expiry": expiry}).to_string())
+    }
+
+    /// Planifica un pago que puede dividirse en varias transacciones disjuntas
+    /// de hasta 8 notas cada una. Luego cada paso se prueba con
+    /// [`WebWallet::prove_next`] para mostrar avance y guardar el estado tras
+    /// cada envío aceptado.
+    #[wasm_bindgen(js_name = planMulti)]
+    pub fn plan_multi(
+        &mut self,
+        to: &str,
+        amount_atoms: u64,
+        memo: &str,
+    ) -> Result<String, JsError> {
+        let to = Address::decode(to.trim(), self.network)
+            .map_err(|_| JsError::new("that is not a full address of this network"))?;
+        let plans = self
+            .wallet
+            .plan_multi_for(&self.accounts, to, amount_atoms, memo.as_bytes())
+            .map_err(js)?;
+        let total_fee: u64 = plans.iter().map(|p| p.fee).sum();
+        let steps: Vec<Value> = plans
+            .iter()
+            .map(|p| {
+                json!({
+                    "amount_atoms": p.amount(),
+                    "fee_atoms": p.fee,
+                    "inputs": p.inputs.len(),
+                })
+            })
+            .collect();
+        let count = plans.len();
+        self.queued = plans.into();
+        Ok(json!({
+            "transactions": count,
+            "amount_atoms": amount_atoms,
+            "total_fee_atoms": total_fee,
+            "steps": steps,
+        })
+        .to_string())
+    }
+
+    /// Prueba y reserva el próximo paso planificado por [`WebWallet::plan_multi`].
+    #[wasm_bindgen(js_name = proveNext)]
+    pub fn prove_next(&mut self) -> Result<String, JsError> {
+        let plan = self
+            .queued
+            .pop_front()
+            .ok_or_else(|| JsError::new("no queued payment step"))?;
+        let (amount, fee, expiry) = (plan.amount(), plan.fee, plan.expiry);
+        let tx = plan.prove_for(&self.accounts).map_err(|e| {
+            self.queued.clear();
+            js(e)
+        })?;
+        self.wallet.reserve(&tx).map_err(|e| {
+            self.queued.clear();
+            js(e)
+        })?;
+        let txid = hex::encode(tx.txid());
+        let remaining = self.queued.len();
+        self.last = Some(tx);
+        Ok(json!({
+            "txid": txid,
+            "amount_atoms": amount,
+            "fee_atoms": fee,
+            "expiry": expiry,
+            "remaining": remaining,
+        })
+        .to_string())
+    }
+
+    /// Descarta pasos pendientes que aún no se probaron (por ejemplo, si falló un paso).
+    #[wasm_bindgen(js_name = clearQueue)]
+    pub fn clear_queue(&mut self) {
+        self.queued.clear();
     }
 
     /// Los bytes del último pago probado, para `POST /transactions`.
@@ -499,6 +611,7 @@ impl WebWallet {
     pub fn release(&mut self) {
         self.wallet.release();
         self.last = None;
+        self.queued.clear();
     }
 
     /// El estado leído, para guardarlo (cifrado) y seguir desde ahí.
