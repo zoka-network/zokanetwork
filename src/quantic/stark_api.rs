@@ -958,7 +958,7 @@ async fn public_status(
             .latest_checkpoint()
             .map_err(ApiError::internal)?
             .map(|cp| serde_json::json!({"height":cp.height,"block_hash":cp.block_hash}));
-        let peers = state.peers.status();
+        let peers = state.peers.status(u64::from(ledger.height));
         let addresses = stark_directory::count(&state.storage).map_err(directory_error)?;
         json_response(StatusCode::OK, &serde_json::json!({
             "chain_id":state.profile.chain_id,"ticker":state.profile.ticker(),
@@ -1024,7 +1024,7 @@ async fn status(
         let height = u64::from(ledger.height);
         // How far the network is, as its peers tell: an exchange's wallet
         // trusts its balance only while its node is in step.
-        let peers = state.peers.status();
+        let peers = state.peers.status(height);
         let network_height = peers["best_height"].as_u64().unwrap_or(0).max(height);
         json_response(StatusCode::OK, &serde_json::json!({
             "chain_id":state.profile.chain_id,"ticker":state.profile.ticker(),"pool_version":2,
@@ -2025,7 +2025,7 @@ async fn supply_max() -> Response {
 pub fn record_network_sample(state: &NodeState) -> Result<(), String> {
     let tip = state.tip()?;
     let next = child_target(state, &tip).map_err(|e| e.message)?;
-    let peers = state.peers.status();
+    let peers = state.peers.status(tip.block_height);
     let mempool = state.mempool.lock().map_err(|_| "mempool poisoned")?.len();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

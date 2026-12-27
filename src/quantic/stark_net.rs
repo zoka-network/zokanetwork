@@ -1289,6 +1289,9 @@ impl Client {
                     .map_err(err)??;
                     if with_state(state, move |state| import_block_locked(state, &block)).await? {
                         fresh_blocks += 1;
+                        // The peer backs what it says of its tip with blocks
+                        // (`stark_peers::CLAIM_GRACE`).
+                        state.peers.book().delivered(self.connection.remote_id());
                     }
                 }
                 Ok::<_, String>(fresh_blocks)
@@ -2215,6 +2218,48 @@ mod tests {
         client.close().await;
         server.close().await;
     }
+
+    /// What a peer says of its tip counts while it backs it with blocks
+    /// (`stark_peers::CLAIM_GRACE`, bug bounty 26/12/2026): a pull that
+    /// imports a new block renews the peer's word; one that imports nothing,
+    /// as from the peer below our checkpoint above, does not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pulled_block_backs_what_the_peer_says_of_its_tip() {
+        let (local, _local_dir) = state();
+        let (remote, _remote_dir) = state();
+        let genesis = mine_on(&remote, Profile::REGTEST.genesis_parent(), vec![], 1_700_000_000).await;
+        let second = mine_on(&remote, genesis, vec![], 1_700_000_120).await;
+        mine_on(&remote, second, vec![], 1_700_000_240).await;
+        let server = serve(
+            remote.clone(),
+            ServerIdentity::from_seed(&[82; 32]).unwrap(),
+            presets::Minimal,
+        )
+        .await
+        .unwrap();
+        let mut client = Client::connect(&localhost(&server), presets::Minimal)
+            .await
+            .unwrap();
+        let peer = client.connection.remote_id();
+        let backed = || local.peers.book().backed_until(peer);
+        local.peers.book().connected(peer);
+        let start = backed().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(client.pull_limited(&local, 1).await.unwrap(), 1);
+        let first = backed().unwrap();
+        assert!(first > start, "a new block renews the peer's word");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(client.pull(&local).await.unwrap(), 2);
+        let caught_up = backed().unwrap();
+        assert!(caught_up > first);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(client.pull(&local).await.unwrap(), 0);
+        assert_eq!(backed(), Some(caught_up), "nothing new renews nothing");
+        local.peers.book().disconnected(peer);
+        assert_eq!(backed(), None);
+        client.close().await;
+        server.close().await;
+    }
 }
 
 /// Pruebas de la auditoría de disponibilidad (26/12/2026). Solo locales.
@@ -2403,7 +2448,7 @@ mod aud_disponibilidad {
             "ZQ07b {} sesiones de UN endpoint y {refused} rechazadas en {:?}; estado: {}",
             held.len(),
             start.elapsed(),
-            state.peers.status()
+            state.peers.status(0)
         );
         assert_eq!(held.len(), MAX_SESSIONS_PER_ENDPOINT);
         let start = Instant::now();
