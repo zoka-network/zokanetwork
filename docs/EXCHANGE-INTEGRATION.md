@@ -120,7 +120,9 @@ they can forget a memo or destination tag.
 3. Credit each deposit **once**, keyed by its `deposit_id`, when it has the
    confirmations your policy requires (see section 6). `tag` tells you whose it
    is; `null` means a payment to your plain address without a tag: handle it
-   manually.
+   manually. A payment of the wallet to one of its own integrated addresses
+   is a deposit like any other, with its tag, on both servers below; only its
+   change is not.
 
 **Watch-only deposits (5.1.5 on).** The deposit side does not need the
 spending key. Start a second server with the wallet's **incoming view key**
@@ -141,7 +143,15 @@ It gives the same deposit addresses and the same deposits, with the same
 not see spends). It refuses `transfer`, `consolidate`, `get_balance`,
 `estimate_fee` and the withdrawal methods with `-32007`. It reads the chain
 from the start when it starts and keeps nothing on disk. Whoever holds the key
-sees every payment the wallet receives, but cannot spend.
+sees every payment the wallet receives, but cannot spend. The key is one
+address's: `show-view-key` gives the main address's, and `--index N` another
+address's (each address of a wallet has its own).
+
+Each block the watch-only server reads must name the last one as its parent,
+and a deposit is `finalized` only under a checkpoint whose block is the one it
+read at that height: if the node moved to another branch, the server reads
+again from the last checkpoint it confirmed, and a deposit of the branch the
+node left is gone, never final.
 
 A deposit address looks like `zqtesti2…` on the testnet, about 70
 characters. On the mainnet every public address has one form, `ZQ…`, always
@@ -196,8 +206,10 @@ be unable to pay one large withdrawal: `get_balance` shows it when
 (5.1.5 on): it pays the wallet to itself with up to 8 of its smallest notes
 (`max_inputs`, 2 to 8) and leaves one note worth their total less the fee.
 Each call merges other notes, so call it again until it answers
-`merged: false`. A merge is not a deposit and never shows in `get_deposits`;
-its new note is spendable once it is mined.
+`merged: false`. Notes worth no more than the fee of their input (100 atoms)
+are left where they are: dust sent to your address cannot block a merge. A
+merge is not a deposit and never shows in `get_deposits`; its new note is
+spendable once it is mined.
 
 ## 6. Confirmations and finality
 
@@ -359,9 +371,18 @@ resolves through your node.
   either to the internet.
 - Keep only the float you need in the hot wallet. Move the rest to a wallet
   whose recovery phrase stays offline.
-- The recovery phrase restores the wallet; the files next to it
-  (`<name>.json.light`, `<name>.json.rpc-withdrawals`) are a cache and the
-  withdrawal record. Back up the wallet folder, and the phrase offline.
+- The recovery phrase restores the wallet; the files next to it are not a
+  cache: `<name>.json.light` holds the notes of the withdrawals not mined yet,
+  and `<name>.json.rpc-withdrawals` the withdrawal record. Both are synced to
+  disk before they replace the last copy. If the state cannot be read
+  (damaged, cut short), the wallet and its server stop with an error instead
+  of starting over and freeing those notes: put back a copy from your backup
+  or, once no withdrawal is pending, move the file away and the wallet reads
+  the chain again. Back up the wallet folder, and the phrase offline.
+- A wallet with more than one address (`new-address`) is restored with
+  `restore --addresses N`, N being its number of addresses: a restore reads
+  only the addresses it is told about from the first block, and an address
+  added later is read from then on.
 - Rotate the RPC token by restarting the server with a new one.
 
 ## 11. Testing on the testnet
@@ -385,7 +406,14 @@ resolves through your node.
   `expired` only once a signed checkpoint covers its `expiry_height` (new
   field of `get_withdrawal`); before, a branch change could show a payment
   that was still valid as `expired`, and paying it again paid the order twice.
-  After a branch change the wallet also holds such a payment again.
+  After a branch change the wallet also holds such a payment again. A damaged
+  wallet state stops the wallet instead of being replaced in silence, and
+  state files are synced before they replace the last copy. The wallet never
+  follows a branch that leaves the chain under a checkpoint it confirmed. The
+  watch-only server reads `/scan2` and finalises a deposit only under a
+  checkpoint whose block it read. A payment to the wallet's own integrated
+  address is a deposit on both servers. `consolidate` leaves dust out.
+  In the CLI: `restore --addresses N` and `show-view-key --index N`.
 - **5.4.0**: nothing changes in the wallet server. The node gains
   `--tx-index yes`, so `GET /transactions/{txid}` finds a payment at any
   height (see [Setup](#2-setup)), and `GET /mining` with the difficulty,
