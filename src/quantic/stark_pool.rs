@@ -2359,3 +2359,111 @@ mod tests {
         assert_eq!(pool.live().unwrap().histories.len(), MAX_MINER_HISTORIES);
     }
 }
+
+#[cfg(test)]
+mod aud_disponibilidad {
+    use super::*;
+
+    struct Outcome {
+        credits: BTreeMap<String, i64>,
+        to_honest: u64,
+        to_idle: u64,
+        rewards: u64,
+        shown_credit: i64,
+    }
+
+    /// `blocks` pool blocks, every one found by `honest` (20 shares of a
+    /// tenth of the network each before it), with `idle` other miners
+    /// connected that never send a share. `warm`: `honest` has a share in
+    /// the window before the first template; `late`: from block 4 on a
+    /// second honest miner brings the same work.
+    fn run(idle: usize, warm: bool, late: bool, blocks: u64) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(RocksDbStorage::new(dir.path().join("db")).unwrap());
+        let pool = Pool::open(storage, Profile::REGTEST, PoolConfig::default()).unwrap();
+        let key = |seed: u8| {
+            let address = crate::quantic::stark::protocol::wallet::Account::from_seed(&[seed; 32], 3, 0)
+                .unwrap()
+                .address();
+            pool.register(&address).unwrap()
+        };
+        let honest = key(1);
+        let second = key(2);
+        let idles: Vec<String> = (0..idle as u8).map(|i| key(10 + i)).collect();
+        pool.connection(&honest, "w", true);
+        for key in &idles {
+            pool.connection(key, "w", true);
+        }
+        let network: u128 = 1_000_000;
+        let reward = 12 * ATOMS;
+        let mut now = 1_800_000_000u64;
+        if warm {
+            pool.share_at(&honest, "w", 100_000, network, now);
+        }
+        let mut canonical: BTreeMap<u64, String> = BTreeMap::new();
+        let (mut to_honest, mut to_idle) = (0u64, 0u64);
+        for height in 1..=blocks {
+            if late && height == 4 {
+                pool.connection(&second, "w", true);
+            }
+            let plan = pool.plan(reward, MAX_COINBASE_OUTPUTS, false).unwrap();
+            for (key, amount) in &plan.payments {
+                if key == &honest || key == &second {
+                    to_honest += amount;
+                } else {
+                    to_idle += amount;
+                }
+            }
+            for _ in 0..20 {
+                now += 1;
+                pool.share_at(&honest, "w", 100_000, network, now);
+                if late && height >= 4 {
+                    pool.share_at(&second, "w", 100_000, network, now);
+                }
+            }
+            let root = format!("root{height}");
+            let hash = format!("hash{height}");
+            pool.remember(&root, plan);
+            assert!(pool.found(&root, height, &hash, now, network));
+            canonical.insert(height, hash);
+            let view = canonical.clone();
+            pool.review(&move |h| view.get(&h).cloned(), height);
+        }
+        let shown_credit = pool
+            .miner_at(&honest, blocks, now)
+            .unwrap()
+            .map_or(0, |miner| miner["credit_atoms"].as_i64().unwrap_or(0));
+        Outcome { credits: pool.credits(), to_honest, to_idle, rewards: reward * blocks, shown_credit }
+    }
+
+    fn show(label: &str, outcome: &Outcome) {
+        let debts: i64 = outcome.credits.values().filter(|v| **v < 0).sum();
+        let debtors = outcome.credits.values().filter(|v| **v < 0).count();
+        let owed: i64 = outcome.credits.values().filter(|v| **v > 0).sum();
+        eprintln!(
+            "AUD 22 [{label}]: recompensas {} átomos; a mineros con trabajo {}, a conectados sin trabajo {}; deudas {} en {} cuentas, créditos a favor {} (suma {}); crédito del honesto que muestra /pool/miner: {}",
+            outcome.rewards,
+            outcome.to_honest,
+            outcome.to_idle,
+            debts,
+            debtors,
+            owed,
+            owed + debts,
+            outcome.shown_credit
+        );
+    }
+
+    /// #22: a pool that starts with an empty window pays its first block in
+    /// equal parts to whoever is connected, work or not; that advance stays
+    /// as a debt of the idle ones and as a credit of the honest one that the
+    /// later blocks never pay. Control: the same with a share in the window
+    /// before the first template.
+    #[test]
+    fn aud_22_the_first_advance_of_a_new_pool() {
+        show("frío, 15 conectados sin trabajo, 1 bloque", &run(15, false, false, 1));
+        show("frío, 15 conectados sin trabajo, 10 bloques", &run(15, false, false, 10));
+        show("frío, 15 sin trabajo, llega otro honesto en el bloque 4, 10 bloques", &run(15, false, true, 10));
+        show("control: con un acierto antes de la primera plantilla, 10 bloques", &run(15, true, false, 10));
+        show("control: frío sin nadie más conectado, 10 bloques", &run(0, false, false, 10));
+    }
+}

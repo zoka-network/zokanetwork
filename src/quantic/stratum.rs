@@ -1248,3 +1248,574 @@ mod tests {
         }
     }
 }
+
+/// Pruebas de la auditoría de disponibilidad (26/12/2026). Cada una en su
+/// propio proceso (`--exact`): el `HUB` es uno por proceso.
+
+/// Audit: the difficulty a Stratum job's 8-byte target stands for.
+#[cfg(all(test, feature = "quantic-pq"))]
+pub(crate) fn aud_target_difficulty(job: &Value) -> u64 {
+    let target: [u8; 8] = hex::decode(job["target"].as_str().unwrap_or("")).ok().and_then(|b| b.try_into().ok()).unwrap_or([0xff; 8]);
+    u64::MAX / u64::from_le_bytes(target).max(1)
+}
+
+#[cfg(all(test, feature = "quantic-pq"))]
+mod aud_disponibilidad {
+    use super::*;
+    use crate::quantic::{
+        stark::{
+            protocol::{ledger::REGTEST_COINBASE_OUTPUTS_HEIGHT, wallet::Account},
+            Profile,
+        },
+        stark_api::NodeState,
+        stark_cli::open_db,
+        stark_pool::{Pool, PoolConfig},
+        stark_stratum::StarkBackend,
+    };
+    use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+
+    const P: Profile = Profile::REGTEST;
+    type Lines = tokio::io::Lines<BufReader<OwnedReadHalf>>;
+
+    fn state(dir: &tempfile::TempDir) -> NodeState {
+        let (db, _) = open_db(&dir.path().join("chain"), Some(P)).unwrap();
+        NodeState::new(Arc::new(db)).unwrap()
+    }
+
+    async fn connect(bind: SocketAddr) -> (OwnedWriteHalf, Lines) {
+        let (reader, writer) = TcpStream::connect(bind).await.unwrap().into_split();
+        (writer, BufReader::new(reader).lines())
+    }
+
+    /// The reply to `request`, keeping the latest job notification.
+    async fn call(writer: &mut OwnedWriteHalf, lines: &mut Lines, request: Value, latest: &mut Option<Value>) -> Value {
+        let mut line = request.to_string();
+        line.push('\n');
+        writer.write_all(line.as_bytes()).await.unwrap();
+        loop {
+            let reply = tokio::time::timeout(Duration::from_secs(120), lines.next_line())
+                .await
+                .expect("stratum reply")
+                .unwrap()
+                .expect("connection open");
+            let reply: Value = serde_json::from_str(&reply).unwrap();
+            if reply["method"] == "job" {
+                *latest = Some(reply["params"].clone());
+                continue;
+            }
+            return reply;
+        }
+    }
+
+    fn solve(job: &Value) -> (String, String) {
+        let mut blob = hex::decode(job["blob"].as_str().unwrap()).unwrap();
+        let seed = hex::decode(job["seed_hash"].as_str().unwrap()).unwrap();
+        let target: [u8; 8] = hex::decode(job["target"].as_str().unwrap()).unwrap().try_into().unwrap();
+        let target = u64::from_le_bytes(target);
+        let engine = pow::build_engine(P.pow_algorithm(), &seed).unwrap();
+        let offset = pow::QUANTIC_POW_NONCE_OFFSET;
+        for nonce in 0u32.. {
+            blob[offset..offset + 4].copy_from_slice(&nonce.to_le_bytes());
+            let hash = engine.calculate_hash(&blob).unwrap();
+            if u64::from_le_bytes(hash[24..32].try_into().unwrap()) < target {
+                return (hex::encode(nonce.to_le_bytes()), hex::encode(hash));
+            }
+        }
+        unreachable!()
+    }
+
+    fn rss() -> u64 {
+        let pid = sysinfo::get_current_pid().unwrap();
+        let mut sys = sysinfo::System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[pid]), true);
+        sys.process(pid).unwrap().memory()
+    }
+
+    /// ZQ-09: `next_line` buffers a line without a newline whole; the
+    /// MAX_LINE_BYTES check only runs once a newline arrives.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aud_zq09_line_without_newline_grows_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        let backend = Arc::new(StarkBackend::new(state, None).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = listener.local_addr().unwrap();
+        tokio::spawn(serve_listener(listener, backend));
+        // Control: 9000 bytes WITH a newline close the connection.
+        let (mut writer, mut lines) = connect(bind).await;
+        writer.write_all(&vec![b'a'; 9000]).await.unwrap();
+        writer.write_all(b"\n").await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
+        eprintln!("AUD ZQ09 control, línea de 9000 bytes con salto: {closed:?}");
+        let before = rss();
+        let (mut writer, _lines) = connect(bind).await;
+        let chunk = vec![b'a'; 1 << 20];
+        let t = Instant::now();
+        for _ in 0..256 {
+            writer.write_all(&chunk).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let after = rss();
+        eprintln!(
+            "AUD ZQ09 256 MiB sin salto de línea en {:?}: memoria del proceso {} MiB -> {} MiB (+{} MiB); la conexión sigue abierta: {}",
+            t.elapsed(),
+            before >> 20,
+            after >> 20,
+            after.saturating_sub(before) >> 20,
+            writer.write_all(b"aaaa").await.is_ok()
+        );
+        assert!(after > before + (200 << 20));
+    }
+
+    /// ZQ-09 (slots de pago, Stratum sin --pool): a login with another
+    /// address on the same connection leaves the old one counted at 0, and
+    /// nothing removes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aud_zq09_payout_slots_leak_on_relogin() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        let backend = Arc::new(StarkBackend::new(state, None).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = listener.local_addr().unwrap();
+        tokio::spawn(serve_listener(listener, backend));
+        let addresses: Vec<String> = (0..20u8)
+            .map(|i| Account::from_seed(&[100 + i; 32], 3, 0).unwrap().address().encode().unwrap())
+            .collect();
+        let (mut writer, mut lines) = connect(bind).await;
+        let mut latest = None;
+        let mut accepted = 0;
+        for (i, address) in addresses.iter().take(17).enumerate() {
+            let reply = call(&mut writer, &mut lines, json!({"id": i, "method": "login",
+                "params": {"login": address, "pass": "x"}}), &mut latest).await;
+            if reply["error"].is_null() {
+                accepted += 1;
+            } else {
+                eprintln!("AUD ZQ09 login {i}: {}", reply["error"]["message"]);
+            }
+        }
+        let count = |hub: &Hub| {
+            let miners = hub.miners.lock().unwrap();
+            (miners.len(), miners.values().filter(|c| **c == 0).count())
+        };
+        let hub = HUB.get().unwrap();
+        eprintln!("AUD ZQ09 una conexión, 17 logins: {accepted} aceptados; (entradas, en cero) = {:?}", count(hub));
+        drop(writer);
+        drop(lines);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        eprintln!("AUD ZQ09 tras cerrar la conexión: (entradas, en cero) = {:?}", count(hub));
+        let mut results = Vec::new();
+        let mut keep = Vec::new();
+        for (i, address) in addresses[17..19].iter().enumerate() {
+            let (mut writer, mut lines) = connect(bind).await;
+            let reply = call(&mut writer, &mut lines, json!({"id": 100 + i, "method": "login",
+                "params": {"login": address, "pass": "x"}}), &mut latest).await;
+            results.push(reply["error"]["message"].as_str().unwrap_or("OK").to_string());
+            keep.push((writer, lines));
+        }
+        eprintln!("AUD ZQ09 dos mineros honestos nuevos, después: {results:?}");
+        assert_eq!(results[0], "OK");
+        assert!(results[1].contains("too many payout addresses"));
+    }
+
+    /// ZQ-09 (replay): invalid submissions enter `seen` like good ones, and
+    /// once it passes 100 000 it is cleared whole: a share already credited
+    /// is credited again. The 100 000 entries are put in directly here; over
+    /// the network each costs one submission with a job id the connection
+    /// was sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn aud_zq09_share_credited_twice_after_dedup_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        let solo = Account::from_seed(&[84; 32], 3, 0).unwrap();
+        let alice = Account::from_seed(&[81; 32], 3, 0).unwrap();
+        let mallory = Account::from_seed(&[82; 32], 3, 0).unwrap();
+        let first = StarkBackend::new(state.clone(), None).unwrap();
+        let solo_full = solo.address().encode().unwrap();
+        while state.tip().unwrap().block_height + 1 < u64::from(REGTEST_COINBASE_OUTPUTS_HEIGHT) {
+            let (mut block, _) = first.template(&solo_full).unwrap();
+            let parent = state.tip().unwrap();
+            let target = crate::quantic::compact_target_for_child(&state.storage, P.chain_id, &parent).unwrap();
+            crate::quantic::solve_pow(P.chain_id, &mut block, target).unwrap();
+            crate::state::chain::apply_block(&state.storage, P.chain_id, &block).unwrap();
+        }
+        let config = PoolConfig { stratum: "127.0.0.1:3333".into(), ..PoolConfig::default() };
+        let pool = Pool::open(state.storage.clone(), P, config).unwrap();
+        let backend = Arc::new(StarkBackend::new(state.clone(), None).unwrap().with_pool(Arc::clone(&pool)).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = listener.local_addr().unwrap();
+        tokio::spawn(serve_listener(listener, backend));
+
+        let (mut aw, mut al) = connect(bind).await;
+        let mut alatest = None;
+        let login = call(&mut aw, &mut al, json!({"id":1,"method":"login","params":{"login":alice.address().encode().unwrap(),"pass":"x"}}), &mut alatest).await;
+        assert!(login["error"].is_null(), "{login}");
+        let session = login["result"]["id"].as_str().unwrap().to_string();
+        let job = login["result"]["job"].clone();
+        let (nonce, result) = solve(&job);
+        let submit = json!({"id":2,"method":"submit","params":{"id":session,"job_id":job["job_id"],"nonce":nonce,"result":result}});
+        let ok = call(&mut aw, &mut al, submit.clone(), &mut alatest).await;
+        assert_eq!(ok["result"]["status"], "OK", "{ok}");
+        let key = alice.address().short().unwrap();
+        let tip = state.storage.get_chain_height().unwrap();
+        let before = pool.miner(&key, tip).unwrap().unwrap();
+        let dup = call(&mut aw, &mut al, submit.clone(), &mut alatest).await;
+        eprintln!("AUD ZQ09 la misma share otra vez: {}", dup["error"]["message"]);
+
+        // Mallory, no work at all: a wrong result is refused, but its nonce
+        // entered `seen` (the same nonce again is a "duplicate").
+        let (mut mw, mut ml) = connect(bind).await;
+        let mut mlatest = None;
+        let login = call(&mut mw, &mut ml, json!({"id":1,"method":"login","params":{"login":mallory.address().encode().unwrap(),"pass":"x"}}), &mut mlatest).await;
+        let msession = login["result"]["id"].as_str().unwrap().to_string();
+        let mjob = login["result"]["job"].clone();
+        let junk = |n: u32| json!({"id":3,"method":"submit","params":{"id":msession,"job_id":mjob["job_id"],"nonce":hex::encode(n.to_le_bytes()),"result":"00".repeat(32)}});
+        let r1 = call(&mut mw, &mut ml, junk(7), &mut mlatest).await;
+        let r2 = call(&mut mw, &mut ml, junk(7), &mut mlatest).await;
+        eprintln!("AUD ZQ09 basura de Mallory: {} / la misma otra vez: {}", r1["error"]["message"], r2["error"]["message"]);
+        let hub = HUB.get().unwrap();
+        {
+            let mut seen = hub.seen.lock().unwrap();
+            let mut i = 0u64;
+            while seen.len() < 100_000 {
+                seen.insert((format!("aud-{i}"), i));
+                i += 1;
+            }
+        }
+        let r3 = call(&mut mw, &mut ml, junk(8), &mut mlatest).await;
+        eprintln!("AUD ZQ09 una basura más: {}; entradas en seen ahora: {}", r3["error"]["message"], hub.seen.lock().unwrap().len());
+        let replay = call(&mut aw, &mut al, submit, &mut alatest).await;
+        let after = pool.miner(&key, tip).unwrap().unwrap();
+        eprintln!("AUD ZQ09 la share vieja de Alice de nuevo: {}", replay);
+        eprintln!("AUD ZQ09 Alice antes: {}", before["workers"]);
+        eprintln!("AUD ZQ09 Alice después: {}", after["workers"]);
+        eprintln!(
+            "AUD ZQ09 peso de Alice en la ventana: antes {} / después del reenvío {}",
+            before["window_difficulty"], after["window_difficulty"]
+        );
+        assert_eq!(replay["result"]["status"], "OK");
+    }
+
+    /// Share accounting: an accepted share weighs the difficulty its job was
+    /// sent with; the same nonce and result on another connection (another
+    /// extranonce) or with a job never sent to it earn nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_share_accounting_controls() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        mined_to_pool_start(&state);
+        let alice = Account::from_seed(&[91; 32], 3, 0).unwrap();
+        let mallory = Account::from_seed(&[92; 32], 3, 0).unwrap();
+        let config = PoolConfig { stratum: "127.0.0.1:3333".into(), ..PoolConfig::default() };
+        let pool = Pool::open(state.storage.clone(), P, config).unwrap();
+        let backend = Arc::new(StarkBackend::new(state.clone(), None).unwrap().with_pool(Arc::clone(&pool)).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = listener.local_addr().unwrap();
+        tokio::spawn(serve_listener(listener, backend));
+        let (mut aw, mut al) = connect(bind).await;
+        let mut alatest = None;
+        let login = call(&mut aw, &mut al, json!({"id":1,"method":"login","params":{"login":alice.address().encode().unwrap(),"pass":"x"}}), &mut alatest).await;
+        let asession = login["result"]["id"].as_str().unwrap().to_string();
+        let ajob = login["result"]["job"].clone();
+        let (mut mw, mut ml) = connect(bind).await;
+        let mut mlatest = None;
+        let login = call(&mut mw, &mut ml, json!({"id":1,"method":"login","params":{"login":mallory.address().encode().unwrap(),"pass":"x"}}), &mut mlatest).await;
+        let msession = login["result"]["id"].as_str().unwrap().to_string();
+        let mjob = login["result"]["job"].clone();
+        let (nonce, result) = solve(&ajob);
+        let tip = || state.storage.get_chain_height().unwrap();
+        let weight = |key: &str| {
+            pool.miner(key, tip()).unwrap().map(|m| m["window_difficulty"].clone()).unwrap_or(Value::Null)
+        };
+        let akey = alice.address().short().unwrap();
+        let mkey = mallory.address().short().unwrap();
+        // Mallory first, with Alice's work: on its own job, and on Alice's.
+        let own = call(&mut mw, &mut ml, json!({"id":2,"method":"submit","params":{"id":msession,"job_id":mjob["job_id"],"nonce":nonce,"result":result}}), &mut mlatest).await;
+        let theirs = call(&mut mw, &mut ml, json!({"id":3,"method":"submit","params":{"id":msession,"job_id":ajob["job_id"],"nonce":nonce,"result":result}}), &mut mlatest).await;
+        let low = call(&mut mw, &mut ml, json!({"id":4,"method":"submit","params":{"id":msession,"job_id":mjob["job_id"],"nonce":"ffffffff","result":""}}), &mut mlatest).await;
+        eprintln!(
+            "AUD aciertos: el trabajo de Alice en la conexión de Mallory: con su trabajo -> {} ; con el de Alice -> {} ; un nonce cualquiera sin resultado -> {}",
+            own["error"]["message"], theirs["error"]["message"], low["error"]["message"]
+        );
+        let ok = call(&mut aw, &mut al, json!({"id":2,"method":"submit","params":{"id":asession,"job_id":ajob["job_id"],"nonce":nonce,"result":result}}), &mut alatest).await;
+        eprintln!(
+            "AUD aciertos: Alice con su trabajo -> {}; dificultad del trabajo {}; peso en la ventana: Alice {} , Mallory {}",
+            ok["result"]["status"],
+            crate::quantic::stratum::aud_target_difficulty(&ajob),
+            weight(&akey),
+            weight(&mkey)
+        );
+    }
+
+    /// Drains what the server sent for `secs` seconds, keeping the latest job.
+    async fn drain(lines: &mut Lines, secs: u64, latest: &mut Option<Value>) {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            match tokio::time::timeout(left, lines.next_line()).await {
+                Ok(Ok(Some(line))) => {
+                    let notice: Value = serde_json::from_str(&line).unwrap();
+                    if notice["method"] == "job" {
+                        *latest = Some(notice["params"].clone());
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn mined_to_pool_start(state: &NodeState) {
+        let solo = Account::from_seed(&[84; 32], 3, 0).unwrap();
+        let first = StarkBackend::new(state.clone(), None).unwrap();
+        let solo_full = solo.address().encode().unwrap();
+        while state.tip().unwrap().block_height + 1 < u64::from(REGTEST_COINBASE_OUTPUTS_HEIGHT) {
+            let (mut block, _) = first.template(&solo_full).unwrap();
+            let parent = state.tip().unwrap();
+            let target = crate::quantic::compact_target_for_child(&state.storage, P.chain_id, &parent).unwrap();
+            crate::quantic::solve_pow(P.chain_id, &mut block, target).unwrap();
+            crate::state::chain::apply_block(&state.storage, P.chain_id, &block).unwrap();
+        }
+    }
+
+    /// Who a block's coinbase pays among `accounts`, in atoms (index -> value).
+    fn paid(block: &Block, accounts: &[&Account]) -> (usize, Vec<u64>) {
+        let cb = crate::quantic::stark::decode(block).unwrap().remove(0);
+        let mut values = vec![0u64; accounts.len()];
+        for (i, commitment) in cb.statement.commitments.iter().enumerate() {
+            for (k, account) in accounts.iter().enumerate() {
+                if let Ok((note, _)) = account.receive(*commitment, &cb.envelopes[i]) {
+                    values[k] += note.value;
+                }
+            }
+        }
+        (cb.statement.commitments.len(), values)
+    }
+
+    /// ZQ-09B: in a pool, rotating logins on one connection counts one miner
+    /// (control), but miners connected without work share the first block
+    /// while the window is empty; once it has shares, they get nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_zq09b_login_rotation_and_the_first_split() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        mined_to_pool_start(&state);
+        let config = PoolConfig { stratum: "127.0.0.1:3333".into(), ..PoolConfig::default() };
+        let pool = Pool::open(state.storage.clone(), P, config).unwrap();
+        let backend = Arc::new(StarkBackend::new(state.clone(), None).unwrap().with_pool(Arc::clone(&pool)).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = listener.local_addr().unwrap();
+        tokio::spawn(serve_listener(listener, backend));
+        let tip = || state.storage.get_chain_height().unwrap();
+        let rotating: Vec<Account> = (0..20u8).map(|i| Account::from_seed(&[150 + i; 32], 3, 0).unwrap()).collect();
+        let sybils: Vec<Account> = (0..14u8).map(|i| Account::from_seed(&[190 + i; 32], 3, 0).unwrap()).collect();
+        let honest = Account::from_seed(&[230; 32], 3, 0).unwrap();
+        let (mut rw, mut rl) = connect(bind).await;
+        let mut rlatest = None;
+        for (i, account) in rotating.iter().enumerate() {
+            let reply = call(&mut rw, &mut rl, json!({"id": i, "method": "login",
+                "params": {"login": account.address().encode().unwrap(), "pass": "x"}}), &mut rlatest).await;
+            assert!(reply["error"].is_null(), "{reply}");
+        }
+        let stats = pool.stats(tip(), 256, 2.0).unwrap();
+        eprintln!("AUD ZQ09B una conexión, 20 logins rotando: miners={} workers={}", stats["miners"], stats["workers"]);
+        let mut keep = Vec::new();
+        for (i, account) in sybils.iter().enumerate() {
+            let (mut w, mut l) = connect(bind).await;
+            let mut latest = None;
+            let reply = call(&mut w, &mut l, json!({"id": i, "method": "login",
+                "params": {"login": account.address().encode().unwrap(), "pass": "x"}}), &mut latest).await;
+            assert!(reply["error"].is_null(), "{reply}");
+            keep.push((w, l));
+        }
+        let (mut hw, mut hl) = connect(bind).await;
+        let mut hlatest = None;
+        let login = call(&mut hw, &mut hl, json!({"id": 1, "method": "login",
+            "params": {"login": honest.address().encode().unwrap(), "pass": "x"}}), &mut hlatest).await;
+        let session = login["result"]["id"].as_str().unwrap().to_string();
+        hlatest = Some(login["result"]["job"].clone());
+        let stats = pool.stats(tip(), 256, 2.0).unwrap();
+        eprintln!("AUD ZQ09B + 14 conexiones sin trabajo y 1 honesta: miners={} workers={}", stats["miners"], stats["workers"]);
+        // A template rebuilt with everyone connected (TEMPLATE_REFRESH).
+        drain(&mut hl, TEMPLATE_REFRESH.as_secs() + 5, &mut hlatest).await;
+        let mut everyone: Vec<&Account> = vec![&honest];
+        everyone.extend(rotating.iter());
+        everyone.extend(sybils.iter());
+        for round in 0..2 {
+            let job = hlatest.clone().unwrap();
+            let height = tip() + 1;
+            let (nonce, result) = solve(&job);
+            let ok = call(&mut hw, &mut hl, json!({"id": 10 + round, "method": "submit",
+                "params": {"id": session, "job_id": job["job_id"], "nonce": nonce, "result": result}}), &mut hlatest).await;
+            assert_eq!(ok["result"]["status"], "OK", "{ok}");
+            assert_eq!(tip(), height);
+            let block = state.storage.get_canonical_block_by_height(height).unwrap().unwrap();
+            let (outputs, values) = paid(&block, &everyone);
+            let others: u64 = values[1..].iter().sum();
+            let paid_rotating = values[1..21].iter().filter(|v| **v > 0).count();
+            let paid_sybils = values[21..].iter().filter(|v| **v > 0).count();
+            eprintln!(
+                "AUD ZQ09B bloque {height} (lo encontró el honesto): {outputs} salidas; honesto {} átomos; sin trabajo {} átomos (direcciones rotadas pagadas: {paid_rotating}, sybils pagados: {paid_sybils})",
+                values[0], others
+            );
+            // The next job, on the new tip.
+            drain(&mut hl, 3, &mut hlatest).await;
+        }
+        let credits = pool.credits();
+        let negative: i64 = credits.values().filter(|v| **v < 0).sum();
+        let positive: i64 = credits.values().filter(|v| **v > 0).sum();
+        eprintln!("AUD ZQ09B cuenta del pool: créditos positivos {positive}, deudas {negative} (suman {})", positive + negative);
+        drop(keep);
+    }
+
+    /// ZQ-09D: the pool's Stratum has 1 024 connections, 16 per IP, and no
+    /// timeout before (or after) login: 64 addresses holding idle sockets
+    /// take them all. Control: the 17th from one IP is refused.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn aud_zq09d_idle_connections_fill_the_pool_stratum() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        let config = PoolConfig { stratum: "127.0.0.1:3333".into(), ..PoolConfig::default() };
+        let pool = Pool::open(state.storage.clone(), P, config).unwrap();
+        let backend = Arc::new(StarkBackend::new(state.clone(), None).unwrap().with_pool(Arc::clone(&pool)).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bind = listener.local_addr().unwrap();
+        tokio::spawn(serve_listener(listener, backend));
+        async fn from(ip: [u8; 4], bind: SocketAddr) -> TcpStream {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(SocketAddr::from((ip, 0))).unwrap();
+            socket.connect(bind).await.unwrap()
+        }
+        async fn closed(stream: &mut TcpStream, secs: u64) -> bool {
+            let mut byte = [0u8; 1];
+            match tokio::time::timeout(Duration::from_secs(secs), stream.read(&mut byte)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => true,
+                Ok(Ok(_)) => false,
+                Err(_) => false,
+            }
+        }
+        let mut held = Vec::new();
+        for _ in 0..POOL_MAX_PER_IP {
+            held.push(from([127, 0, 0, 1], bind).await);
+        }
+        let mut extra = from([127, 0, 0, 1], bind).await;
+        eprintln!("AUD ZQ09D control: conexión 17 desde la misma IP cerrada = {}", closed(&mut extra, 2).await);
+        let t = Instant::now();
+        for k in 2..=64u8 {
+            for _ in 0..POOL_MAX_PER_IP {
+                held.push(from([127, 0, 0, k], bind).await);
+            }
+        }
+        eprintln!("AUD ZQ09D {} conexiones ociosas desde 64 direcciones en {:?}, sin mandar un byte", held.len(), t.elapsed());
+        let mut honest = from([127, 0, 0, 200], bind).await;
+        eprintln!("AUD ZQ09D minero honesto desde otra IP cerrado = {}", closed(&mut honest, 2).await);
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let first_open = !closed(&mut held[0], 1).await;
+        let last = held.len() - 1;
+        let last_open = !closed(&mut held[last], 1).await;
+        let mut honest = from([127, 0, 0, 201], bind).await;
+        eprintln!(
+            "AUD ZQ09D 60 s después: la primera y la última siguen abiertas = {first_open}/{last_open}; otro honesto cerrado = {}",
+            closed(&mut honest, 2).await
+        );
+        drop(held.pop());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut freed = from([127, 0, 0, 202], bind).await;
+        freed.write_all(b"{\"id\":1,\"method\":\"keepalived\"}\n").await.unwrap();
+        let mut reply = vec![0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(5), freed.read(&mut reply)).await.unwrap().unwrap();
+        eprintln!("AUD ZQ09D tras soltar una: el honesto recibe {:?}", String::from_utf8_lossy(&reply[..n]).trim());
+        assert!(n > 0);
+    }
+
+    /// Lo que paga el pool por cada acierto y por cada cambio de semilla,
+    /// en modo liviano como corre `quantic-pq-node`.
+    #[test]
+    fn aud_randomx_light_mode_costs() {
+        pow::prefer_light_mode();
+        let chain = Profile::TESTNET.chain_id;
+        let algorithm = crate::economics::pow_algorithm_for_chain(chain);
+        let seeds = [
+            pow::epoch_seed(chain, 0),
+            pow::epoch_seed(chain, crate::economics::POW_KEY_EPOCH_BLOCKS),
+        ];
+        let t = Instant::now();
+        let engine = pow::build_engine(algorithm, &seeds[0]).unwrap();
+        let build = t.elapsed();
+        let t = Instant::now();
+        for i in 0..40u8 {
+            let mut blob = [7u8; pow::QUANTIC_POW_BLOB_BYTES];
+            blob[0] = i;
+            engine.calculate_hash(&blob).unwrap();
+        }
+        let per_hash = t.elapsed() / 40;
+        let t = Instant::now();
+        for k in 0..4 {
+            let _ = pow::build_engine(algorithm, &seeds[(k + 1) % 2]).unwrap();
+        }
+        let rebuild = t.elapsed() / 4;
+        eprintln!("AUD RandomX liviano: primera caché {build:?}, un hash {per_hash:?}, cambio de semilla {rebuild:?}");
+    }
+
+    /// Epoch thrash: what `validate_quantic_pow` pays per block
+    /// (`pow::engine_for` + one hash) when the heights alternate across an
+    /// epoch boundary, against the same epoch (control).
+    #[test]
+    fn aud_randomx_epoch_alternation_per_block() {
+        pow::prefer_light_mode();
+        let chain = Profile::TESTNET.chain_id;
+        let boundary = crate::economics::POW_KEY_EPOCH_BLOCKS * 5;
+        let blob = [3u8; pow::QUANTIC_POW_BLOB_BYTES];
+        let mut one = |height: u64| {
+            let t = Instant::now();
+            let engine = pow::engine_for(chain, height).unwrap();
+            engine.calculate_hash(&blob).unwrap();
+            t.elapsed()
+        };
+        one(boundary);
+        let same: Vec<Duration> = (0..6).map(|_| one(boundary + 1)).collect();
+        let alternating: Vec<Duration> = (0..6)
+            .map(|i| one(if i % 2 == 0 { boundary - 1 } else { boundary + 1 }))
+            .collect();
+        let avg = |v: &[Duration]| v.iter().sum::<Duration>() / v.len() as u32;
+        eprintln!(
+            "AUD RandomX por bloque: misma época {:?} (control), épocas alternadas {:?}; peor alternado {:?}",
+            avg(&same),
+            avg(&alternating),
+            alternating.iter().max().unwrap()
+        );
+    }
+
+    /// Registro de mineros del pool: cada dirección nueva reescribe el libro
+    /// entero (con `known`) en una escritura durable.
+    #[test]
+    fn aud_pool_registry_rewrites_the_whole_ledger() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state(&dir);
+        let config = PoolConfig { stratum: "127.0.0.1:3333".into(), ..PoolConfig::default() };
+        let pool = Pool::open(state.storage.clone(), P, config).unwrap();
+        let base = Account::from_seed(&[85; 32], 3, 0).unwrap().address();
+        let total = 6_000u32;
+        let mut marks = Vec::new();
+        let mut t = Instant::now();
+        for i in 0..total {
+            let mut address = base.clone();
+            address.owner.0[0] = i;
+            pool.register(&address).unwrap();
+            if (i + 1) % 1_000 == 0 {
+                let size = state.storage.get_raw("quantic:pool:ledger").unwrap().unwrap().len();
+                marks.push((i + 1, t.elapsed() / 1_000, size));
+                t = Instant::now();
+            }
+        }
+        for (n, per, size) in &marks {
+            eprintln!("AUD pool registro: hasta {n} direcciones, {per:?} por alta, libro de {size} bytes");
+        }
+        // Control: an address already known costs no write.
+        let t = Instant::now();
+        for i in 0..1_000u32 {
+            let mut address = base.clone();
+            address.owner.0[0] = i;
+            pool.register(&address).unwrap();
+        }
+        eprintln!("AUD pool registro, control: volver a entrar con una conocida, {:?} cada una", t.elapsed() / 1_000);
+    }
+}
