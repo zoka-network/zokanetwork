@@ -800,8 +800,58 @@ fn parse_address(text: &str, profile: Profile) -> Option<Value> {
     })
 }
 
+/// Reject unknown `--flag` / `--option` names so a typo like `--incomng` on
+/// `show-view-key` fails loudly instead of silently returning the full view
+/// key (bug bounty ZB-ZDTY6M, 26/12/2026).
+fn validate_args(action: &str, args: &[String]) -> Result<(), String> {
+    const FLAGS: &[&str] = &["--json", "--full", "--incoming", "--password-stdin", "--undeclared"];
+    const OPTIONS: &[&str] = &[
+        "--network",
+        "--dir",
+        "--api",
+        "--name",
+        "--address",
+        "--addresses",
+        "--password-env",
+        "--password-file",
+        "--password",
+        "--new-password-env",
+        "--new-password",
+        "--phrase-env",
+        "--seed-env",
+        "--phrase",
+        "--index",
+        "--limit",
+        "--amount",
+        "--to",
+        "--memo",
+        "--tag",
+        "--out",
+        "--file",
+    ];
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if !arg.starts_with("--") {
+            return Err(format!("unexpected argument {arg:?} for {action}"));
+        }
+        if FLAGS.contains(&arg.as_str()) {
+            i += 1;
+        } else if OPTIONS.contains(&arg.as_str()) {
+            if i + 1 >= args.len() {
+                return Err(format!("missing value for {arg}"));
+            }
+            i += 2;
+        } else {
+            return Err(format!("unknown option {arg} for {action}"));
+        }
+    }
+    Ok(())
+}
+
 /// Run one action and return its JSON reply.
 async fn act(action: &str, args: &[String]) -> Result<Value, String> {
+    validate_args(action, args)?;
     let profile = Profile::named(required(args, "--network")?)?;
     // Needs no wallet: checks an address someone typed.
     if action == "parse-address" {
@@ -1595,6 +1645,9 @@ mod tests {
         }
         let main = act("show-view-key", &with(dir.path(), &["--name", "alice"])).await.unwrap();
         assert_eq!(main["view_key"], accounts[0].view_key().unwrap().encode().as_str());
+        // Bug bounty ZB-ZDTY6M: a typo in --incoming must fail, never return the full key.
+        let typo = act("show-view-key", &with(dir.path(), &["--name", "alice", "--incomng"])).await.unwrap_err();
+        assert!(typo.contains("unknown option --incomng"), "{typo}");
         assert!(act("show-view-key", &with(dir.path(), &["--name", "alice", "--index", "2"])).await.is_err());
         assert!(act("show-view-key", &with(dir.path(), &["--name", "alice", "--index", "one"])).await.is_err());
     }
