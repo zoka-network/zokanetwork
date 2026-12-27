@@ -856,11 +856,36 @@ impl Hub {
     }
 }
 
+/// Clears cached jobs and pauses Stratum template refreshes while the node is
+/// not ready (partitioned or behind peers); returns whether mining may proceed.
+fn pause_on_not_ready(hub: &Hub, ready: Result<(), String>, paused: &mut bool) -> bool {
+    match ready {
+        Ok(()) => {
+            if *paused {
+                tracing::info!(target: "zoka.stratum", "Stratum mining resumed");
+                *paused = false;
+            }
+            true
+        }
+        Err(reason) => {
+            if let Ok(mut jobs) = hub.current.lock() {
+                jobs.clear();
+            }
+            if !*paused {
+                tracing::warn!(target: "zoka.stratum", "Stratum mining paused: {reason}");
+                *paused = true;
+            }
+            false
+        }
+    }
+}
+
 /// Rehace las plantillas de las direcciones con mineros cuando cambia la punta
 /// o pasa [`TEMPLATE_REFRESH`], y avisa a las conexiones.
 async fn refresh_templates(hub: Arc<Hub>) {
     // Modo pool: la punta que el pool ya revisó.
     let mut reviewed: Option<String> = None;
+    let mut paused = false;
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
         // Una cadena vacía no tiene punta guardada (dice "0"): sus plantillas
@@ -891,6 +916,15 @@ async fn refresh_templates(hub: Arc<Hub>) {
             .lock()
             .map(|miners| miners.iter().filter(|(_, count)| **count > 0).map(|(address, _)| address.clone()).collect())
             .unwrap_or_default();
+        if !active.is_empty() {
+            let checker = Arc::clone(&hub);
+            let ready = tokio::task::spawn_blocking(move || checker.backend.ready())
+                .await
+                .unwrap_or_else(|e| Err(e.to_string()));
+            if !pause_on_not_ready(&hub, ready, &mut paused) {
+                continue;
+            }
+        }
         for key in active {
             let stale = hub
                 .current
@@ -1723,6 +1757,14 @@ mod aud_disponibilidad {
         }
         assert!(!hub.current.lock().unwrap().contains_key(orphan));
         assert!(hub.current.lock().unwrap().contains_key(owner));
+
+        // Falling out of step pauses refreshes and clears cached jobs until ready again.
+        let mut paused = false;
+        assert!(!pause_on_not_ready(&hub, Err("node behind peers".into()), &mut paused));
+        assert!(paused);
+        assert!(hub.current.lock().unwrap().is_empty());
+        assert!(pause_on_not_ready(&hub, Ok(()), &mut paused));
+        assert!(!paused);
     }
 
     /// ZQ-09C (bug bounty 26/12/2026): before, every submission, wrong ones
