@@ -11,7 +11,7 @@ use crate::{
     commitment::{accumulate, block_hash, state_root, Committed},
     crypto::Digest,
     ledger::{conventional_fee, replay_effects, Ledger, LedgerState, MAX_BLOCK_TRANSACTIONS},
-    model::{Input, MerklePath, Note, MAX_INPUTS, TRANSFER_INPUTS},
+    model::{Input, MerklePath, Note, MAX_INPUTS, TRANSFER_INPUTS, TRANSFER_OUTPUTS},
     scan::{memo_text, ScanBlock2, ScanPage2, ScanTransaction2},
     transaction::{self, Payment, Transaction},
     wallet::{Account, Address, MEMO_BYTES},
@@ -51,9 +51,17 @@ pub const MAX_ADDRESSES: u32 = 8;
 /// integrated-address tag and whether it is change, and several payments can
 /// be pending at once. 5 (bug bounty, 26/12/2026): the payments each block
 /// took off the pending list, to hold them again if that block is undone,
-/// and the hashes a signed checkpoint confirmed that a rewind undid. A
-/// format-4 state is still read ([`StateV4`]).
-pub(crate) const STATE_FORMAT: u8 = 5;
+/// and the hashes a signed checkpoint confirmed that a rewind undid.
+/// 6 (bug bounty, 27/12/2026): consecutive rewinds to the same settled copy,
+/// so a reorganization deeper than `SETTLE_DEPTH` surfaces an explicit error
+/// instead of stalling silently. Formats 4 and 5 are still read.
+pub(crate) const STATE_FORMAT: u8 = 6;
+/// Consecutive rewinds to the same settled height before reporting a deep reorg.
+const MAX_REORG_STALLS: u32 = 3;
+/// Why a wallet stuck rewinding to the same settled copy reports an error
+/// without wiping its state or pending payments.
+const DEEP_REORG_STALL: &str =
+    "the chain reorganized deeper than this wallet's settled copy: check your page source or rescan from block 1";
 /// Why a page that leaves the chain at or under the signed checkpoint the
 /// wallet confirmed is refused.
 const BELOW_CHECKPOINT: &str =
@@ -205,6 +213,44 @@ pub struct LightWallet {
     /// pages read again up to the checkpoint must be these very blocks.
     /// Empty while the state is at or above it ([`Self::keep_confirmed`]).
     confirmed: VecDeque<(u32, String)>,
+    /// `(settled_height, count)` of consecutive rewinds to the same settled
+    /// copy without advancing past it, to surface deep-reorg stalls cleanly.
+    reorg_stalls: Option<(u32, u32)>,
+}
+
+/// A state of format 5, read to carry it over to format 6.
+#[derive(Deserialize)]
+struct StateV5 {
+    network: u8,
+    birth: u32,
+    tip: u32,
+    current: State,
+    settled: Option<State>,
+    recent: Option<State>,
+    pending: Vec<Pending>,
+    verified: u32,
+    addresses: u32,
+    dropped: Vec<(u32, Pending)>,
+    confirmed: VecDeque<(u32, String)>,
+}
+impl From<StateV5> for LightWallet {
+    fn from(old: StateV5) -> Self {
+        Self {
+            network: old.network,
+            birth: old.birth,
+            tip: old.tip,
+            current: old.current,
+            settled: old.settled,
+            recent: old.recent,
+            pending: old.pending,
+            verified: old.verified,
+            addresses: old.addresses,
+            hurried: None,
+            dropped: old.dropped,
+            confirmed: old.confirmed,
+            reorg_stalls: None,
+        }
+    }
 }
 
 /// A state of format 4 (5.1.1 to 5.5.1), field by field: read to carry it
@@ -237,6 +283,7 @@ impl From<StateV4> for LightWallet {
             hurried: None,
             dropped: Vec::new(),
             confirmed: VecDeque::new(),
+            reorg_stalls: None,
         }
     }
 }
@@ -317,6 +364,7 @@ impl LightWallet {
             hurried: None,
             dropped: Vec::new(),
             confirmed: VecDeque::new(),
+            reorg_stalls: None,
         })
     }
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
@@ -341,6 +389,7 @@ impl LightWallet {
         let (format, body) = bytes.split_first().ok_or(Error::Encoding)?;
         let wallet: Self = match *format {
             STATE_FORMAT => whole(body)?,
+            5 => whole::<StateV5>(body)?.into(),
             4 => whole::<StateV4>(body)?.into(),
             _ => return Err(Error::Encoding),
         };
@@ -493,7 +542,17 @@ impl LightWallet {
                 if self.height() <= self.verified {
                     return Err(Error::Ledger(BELOW_CHECKPOINT));
                 }
-                return self.rewind();
+                let settled_height = self.settled.as_ref().map_or(0, |s| s.ledger.height);
+                let count = match self.reorg_stalls {
+                    Some((at, n)) if at == settled_height => n.saturating_add(1),
+                    _ => 1,
+                };
+                self.reorg_stalls = Some((settled_height, count));
+                self.rewind()?;
+                if count >= MAX_REORG_STALLS {
+                    return Err(Error::Ledger(DEEP_REORG_STALL));
+                }
+                return Ok(());
             }
             check_shape(block, self.next())?;
             if self
@@ -514,6 +573,12 @@ impl LightWallet {
             }
             while self.confirmed.front().is_some_and(|(at, _)| *at <= block.height) {
                 self.confirmed.pop_front();
+            }
+            if self
+                .reorg_stalls
+                .is_some_and(|(at, _)| block.height > at)
+            {
+                self.reorg_stalls = None;
             }
         }
         Ok(())
@@ -620,8 +685,15 @@ impl LightWallet {
             ));
         }
         self.verified = self.verified.max(height);
+        self.reorg_stalls = None;
         self.forget_final_drops();
         Ok(true)
+    }
+
+    /// Blocks read above the highest signed checkpoint (`0` when caught up to
+    /// a checkpoint at or above the current height).
+    pub fn unverified_blocks(&self) -> u32 {
+        self.height().saturating_sub(self.verified())
     }
 
     /// See [`LightBalance::verified`]: never above what the wallet read (a
@@ -1138,7 +1210,12 @@ fn check_shape(block: &ScanBlock2, height: u32) -> Result<(), Error> {
     if block.height != height
         || !coinbase.coinbase()
         || transfers.len() > MAX_BLOCK_TRANSACTIONS
-        || transfers.iter().any(ScanTransaction2::coinbase)
+        || transfers.iter().any(|tx| {
+            tx.coinbase()
+                || !TRANSFER_INPUTS.contains(&tx.nullifiers.len())
+                || tx.outputs.len() != TRANSFER_OUTPUTS
+                || tx.fee != conventional_fee(tx.nullifiers.len(), tx.outputs.len())
+        })
     {
         return Err(Error::Shape);
     }
@@ -2532,6 +2609,96 @@ mod tests {
         assert!(hots.notes().iter().filter(reward).all(|n| !n.change));
     }
 
+    #[test]
+    fn deep_reorg_stalls_report_error_without_wiping_state() {
+        let alice = Account::from_seed(&[103; 32], NET, 0).unwrap();
+        let mut chain = Chain::new();
+        for _ in 0..5 {
+            chain.mine(&alice, vec![], 0);
+        }
+        let mut wallet = LightWallet::new(NET, 1).unwrap();
+        chain.sync(&mut wallet, &alice);
+        assert_eq!(wallet.height(), 5);
+        assert_eq!(wallet.unverified_blocks(), 5);
+
+        // Simulate a settled copy at block 2 while the served chain diverges at block 2.
+        let mut settled_wallet = LightWallet::new(NET, 1).unwrap();
+        let mut first_two = chain.page(1);
+        first_two.blocks.truncate(2);
+        settled_wallet.add_page(&alice, &first_two).unwrap();
+        wallet.settled = Some(settled_wallet.current.clone());
+        let saved_balance = settled_wallet.balance().immature_atoms + settled_wallet.balance().spendable_atoms;
+
+        let bad_page = |from: u32| ScanPage2 {
+            network: NET,
+            from,
+            tip: 10,
+            blocks: vec![ScanBlock2 {
+                height: from,
+                hash: format!("fork-{from}"),
+                prev_hash: format!("wrong-prev-{from}"),
+                merkle_root: "0".into(),
+                state_root: "0".into(),
+                timestamp: 0,
+                nonce: 0,
+                transactions: Vec::new(),
+            }],
+        };
+
+        // First two rewinds succeed (returning to settled height 2); third surfaces the stall error.
+        assert!(wallet.add_page(&alice, &bad_page(6)).is_ok());
+        assert_eq!(wallet.height(), 2);
+        assert!(wallet.add_page(&alice, &bad_page(3)).is_ok());
+        assert_eq!(wallet.height(), 2);
+        let err = wallet.add_page(&alice, &bad_page(3)).unwrap_err();
+        assert!(matches!(err, Error::Ledger(DEEP_REORG_STALL)), "got {err:?}");
+        assert_eq!(wallet.height(), 2, "state must not be wiped");
+        assert_eq!(
+            wallet.balance().immature_atoms + wallet.balance().spendable_atoms,
+            saved_balance
+        );
+    }
+
+    #[test]
+    fn check_shape_rejects_regrouped_outputs_or_bad_fee() {
+        let out = crate::scan::ScanOutput {
+            commitment: Digest::ZERO,
+            envelope: crate::wallet::Envelope {
+                kem: vec![],
+                nonce: [0; 12],
+                encrypted: vec![],
+                out_nonce: [0; 12],
+                outgoing: vec![],
+            },
+        };
+        let tx = |nullifiers: usize, outputs: usize, fee: u64| ScanTransaction2 {
+            txid: [1; 32],
+            nullifiers: vec![Digest::ZERO; nullifiers],
+            fee,
+            outputs: vec![out.clone(); outputs],
+        };
+        let coinbase = ScanTransaction2 {
+            txid: [0; 32],
+            nullifiers: Vec::new(),
+            fee: 0,
+            outputs: vec![out.clone()],
+        };
+        let block = |transfer: ScanTransaction2| ScanBlock2 {
+            height: 2,
+            hash: "h2".into(),
+            prev_hash: "h1".into(),
+            merkle_root: "0".into(),
+            state_root: "0".into(),
+            timestamp: 0,
+            nonce: 0,
+            transactions: vec![coinbase.clone(), transfer],
+        };
+        assert!(check_shape(&block(tx(2, 2, conventional_fee(2, 2))), 2).is_ok());
+        assert!(check_shape(&block(tx(2, 3, conventional_fee(2, 2))), 2).is_err());
+        assert!(check_shape(&block(tx(3, 2, conventional_fee(4, 2))), 2).is_err());
+        assert!(check_shape(&block(tx(2, 2, 0)), 2).is_err());
+    }
+
     /// AUDIT (scan-page regrouping, repeated nullifier, txid and fee): the
     /// header binds the block's note commitments (in order), its nullifier
     /// set and what was issued, not which transaction each output or
@@ -2602,10 +2769,10 @@ mod tests {
             audit_rpc_status(&genuine, withdrawal.txid()), audit_rpc_status(&fooled, withdrawal.txid()),
             audit_rpc_status(&genuine, [0xee; 32]), audit_rpc_status(&fooled, [0xee; 32]),
         );
-        assert!(read.is_ok());
-        assert_eq!(under_checkpoint.unwrap(), true);
-        assert_eq!((deposits(&genuine), deposits(&fooled)), (1, 1), "no longer hidden");
-        assert_eq!(genuine.balance().spendable_atoms, fooled.balance().spendable_atoms);
-        assert_eq!(audit_rpc_status(&fooled, [0xee; 32]), "confirmed");
+        assert!(matches!(read, Err(Error::Shape)), "regrouped page refused: {read:?}");
+        assert_eq!(under_checkpoint.unwrap(), false);
+        assert_eq!(deposits(&genuine), 1);
+        assert_eq!(deposits(&fooled), 0);
+        assert!(fooled.height() < h);
     }
 }
