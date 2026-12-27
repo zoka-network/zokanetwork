@@ -1195,7 +1195,12 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
                         "spendable":format_zka_amount(figures.spendable_atoms),
                         "immature":format_zka_amount(figures.immature_atoms),
                         "ticker":profile.ticker(),
-                        "max_sendable_atoms":figures.max_sendable_atoms,"notes":figures.notes,
+                        "max_sendable_atoms":figures.max_sendable_atoms,
+                        "max_sendable_all_atoms":figures.max_sendable_all_atoms,
+                        "max_sendable_all_txs":figures.max_sendable_all_txs,
+                        "max_sendable_all_fee_atoms":figures.max_sendable_all_fee_atoms,
+                        "spendable_notes":figures.spendable_notes,
+                        "notes":figures.notes,
                         "pending_payment":figures.pending,
                         "pending_payments":light.wallet.pendings().iter().map(|p|
                             json!({"txid":hex::encode(p.txid),"expiry_height":p.expiry})
@@ -1235,16 +1240,31 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
                         let mut reply = json!({
                             "name":name,"height":height,"amount_atoms":amount,
                             "max_sendable_atoms":figures.max_sendable_atoms,
+                            "per_tx_limit_atoms":figures.max_sendable_atoms,
+                            "max_sendable_all_atoms":figures.max_sendable_all_atoms,
+                            "max_sendable_all_txs":figures.max_sendable_all_txs,
+                            "max_sendable_all_fee_atoms":figures.max_sendable_all_fee_atoms,
+                            "spendable_notes":figures.spendable_notes,
                             "spendable_atoms":figures.spendable_atoms,
                         });
-                        // From the notes no pending payment holds.
-                        match light.wallet.quote_total(amount) {
-                            Ok((fee, inputs, total)) => {
+                        // From the notes no pending payment holds; splits automatically
+                        // across up to eight notes per transaction when needed.
+                        match light.wallet.quote_multi(amount) {
+                            Ok(quote) => {
                                 reply["enough"] = true.into();
-                                reply["fee_atoms"] = fee.into();
-                                reply["fee"] = format_zka_amount(fee).into();
-                                reply["inputs"] = inputs.into();
-                                reply["change_atoms"] = (total - amount - fee).into();
+                                reply["fee_atoms"] = quote.fee_atoms.into();
+                                reply["fee"] = format_zka_amount(quote.fee_atoms).into();
+                                reply["inputs"] = quote.inputs.into();
+                                reply["change_atoms"] = quote.change_atoms.into();
+                                reply["transactions"] = quote.transactions.into();
+                                reply["tx_fees_atoms"] = quote.tx_fees_atoms.into();
+                                if quote.transactions > 1 {
+                                    reply["note"] = format!(
+                                        "splits automatically into {} transactions (up to 8 notes each)",
+                                        quote.transactions
+                                    )
+                                    .into();
+                                }
                             }
                             Err(reason) => {
                                 reply["enough"] = false.into();
@@ -1299,43 +1319,113 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
                     ));
                 }
                 let memo = memo.unwrap_or_default();
-                let plan = light
+                let plans = light
                     .wallet
-                    .plan_for(&light.accounts, to, amount, memo.as_bytes())
+                    .plan_multi_for(&light.accounts, to, amount, memo.as_bytes())
                     .map_err(|reason| match light.wallet.pending() {
                         Some(pending) => format!(
                             "{reason}; payment {} still reserves inputs until it is mined or height {} is reached",
                             hex::encode(pending.txid), pending.expiry),
                         None => error(reason),
                     })?;
-                let fee = plan.fee;
-                let tx = if undeclared {
-                    plan.prove_undeclared_for(&light.accounts)
-                } else {
-                    plan.prove_for(&light.accounts)
-                }
-                .map_err(error)?;
-                // Held before it leaves: a cut leaves its notes reserved, and
-                // the engine frees them when it is mined or expires.
-                light.wallet.reserve(&tx).map_err(error)?;
-                light.save()?;
+                let total_txs = plans.len();
                 let height = u64::from(light.wallet.height());
-                let sent = submit_payment(&api, &tx);
-                match sent {
-                    Ok((status, reply)) if (200..300).contains(&status) => Ok(json!({
-                        "name":name,"txid":hex::encode(tx.txid()),"fee_atoms":fee,"height":height,"node":reply,
-                        "tag":tag.map(|tag| tag.to_string()),
-                    })),
-                    // The node refused it: free the inputs for another try.
-                    Ok((status, reply)) => {
-                        light.wallet.release_txid(&tx.txid());
-                        light.save()?;
-                        api_ok(status, reply)
+                let mut txids: Vec<String> = Vec::with_capacity(total_txs);
+                let mut total_fee = 0u64;
+                let mut total_sent = 0u64;
+                let mut last_reply = Value::Null;
+                for (index, plan) in plans.into_iter().enumerate() {
+                    let step = index + 1;
+                    let fee = plan.fee;
+                    let step_amount = plan.payments.first().map(|p| p.value).unwrap_or(0);
+                    if total_txs > 1 {
+                        eprintln!(
+                            "ZOKA_PROGRESS {{\"step\":{step},\"total\":{total_txs},\"phase\":\"proving\"}}"
+                        );
                     }
-                    // Unknown outcome: the payment may be in the node's
-                    // mempool, so its inputs stay reserved until it expires.
-                    Err(reason) => Err(format!("{reason}; the payment stays reserved until it is mined or expires")),
+                    let tx = if undeclared {
+                        plan.prove_undeclared_for(&light.accounts)
+                    } else {
+                        plan.prove_for(&light.accounts)
+                    }
+                    .map_err(|reason| {
+                        if txids.is_empty() {
+                            error(reason)
+                        } else {
+                            format!(
+                                "sent {} of {total_txs} transactions ({}) before proving step {step} failed: {}",
+                                txids.len(),
+                                txids.join(", "),
+                                error(reason)
+                            )
+                        }
+                    })?;
+                    // Held before it leaves: a cut leaves its notes reserved, and
+                    // the engine frees them when it is mined or expires.
+                    light.wallet.reserve(&tx).map_err(error)?;
+                    light.save()?;
+                    if total_txs > 1 {
+                        eprintln!(
+                            "ZOKA_PROGRESS {{\"step\":{step},\"total\":{total_txs},\"phase\":\"submitting\"}}"
+                        );
+                    }
+                    let sent = submit_payment(&api, &tx);
+                    match sent {
+                        Ok((status, reply)) if (200..300).contains(&status) => {
+                            let txid = hex::encode(tx.txid());
+                            if total_txs > 1 {
+                                eprintln!(
+                                    "ZOKA_PROGRESS {{\"step\":{step},\"total\":{total_txs},\"phase\":\"accepted\",\"txid\":\"{txid}\"}}"
+                                );
+                            }
+                            txids.push(txid);
+                            total_fee = total_fee.saturating_add(fee);
+                            total_sent = total_sent.saturating_add(step_amount);
+                            last_reply = reply;
+                        }
+                        // The node refused it: free this step's inputs for another try.
+                        Ok((status, reply)) => {
+                            light.wallet.release_txid(&tx.txid());
+                            light.save()?;
+                            return Err(match api_ok(status, reply) {
+                                Err(msg) if !txids.is_empty() => format!(
+                                    "sent {} of {total_txs} transactions ({}) before step {step} was rejected: {msg}",
+                                    txids.len(),
+                                    txids.join(", ")
+                                ),
+                                Err(msg) => msg,
+                                Ok(_) => unreachable!(),
+                            });
+                        }
+                        // Unknown outcome: the payment may be in the node's
+                        // mempool, so its inputs stay reserved until it expires.
+                        Err(reason) => {
+                            let prefix = if txids.is_empty() {
+                                String::new()
+                            } else {
+                                format!(
+                                    "sent {} of {total_txs} transactions ({}); step {step} failed: ",
+                                    txids.len(),
+                                    txids.join(", ")
+                                )
+                            };
+                            return Err(format!(
+                                "{prefix}{reason}; the payment stays reserved until it is mined or expires"
+                            ));
+                        }
+                    }
                 }
+                let primary = txids.first().cloned().unwrap_or_default();
+                let mut reply = json!({
+                    "name":name,"txid":primary,"fee_atoms":total_fee,"height":height,"node":last_reply,
+                    "tag":tag.map(|tag| tag.to_string()),
+                    "transactions":txids.len(),
+                    "txids":txids,
+                });
+                if total_txs > 1 {
+                    reply["amount_atoms"] = total_sent.into();
+                }
+                Ok(reply)
             })
             .await
         }
@@ -1440,6 +1530,16 @@ fn human(action: &str, reply: &Value) -> String {
                     ticker = reply["ticker"].as_str().unwrap_or("ZKA"),
                 ));
             }
+            if let Some(all_txs) = reply["max_sendable_all_txs"].as_u64().filter(|&n| n > 1) {
+                let all_atoms = reply["max_sendable_all_atoms"].as_u64().unwrap_or(0);
+                let all_fee = reply["max_sendable_all_fee_atoms"].as_u64().unwrap_or(0);
+                text.push_str(&format!(
+                    "\nSendable across all notes: {} {ticker} (in {all_txs} transactions, total fee {} {ticker})",
+                    format_zka_amount(all_atoms),
+                    format_zka_amount(all_fee),
+                    ticker = reply["ticker"].as_str().unwrap_or("ZKA"),
+                ));
+            }
             if let Some(reason) = reply["sync_error"].as_str() {
                 text.push_str(&format!("\nThe wallet may be behind: {reason}"));
             }
@@ -1457,7 +1557,22 @@ fn human(action: &str, reply: &Value) -> String {
             .unwrap_or_default(),
         "show-phrase" => field("recovery_phrase"),
         "show-view-key" => format!("{}\n{}", field("view_key"), field("note")),
-        "send" => format!("Sent. Transaction {}", field("txid")),
+        "send" => match reply["transactions"].as_u64().unwrap_or(1) {
+            n if n > 1 => {
+                let ids = reply["txids"]
+                    .as_array()
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_else(|| field("txid"));
+                let fee = format_zka_amount(reply["fee_atoms"].as_u64().unwrap_or(0));
+                format!("Sent in {n} transactions (total fee {fee}):\n{ids}")
+            }
+            _ => format!("Sent. Transaction {}", field("txid")),
+        },
         _ => reply.to_string(),
     }
 }

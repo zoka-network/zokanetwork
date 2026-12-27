@@ -139,11 +139,31 @@ pub struct LightBalance {
     pub reserved_atoms: u64,
     /// The most one payment can send now (eight inputs, less its fee).
     pub max_sendable_atoms: u64,
+    /// The most the wallet can send across all spendable notes by splitting
+    /// into payments of up to eight inputs each (exact fees deducted).
+    pub max_sendable_all_atoms: u64,
+    /// How many payments sending [`Self::max_sendable_all_atoms`] takes.
+    pub max_sendable_all_txs: usize,
+    /// Total fee for sending [`Self::max_sendable_all_atoms`].
+    pub max_sendable_all_fee_atoms: u64,
+    /// Count of mature unreserved notes available to spend right now.
+    pub spendable_notes: usize,
     pub notes: usize,
     pub pending: bool,
     /// The highest block confirmed by a checkpoint the team signed (0 if
     /// none yet): up to there, what the wallet read is the chain.
     pub verified: u32,
+}
+
+/// Fee and shape summary for a payment that may split across multiple
+/// transactions of up to [`MAX_INPUTS`] notes each.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MultiQuote {
+    pub fee_atoms: u64,
+    pub inputs: usize,
+    pub change_atoms: u64,
+    pub transactions: usize,
+    pub tx_fees_atoms: Vec<u64>,
 }
 
 /// What a block left: the part a reorganisation takes back.
@@ -956,13 +976,45 @@ impl LightWallet {
         // From the notes no pending payment holds.
         let mut values: Vec<u64> = self.spendable().iter().map(|o| o.note.value).collect();
         values.sort_unstable_by(|a, b| b.cmp(a));
-        values.truncate(MAX_INPUTS);
-        let total = values.iter().fold(0u64, |sum, v| sum.saturating_add(*v));
+        balance.spendable_notes = values.len();
+        let single_values: Vec<u64> = values.iter().copied().take(MAX_INPUTS).collect();
+        let total = single_values
+            .iter()
+            .fold(0u64, |sum, v| sum.saturating_add(*v));
         if total > 0 {
             balance.max_sendable_atoms =
-                total.saturating_sub(conventional_fee(values.len().max(1), 2));
+                total.saturating_sub(conventional_fee(single_values.len().max(1), 2));
         }
+        let (all_atoms, all_txs, all_fee) = max_sendable_across_chunks(&values);
+        balance.max_sendable_all_atoms = all_atoms;
+        balance.max_sendable_all_txs = all_txs;
+        balance.max_sendable_all_fee_atoms = all_fee;
         balance
+    }
+
+    /// Quote a payment of `amount` that may split into multiple transactions
+    /// of up to [`MAX_INPUTS`] notes each when needed.
+    pub fn quote_multi(&self, amount: u64) -> Result<MultiQuote, Error> {
+        let chunks = self.select_chunks(amount)?;
+        let mut fee_atoms = 0u64;
+        let mut inputs = 0usize;
+        let mut change_atoms = 0u64;
+        let mut tx_fees_atoms = Vec::with_capacity(chunks.len());
+        for (notes, total, send_amount, fee) in chunks {
+            fee_atoms = fee_atoms.checked_add(fee).ok_or(Error::Shape)?;
+            inputs += notes.len();
+            change_atoms = change_atoms
+                .checked_add(total - send_amount - fee)
+                .ok_or(Error::Shape)?;
+            tx_fees_atoms.push(fee);
+        }
+        Ok(MultiQuote {
+            fee_atoms,
+            inputs,
+            change_atoms,
+            transactions: tx_fees_atoms.len(),
+            tx_fees_atoms,
+        })
     }
 
     /// The fee a payment of `amount` costs now, and how many notes it spends.
@@ -1007,6 +1059,88 @@ impl LightWallet {
             ));
         }
         Ok((selected, total, fee))
+    }
+
+    /// Select one or more disjoint chunks of at most [`MAX_INPUTS`] spendable
+    /// notes covering `amount` and exact fees. A payment that fits in a single
+    /// transaction returns the exact result of [`Self::select`].
+    fn select_chunks(&self, amount: u64) -> Result<Vec<(Vec<&OwnedNote>, u64, u64, u64)>, Error> {
+        if let Ok((selected, total, fee)) = self.select(amount) {
+            return Ok(vec![(selected, total, amount, fee)]);
+        }
+        if amount == 0 {
+            return Err(Error::Ledger("the amount must be positive"));
+        }
+        let per_input = conventional_fee(MAX_INPUTS, 2) / MAX_INPUTS as u64;
+        let mut notes: Vec<&OwnedNote> = self
+            .spendable()
+            .into_iter()
+            .filter(|owned| owned.note.value > per_input)
+            .collect();
+        notes.sort_by_key(|owned| std::cmp::Reverse(owned.note.value));
+        let mut chunks = Vec::new();
+        let mut remaining = amount;
+        let mut offset = 0usize;
+        while remaining > 0 {
+            let avail = &notes[offset..];
+            if avail.is_empty() {
+                return Err(Error::Ledger(
+                    "not enough mature funds across all spendable notes",
+                ));
+            }
+            let take = avail.len().min(MAX_INPUTS);
+            let slice = &avail[..take];
+            // If `remaining` fits in this chunk, take the smallest prefix that
+            // covers `remaining + fee(prefix.len())` to minimize the final fee.
+            let mut prefix_total = 0u64;
+            let mut fitted = None;
+            for (i, owned) in slice.iter().enumerate() {
+                prefix_total = prefix_total
+                    .checked_add(owned.note.value)
+                    .ok_or(Error::Shape)?;
+                let fee = conventional_fee(i + 1, 2);
+                let needed = remaining.checked_add(fee).ok_or(Error::Shape)?;
+                if prefix_total >= needed {
+                    fitted = Some((i + 1, prefix_total, fee));
+                    break;
+                }
+            }
+            if let Some((len, total, fee)) = fitted {
+                chunks.push((slice[..len].to_vec(), total, remaining, fee));
+                break;
+            }
+            // Otherwise spend the net-maximizing prefix of this chunk.
+            let Some((len, total, fee)) = best_chunk_len(slice.iter().map(|o| o.note.value)) else {
+                return Err(Error::Ledger(
+                    "not enough mature funds across all spendable notes",
+                ));
+            };
+            let send_now = total - fee;
+            chunks.push((slice[..len].to_vec(), total, send_now, fee));
+            remaining -= send_now;
+            offset += len;
+        }
+        Ok(chunks)
+    }
+
+    /// Build one or more plans covering `amount` to `to` across disjoint sets
+    /// of spendable notes (up to [`MAX_INPUTS`] per transaction). Single-tx
+    /// payments return a one-element `Vec` identical to [`Self::plan_for`].
+    pub fn plan_multi_for(
+        &self,
+        accounts: &[Account],
+        to: Address,
+        amount: u64,
+        memo: &[u8],
+    ) -> Result<Vec<Plan>, Error> {
+        self.check_plan(accounts, &to, memo)?;
+        let chunks = self.select_chunks(amount)?;
+        chunks
+            .into_iter()
+            .map(|(selected, total, send_amount, fee)| {
+                self.build(accounts, selected, total, fee, to.clone(), send_amount, memo)
+            })
+            .collect()
     }
 
     /// Everything a payment of `amount` to `to` needs but its proof: build it
@@ -1182,6 +1316,53 @@ impl LightWallet {
         self.pending.retain(|p| &p.txid != txid);
         self.pending.len() != before
     }
+}
+
+/// Choose the prefix length `1..=len` (at most [`MAX_INPUTS`]) maximizing
+/// net sendable value after `conventional_fee(len, 2)`. Avoids adding a small
+/// trailing note that bumps the padded input shape and lowers the net amount.
+fn best_chunk_len(values: impl IntoIterator<Item = u64>) -> Option<(usize, u64, u64)> {
+    let mut total = 0u64;
+    let mut best: Option<(usize, u64, u64, u64)> = None;
+    for (i, value) in values.into_iter().take(MAX_INPUTS).enumerate() {
+        total = total.checked_add(value)?;
+        let len = i + 1;
+        let fee = conventional_fee(len, 2);
+        if total > fee {
+            let net = total - fee;
+            if best.is_none_or(|(_, _, _, best_net)| net > best_net) {
+                best = Some((len, total, fee, net));
+            }
+        }
+    }
+    best.map(|(len, total, fee, _)| (len, total, fee))
+}
+
+/// Total sendable across all mature unreserved notes by splitting into chunks
+/// of up to [`MAX_INPUTS`] notes each (notes descending).
+fn max_sendable_across_chunks(sorted_desc: &[u64]) -> (u64, usize, u64) {
+    let per_input = conventional_fee(MAX_INPUTS, 2) / MAX_INPUTS as u64;
+    let usable: Vec<u64> = sorted_desc
+        .iter()
+        .copied()
+        .filter(|&v| v > per_input)
+        .collect();
+    let mut offset = 0usize;
+    let mut sendable = 0u64;
+    let mut txs = 0usize;
+    let mut fees = 0u64;
+    while offset < usable.len() {
+        let take = (usable.len() - offset).min(MAX_INPUTS);
+        let Some((len, total, fee)) = best_chunk_len(usable[offset..offset + take].iter().copied())
+        else {
+            break;
+        };
+        sendable = sendable.saturating_add(total - fee);
+        fees = fees.saturating_add(fee);
+        txs += 1;
+        offset += len;
+    }
+    (sendable, txs, fees)
 }
 
 /// The state the wallet rebuilt is the one `state_root`, of the header of
@@ -2774,5 +2955,78 @@ mod tests {
         assert_eq!(deposits(&genuine), 1);
         assert_eq!(deposits(&fooled), 0);
         assert!(fooled.height() < h);
+    }
+
+    #[test]
+    fn multi_tx_send_splits_large_amounts_and_matches_max_sendable_all() {
+        let alice = Account::from_seed(&[107; 32], NET, 0).unwrap();
+        let bob = Account::from_seed(&[108; 32], NET, 0).unwrap();
+        let mut chain = Chain::new();
+        // Block 1 is the premine (goes to bob so alice gets 19 exact 12 ZKA coinbases).
+        chain.mine(&bob, vec![], 0);
+        for _ in 0..19 {
+            chain.mine(&alice, vec![], 0);
+        }
+        for _ in 0..maturity(NET) {
+            chain.mine(&bob, vec![], 0);
+        }
+        let mut wallet = LightWallet::new(NET, 1).unwrap();
+        chain.sync(&mut wallet, &alice);
+        let balance = wallet.balance();
+        assert_eq!(balance.spendable_notes, 19);
+        assert_eq!(balance.max_sendable_atoms, 8 * 12 * ATOMS - conventional_fee(8, 2));
+        // 19 notes -> chunks of 8 (fee 800), 8 (fee 800), 3 (padded to 4, fee 400).
+        let expected_all_fee = conventional_fee(8, 2) * 2 + conventional_fee(3, 2);
+        let expected_all = 19 * 12 * ATOMS - expected_all_fee;
+        assert_eq!(balance.max_sendable_all_txs, 3);
+        assert_eq!(balance.max_sendable_all_fee_atoms, expected_all_fee);
+        assert_eq!(balance.max_sendable_all_atoms, expected_all);
+
+        // Single-tx amount stays a single plan.
+        let single_quote = wallet.quote_multi(50 * ATOMS).unwrap();
+        assert_eq!(single_quote.transactions, 1);
+        assert_eq!(
+            wallet.plan_multi_for(std::slice::from_ref(&alice), bob.address(), 50 * ATOMS, b"").unwrap().len(),
+            1
+        );
+
+        // 200 ZKA spans 3 disjoint transactions with exact total sent.
+        let target = 200 * ATOMS;
+        let q = wallet.quote_multi(target).unwrap();
+        assert_eq!(q.transactions, 3);
+        assert_eq!(q.tx_fees_atoms, vec![800, 800, 200]);
+        assert_eq!(q.fee_atoms, 1_800);
+        let plans = wallet
+            .plan_multi_for(std::slice::from_ref(&alice), bob.address(), target, b"split")
+            .unwrap();
+        assert_eq!(plans.len(), 3);
+        let total_sent: u64 = plans.iter().map(|p| p.payments[0].value).sum();
+        assert_eq!(total_sent, target);
+        // Reserve all 3 concurrently: disjoint nullifiers, no collisions.
+        let mut seen = std::collections::BTreeSet::new();
+        for plan in plans {
+            let tx = plan.prove(&alice).unwrap();
+            for nf in &tx.statement.nullifiers {
+                assert!(seen.insert(*nf), "duplicate nullifier across split plans");
+            }
+            wallet.reserve(&tx).unwrap();
+        }
+        assert_eq!(wallet.pendings().len(), 3);
+
+        // Fresh wallet copy sending exact max_sendable_all_atoms succeeds with zero change.
+        let mut full = LightWallet::new(NET, 1).unwrap();
+        chain.sync(&mut full, &alice);
+        let max_q = full.quote_multi(balance.max_sendable_all_atoms).unwrap();
+        assert_eq!(max_q.transactions, balance.max_sendable_all_txs);
+        assert_eq!(max_q.fee_atoms, balance.max_sendable_all_fee_atoms);
+        assert_eq!(max_q.change_atoms, 0);
+        assert!(full.quote_multi(balance.max_sendable_all_atoms + 1).is_err());
+
+        // A tiny trailing note that bumps the fee shape from 2->4 must not lower net sendable.
+        assert_eq!(
+            max_sendable_across_chunks(&[12 * ATOMS, 12 * ATOMS, 150]),
+            (24 * ATOMS - 200, 1, 200)
+        );
+        assert_eq!(max_sendable_across_chunks(&[150]), (0, 0, 0));
     }
 }
