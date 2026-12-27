@@ -128,6 +128,18 @@ SHA-256 of every listed file that sits in the same folder. Use a `zoka` you
 already trust (the one you run, or one built from source): a fresh download
 cannot vouch for itself, so check a first download with OpenSSL.
 
+Only the files marked `OK` are verified. `zoka release verify` fails if any
+file does not match, and also if it could check none (for example, when
+`SHA256SUMS.txt` is not in the folder with the downloads). It warns about the
+listed files it did not check (`not here`, or `skipped` for a name with
+folders) and about the files in the folder that the list does not name (`not
+listed`): nothing vouches for those. With `--all` every listed file must be
+there and match, and every other file in the folder must be listed:
+
+```sh
+zoka release verify --all SHA256SUMS.txt   # a folder with the whole release
+```
+
 `zoka release verify` checks the hybrid signature only. Check the SLH-DSA
 signature with OpenSSL.
 
@@ -150,7 +162,7 @@ After building a release and writing its `SHA256SUMS.txt`:
 
 ```sh
 zoka release sign SHA256SUMS.txt     # writes SHA256SUMS.txt.sig, never overwrites
-zoka release verify SHA256SUMS.txt   # checks it with the compiled key
+zoka release verify --all SHA256SUMS.txt   # checks it with the compiled key, and every file
 ```
 
 `zoka release sign` refuses to sign with a key other than the one compiled into
