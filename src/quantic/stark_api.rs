@@ -194,18 +194,54 @@ impl NodeState {
     }
 
     /// Verify a checkpoint against this chain's authority and keep it if it is
-    /// the newest. `state::chain` then enforces it. Hold `gate`.
+    /// the newest. `state::chain` then enforces it, and a node that already
+    /// holds the signed branch goes there now ([`Self::follow_checkpoint`]).
+    /// Hold `gate`.
     pub fn accept_checkpoint(&self, checkpoint: &SignedCheckpoint) -> Result<Acceptance, String> {
         let keys = self
             .checkpoint_keys()?
             .ok_or_else(|| format!("{} has no checkpoint authority", self.profile.chain_id))?;
-        checkpoint_authority::accept_signed_checkpoint(
+        let acceptance = checkpoint_authority::accept_signed_checkpoint(
             &self.storage,
             self.profile.chain_id,
             checkpoint,
             &keys,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+        if acceptance == Acceptance::Accepted {
+            self.follow_checkpoint();
+        }
+        Ok(acceptance)
+    }
+
+    /// After a checkpoint is accepted: when it contradicts the tip and the
+    /// signed block is stored here, its branch becomes canonical at once
+    /// (`state::chain::follow_accepted_checkpoint`, bug bounty #17), and the
+    /// mempool keeps what the new tip takes. If that fails the node stays
+    /// where it was and the signed branch's next block moves it, as before.
+    /// Hold `gate`.
+    fn follow_checkpoint(&self) {
+        match crate::state::chain::follow_accepted_checkpoint(&self.storage, self.profile.chain_id) {
+            Ok(Some(head)) => {
+                println!(
+                    "{}",
+                    serde_json::json!({"checkpoint_followed":head.height,"hash":head.hash})
+                );
+                let revalidated = self.tip().and_then(|tip| {
+                    let ledger = stark::branch(&self.storage, self.profile, &tip)?;
+                    self.mempool
+                        .lock()
+                        .map_err(|_| "mempool poisoned".to_string())?
+                        .revalidate(&ledger);
+                    Ok(())
+                });
+                if let Err(reason) = revalidated {
+                    eprintln!("STARK mempool after following a checkpoint: {reason}");
+                }
+            }
+            Ok(None) => {}
+            Err(reason) => eprintln!("STARK checkpoint not followed yet: {reason}"),
+        }
     }
 
     /// [`Self::authority`] as checkpoints are signed and verified with it. The
@@ -3824,5 +3860,49 @@ mod tests {
         assert_eq!(state.checkpoint_keys().unwrap().unwrap().genesis, None);
         let checkpoint = SignedCheckpoint::cosign(&key, 0, CHAIN, 5, &"ef".repeat(32));
         assert_eq!(state.accept_checkpoint(&checkpoint), Ok(Acceptance::Accepted));
+    }
+
+    /// Bug bounty #17: a checkpoint accepted on a lighter branch the node
+    /// already holds takes it there at once, to that branch's best block,
+    /// so its miners get work again without waiting for one more block.
+    #[test]
+    fn a_checkpoint_on_a_held_side_branch_moves_the_node_as_it_is_accepted() {
+        let (_dir, mut state) = test_state();
+        let key = crate::hybrid_signature::HybridSigningKey::from_parts(
+            ed25519_dalek::SigningKey::from_bytes(&[45; 32]),
+            &[46; 32],
+        )
+        .unwrap();
+        state.authority = Some(AuthorityKeys::cosigned(
+            checkpoint_authority::Cosigners::new(vec![key.verifying_key()], 1).unwrap(),
+        ));
+        let alice = Account::from_seed(&[47; 32], 3, 0).unwrap().address();
+        let mallory = Account::from_seed(&[48; 32], 3, 0).unwrap().address();
+        let t0 = 1_700_000_000;
+        let next = |parent: &Block, to: &Address, time: u64| {
+            let block = stark::mine(&state.storage, Profile::REGTEST, parent, to, vec![], time).unwrap();
+            let _ = apply_block(&state.storage, CHAIN, &block);
+            block
+        };
+        let genesis = next(&Profile::REGTEST.genesis_parent(), &alice, t0);
+        let two = next(&genesis, &alice, t0 + 120);
+        // Mallory's branch, 3 to 6, is the node's; ours, 3 to 5, lighter, aside.
+        let mut theirs = vec![two.clone()];
+        for k in 1..=4 {
+            let parent = theirs.last().unwrap().clone();
+            theirs.push(next(&parent, &mallory, t0 + 120 + 120 * k));
+        }
+        let mut ours = vec![two];
+        for k in 1..=3 {
+            let parent = ours.last().unwrap().clone();
+            ours.push(next(&parent, &alice, t0 + 121 + 120 * k));
+        }
+        assert_eq!(state.tip().unwrap().hash, theirs[4].header.hash);
+        let checkpoint = SignedCheckpoint::cosign(&key, 0, CHAIN, 4, &ours[2].header.hash);
+        assert_eq!(state.accept_checkpoint(&checkpoint), Ok(Acceptance::Accepted));
+        assert_eq!(state.tip().unwrap().hash, ours[3].header.hash);
+        assert!(state.follows(&checkpoint).unwrap());
+        stark::template(&state.storage, Profile::REGTEST, &ours[3], &alice, vec![], t0 + 121 + 120 * 4)
+            .unwrap();
     }
 }

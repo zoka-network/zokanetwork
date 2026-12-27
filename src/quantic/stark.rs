@@ -2295,12 +2295,15 @@ mod revision_final {
         validate_mainnet_checkpoint_history(&db, CHAIN).unwrap();
     }
 
-    /// AUDITORIA #17. The node holds both branches and the checkpoint lands on
-    /// the lighter one it keeps aside. Accepting it moves nothing: there is no
-    /// template on the node's tip (its miners stop) until a block of the
-    /// signed branch is applied again, a new one or a known one sent again.
+    /// The node holds both branches and the checkpoint lands on the lighter
+    /// one it keeps aside. Until 5.5.1 accepting it moved nothing: there was
+    /// no template on the node's tip (its miners stopped) until a block of
+    /// the signed branch was applied again (bug bounty #17). Now following
+    /// the checkpoint takes the node to the signed branch's best block at
+    /// once. Without the signed block in hand nothing moves, as before.
     #[test]
-    fn aud_17_a_checkpoint_on_a_stored_side_branch_waits_for_a_block() {
+    fn a_checkpoint_on_a_stored_side_branch_moves_the_node_at_once() {
+        use crate::state::chain::follow_accepted_checkpoint;
         let dir = tempfile::tempdir().unwrap();
         let db = RocksDbStorage::new(dir.path()).unwrap();
         let alice = Account::from_seed(&[86; 32], 3, 0).unwrap().address();
@@ -2324,21 +2327,26 @@ mod revision_final {
         // Control: before the checkpoint the node's tip has a template.
         assert!(template(&db, P, &tip, &mallory, vec![], T0 + 240 + 120 * 6).is_ok());
         checkpoint_at(&db, &ours[2]);
-        let paused = template(&db, P, &tip, &mallory, vec![], T0 + 240 + 120 * 6);
-        println!(
-            "AUD-17 after the checkpoint: tip h {} unchanged {}; template {:?}",
-            db.get_chain_height().unwrap(),
-            db.get_last_block_hash().unwrap() == tip.header.hash,
-            paused.as_ref().map(|b| b.header.block_height)
-        );
-        assert!(paused.is_err());
-        assert_eq!(db.get_last_block_hash().unwrap(), tip.header.hash);
-        // A known block of the signed branch sent again moves it.
-        let again = apply_block(&db, CHAIN, &ours[3]);
-        println!("AUD-17 known block 5 of the signed branch again: {:?}", again.as_ref().map(|h| h.height));
-        assert!(again.is_ok(), "{again:?}");
+        // The checkpoint alone leaves the tip without a template...
+        assert!(template(&db, P, &tip, &mallory, vec![], T0 + 240 + 120 * 6).is_err());
+        // ...and following it takes the node to the signed branch's best block.
+        let moved = follow_accepted_checkpoint(&db, CHAIN).unwrap();
+        assert_eq!(moved.map(|head| head.hash), Some(ours[3].header.hash.clone()));
         assert_eq!(db.get_last_block_hash().unwrap(), ours[3].header.hash);
         validate_mainnet_checkpoint_history(&db, CHAIN).unwrap();
+        assert!(template(&db, P, &ours[3], &alice, vec![], T0 + 241 + 120 * 4).is_ok());
+        assert!(follow_accepted_checkpoint(&db, CHAIN).unwrap().is_none(), "nothing more to follow");
+
+        // Control: a node without the signed block stays where it is, and
+        // waits for that block as before.
+        let bare_dir = tempfile::tempdir().unwrap();
+        let bare = RocksDbStorage::new(bare_dir.path()).unwrap();
+        for block in common.iter().chain(&theirs[1..]) {
+            apply_block(&bare, CHAIN, block).unwrap();
+        }
+        checkpoint_at(&bare, &ours[2]);
+        assert!(follow_accepted_checkpoint(&bare, CHAIN).unwrap().is_none());
+        assert_eq!(bare.get_last_block_hash().unwrap(), tip.header.hash);
     }
 
     /// AUDITORIA #21. Checkpoints have no lineage rule: a newer one that does

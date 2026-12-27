@@ -3767,6 +3767,9 @@ mod tests {
         std::env::remove_var(AUTHORITY_PASSWORD_ENV);
     }
 
+    /// A checkpoint on a block this node lacks pauses its mining until the
+    /// block comes; one on a lighter branch it already holds moves it there
+    /// as it is accepted, and mining goes on (bug bounty #17).
     #[tokio::test]
     async fn a_checkpoint_on_another_branch_pauses_mining_until_the_node_moves_to_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -3783,32 +3786,45 @@ mod tests {
                 stark::mine(&storage, P, &parent, &to, vec![], super::super::now_secs())
             })
         };
-        // A lighter branch from the genesis parent, then a checkpoint on it.
+        let accept = |checkpoint: SignedCheckpoint| {
+            with_state(&state, move |state| state.accept_checkpoint(&checkpoint))
+        };
+        // A lighter branch from the genesis parent, and a checkpoint on it
+        // before the node has its block.
         let side = mine_on(P.genesis_parent(), bob.clone()).await.unwrap().unwrap();
-        let shared = side.clone();
-        assert!(!with_state(&state, move |state| import_mined_locked(state, &shared))
-            .await
-            .unwrap());
         let checkpoint = signer.sign_all(&keys, CHAIN, 1, &side.header.hash).remove(0);
-        let accepted = checkpoint.clone();
-        with_state(&state, move |state| state.accept_checkpoint(&accepted))
-            .await
-            .unwrap();
+        accept(checkpoint.clone()).await.unwrap();
         let paused = mine_once(&state, alice.clone()).await.unwrap_err();
         assert!(paused.contains("mining paused"), "{paused}");
 
-        // The checkpointed branch wins with equal work as soon as it grows.
-        let next = mine_on(side, bob).await.unwrap().unwrap();
-        let shared = next.clone();
+        // The signed block arrives: the node goes there and mines on it.
+        let shared = side.clone();
         assert!(with_state(&state, move |state| import_mined_locked(state, &shared))
             .await
             .unwrap());
+        let signed = checkpoint.clone();
+        assert!(with_state(&state, move |state| state.follows(&signed))
+            .await
+            .unwrap());
+        let (resumed, canonical) = mine_once(&state, alice.clone()).await.unwrap();
+        assert!(canonical);
+        assert_eq!(resumed.header.prev_hash, side.header.hash);
+
+        // A block of a branch it holds aside, then a checkpoint on it: the
+        // node moves as it accepts it, with no block to wait for.
+        let aside = mine_on(side, bob).await.unwrap().unwrap();
+        let shared = aside.clone();
+        assert!(!with_state(&state, move |state| import_mined_locked(state, &shared))
+            .await
+            .unwrap());
+        let checkpoint = signer.sign_all(&keys, CHAIN, 2, &aside.header.hash).remove(0);
+        accept(checkpoint.clone()).await.unwrap();
         assert!(with_state(&state, move |state| state.follows(&checkpoint))
             .await
             .unwrap());
-        let (resumed, canonical) = mine_once(&state, alice).await.unwrap();
+        let (next, canonical) = mine_once(&state, alice).await.unwrap();
         assert!(canonical);
-        assert_eq!(resumed.header.prev_hash, next.header.hash);
+        assert_eq!(next.header.prev_hash, aside.header.hash);
     }
 
     /// The team's node signs once a peer confirms its tip; a follower gets the

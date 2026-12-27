@@ -712,6 +712,102 @@ fn maybe_promote_known_side_branch(
     Ok(None)
 }
 
+/// Move the node onto the branch of an accepted checkpoint that its canonical
+/// chain contradicts, when it already holds the signed block: the stored
+/// block of most work that descends from it becomes the tip, as if it had
+/// been sent again. Call it after accepting a checkpoint. Until 5.5.1 nothing
+/// moved until some block of the signed branch arrived (a new one, or a
+/// known one sent again), and meanwhile the node had no template on its tip:
+/// its miners paused for up to a block (bug bounty #17, 26/12/2026). Without
+/// the signed block in hand nothing changes: its branch moves the node as it
+/// comes. Local fork choice only: the same promotion a resend makes.
+pub fn follow_accepted_checkpoint(
+    storage: &RocksDbStorage,
+    chain_id: &str,
+) -> Result<Option<ChainHead>, ChainError> {
+    let (height, signed) = match validate_mainnet_checkpoint_history(storage, chain_id) {
+        Ok(()) => return Ok(None),
+        Err(ChainError::MainnetCheckpointMismatch { height, expected, .. }) => (height, expected),
+        Err(other) => return Err(other),
+    };
+    if get_block_meta(storage, &signed)?.is_none() {
+        return Ok(None);
+    }
+    let tip = heaviest_stored_descendant(storage, height, &signed)?;
+    let Some(block) = storage.get_block(&tip)? else {
+        return Ok(None);
+    };
+    let head = read_chain_head(storage)?;
+    maybe_promote_known_side_branch(storage, chain_id, &block, head.as_ref())
+}
+
+/// The validated block of most work whose branch holds `hash` at `height`
+/// (`hash` itself when nothing stored above descends from it). Every
+/// validated block, on any branch, has its metadata, so this is one pass over
+/// them and a few header reads: only for a checkpoint that lands on a side
+/// branch.
+fn heaviest_stored_descendant(
+    storage: &RocksDbStorage,
+    height: u64,
+    hash: &str,
+) -> Result<String, ChainError> {
+    const PREFIX: &str = "chain:block_meta:";
+    const PAGE: usize = 1024;
+    let work = get_block_meta(storage, hash)?.map_or(0, |meta| meta.cumulative_work);
+    let mut best = (work, hash.to_string());
+    let mut descends = std::collections::HashMap::from([(hash.to_string(), true)]);
+    let mut after: Option<String> = None;
+    loop {
+        let page = storage.raw_with_prefix(PREFIX, after.as_deref(), PAGE)?;
+        for (key, bytes) in &page {
+            let Ok(meta) = serde_json::from_slice::<BlockChainMeta>(bytes) else {
+                continue;
+            };
+            if meta.height <= height || meta.cumulative_work <= best.0 {
+                continue;
+            }
+            let candidate = &key[PREFIX.len()..];
+            if descends_from(storage, candidate, height, hash, &mut descends)? {
+                best = (meta.cumulative_work, candidate.to_string());
+            }
+        }
+        match page.last() {
+            Some((last, _)) if page.len() == PAGE => after = Some(last.clone()),
+            _ => break,
+        }
+    }
+    Ok(best.1)
+}
+
+/// Whether the branch of stored block `start` holds `hash` at `height`,
+/// walking headers down to that height; `memo` keeps every answer on the way.
+fn descends_from(
+    storage: &RocksDbStorage,
+    start: &str,
+    height: u64,
+    hash: &str,
+    memo: &mut std::collections::HashMap<String, bool>,
+) -> Result<bool, ChainError> {
+    let mut path = Vec::new();
+    let mut cursor = start.to_string();
+    let answer = loop {
+        if let Some(known) = memo.get(&cursor) {
+            break *known;
+        }
+        let Some(header) = storage.get_block_header(&cursor)? else {
+            break false;
+        };
+        if header.block_height <= height {
+            break header.block_height == height && cursor == hash;
+        }
+        path.push(std::mem::replace(&mut cursor, header.prev_hash));
+    };
+    for block in path {
+        memo.insert(block, answer);
+    }
+    Ok(answer)
+}
+
 /// Production ingress point. Derives the canonical expected difficulty
 /// from `mining::difficulty::expected_for_next_block(storage)` so that
 /// every node — miner or verifier — applies the same rule, then forwards
