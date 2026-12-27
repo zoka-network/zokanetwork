@@ -2063,7 +2063,7 @@ mod tests {
     /// paid once.
     #[test]
     fn a_reorganised_payment_stays_held_while_it_is_still_valid() {
-        let (mut fork, alice, hot, customer, mut hots, p1) = reorganised_withdrawal(true);
+        let (mut fork, alice, hot, customer, hots, p1) = reorganised_withdrawal(true);
         let held: Vec<[u8; 32]> = hots.pendings().iter().map(|p| p.txid).collect();
         assert_eq!(held, vec![p1.txid()], "held again after the reorganisation");
         assert!(!hots.history().iter().any(|m| m.txid == p1.txid()));
