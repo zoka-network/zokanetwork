@@ -1978,8 +1978,10 @@ async fn serve(options: Options) -> Result<(), String> {
         let transport = StreamTransport::new(None, Arc::new(SocksDialer { proxy })).map_err(err)?;
         stark_net::serve(state.clone(), identity, StreamOnly(transport)).await?
     } else if let Some((_, address)) = &stream_listen {
-        use crate::network::stream_transport::{AlsoStream, StreamTransport, TcpDialer};
-        let transport = StreamTransport::new(Some(address), Arc::new(TcpDialer)).map_err(err)?;
+        use crate::network::stream_transport::{AlsoStream, NoDialer, StreamTransport};
+        // Listen-only onion seeds accept inbound streams; they never dial out
+        // over plain TCP, so a peer descriptor cannot aim them at local IPs.
+        let transport = StreamTransport::new(Some(address), Arc::new(NoDialer)).map_err(err)?;
         stream_transport = Some(transport.clone());
         if relay {
             stark_net::serve_bound(state.clone(), identity, AlsoStream(crate::network::relays::ZokaN0, transport), p2p_bind).await?
