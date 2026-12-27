@@ -50,9 +50,14 @@ pub const MAX_ADDRESSES: u32 = 8;
 /// reads the chain again. 4 (5.1.1): each note keeps its transaction, its
 /// integrated-address tag and whether it is change, and several payments can
 /// be pending at once. 5 (bug bounty, 26/12/2026): the payments each block
-/// took off the pending list, to hold them again if that block is undone.
-/// A format-4 state is still read ([`StateV4`]).
+/// took off the pending list, to hold them again if that block is undone,
+/// and the hashes a signed checkpoint confirmed that a rewind undid. A
+/// format-4 state is still read ([`StateV4`]).
 pub(crate) const STATE_FORMAT: u8 = 5;
+/// Why a page that leaves the chain at or under the signed checkpoint the
+/// wallet confirmed is refused.
+const BELOW_CHECKPOINT: &str =
+    "the page leaves the chain under the checkpoint the team signed: read again from another source";
 
 /// A note the wallet received, spent or not.
 #[derive(Clone, Serialize, Deserialize)]
@@ -193,6 +198,11 @@ pub struct LightWallet {
     /// now holds again what the undone blocks dropped. Kept while those
     /// blocks can be undone ([`Self::forget_final_drops`]).
     dropped: Vec<(u32, Pending)>,
+    /// The hashes of the blocks above the state and at or under the signed
+    /// checkpoint (`verified`), oldest first: a rewind undid them, and the
+    /// pages read again up to the checkpoint must be these very blocks.
+    /// Empty while the state is at or above it ([`Self::keep_confirmed`]).
+    confirmed: VecDeque<(u32, String)>,
 }
 
 /// A state of format 4 (5.1.1 to 5.5.1), field by field: read to carry it
@@ -224,6 +234,7 @@ impl From<StateV4> for LightWallet {
             addresses: old.addresses,
             hurried: None,
             dropped: Vec::new(),
+            confirmed: VecDeque::new(),
         }
     }
 }
@@ -303,6 +314,7 @@ impl LightWallet {
             addresses: 1,
             hurried: None,
             dropped: Vec::new(),
+            confirmed: VecDeque::new(),
         })
     }
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
@@ -466,9 +478,25 @@ impl LightWallet {
     ) -> Result<(), Error> {
         for (block, opened) in blocks.iter().zip(opened) {
             if self.height() > 0 && block.prev_hash != self.current.hash {
+                // Bug bounty (26/12/2026): no proof of work is checked here,
+                // so a page server can serve any branch, however long. One
+                // that left the chain at or under the signed checkpoint the
+                // wallet confirmed took it back to its settled copy, lowered
+                // `verified` and showed the branch until another checkpoint
+                // came. Such a branch is not the chain: nothing is undone.
+                if self.height() <= self.verified {
+                    return Err(Error::Ledger(BELOW_CHECKPOINT));
+                }
                 return self.rewind();
             }
             check_shape(block, self.next())?;
+            if self
+                .confirmed
+                .front()
+                .is_some_and(|(at, hash)| *at == block.height && *hash != block.hash)
+            {
+                return Err(Error::Ledger(BELOW_CHECKPOINT));
+            }
             let hurry = block.height.saturating_add(EXACT_DEPTH) < self.tip;
             if let Err(e) = self
                 .add_block(accounts, block, opened, hurry)
@@ -477,6 +505,9 @@ impl LightWallet {
                 // A block that fails halfway leaves no trusted state.
                 self.rewind()?;
                 return Err(e);
+            }
+            while self.confirmed.front().is_some_and(|(at, _)| *at <= block.height) {
+                self.confirmed.pop_front();
             }
         }
         Ok(())
@@ -520,17 +551,38 @@ impl LightWallet {
     }
 
     /// Back to the last settled copy, or to nothing, with the payments the
-    /// undone blocks had dropped held again.
+    /// undone blocks had dropped held again and the signed checkpoint kept.
     fn rewind(&mut self) -> Result<(), Error> {
         self.hurried = None;
         self.recent = None;
-        self.current = match &self.settled {
+        let back = match &self.settled {
             Some(settled) => settled.clone(),
             None => State::new(self.network)?,
         };
-        self.verified = self.verified.min(self.height());
+        let undone = std::mem::replace(&mut self.current, back);
+        self.keep_confirmed(undone.hashes);
         self.restore_dropped();
         Ok(())
+    }
+
+    /// Bug bounty (26/12/2026): a rewind under the signed checkpoint used to
+    /// lower `verified` to the state's height. It now keeps it, with the
+    /// hashes of the undone blocks up to it (they were the signed chain's),
+    /// so the pages read again must bring the same blocks. If any of them
+    /// is unknown (a state read far past the checkpoint with no copy to go
+    /// back to), the checkpoint is given up as before, until the next one.
+    fn keep_confirmed(&mut self, undone: VecDeque<(u32, String)>) {
+        let (height, verified) = (self.height(), self.verified);
+        let mut kept: BTreeMap<u32, String> = std::mem::take(&mut self.confirmed).into_iter().collect();
+        for (at, hash) in undone {
+            kept.entry(at).or_insert(hash);
+        }
+        kept.retain(|at, _| *at > height && *at <= verified);
+        if kept.len() as u64 == u64::from(verified.saturating_sub(height)) {
+            self.confirmed = kept.into_iter().collect();
+        } else {
+            self.verified = height;
+        }
     }
 
     /// Check a checkpoint, whose signature the caller verified, against the
@@ -543,9 +595,20 @@ impl LightWallet {
             return Ok(false);
         };
         if read != hash {
-            self.settled = None;
+            if height > self.verified {
+                // The pages left the signed chain above the checkpoint the
+                // wallet confirmed before, which stands: back under the
+                // branch, to a copy at or under that checkpoint or to nothing.
+                if self.settled.as_ref().is_some_and(|s| s.ledger.height > self.verified) {
+                    self.settled = None;
+                }
+            } else {
+                // Two signed checkpoints that disagree: nothing read stands.
+                self.settled = None;
+                self.verified = 0;
+                self.confirmed.clear();
+            }
             self.rewind()?;
-            self.verified = 0;
             return Err(Error::Ledger(
                 "the pages do not match the chain the team signed: read again from another source",
             ));
@@ -555,9 +618,10 @@ impl LightWallet {
         Ok(true)
     }
 
-    /// See [`LightBalance::verified`].
+    /// See [`LightBalance::verified`]: never above what the wallet read (a
+    /// rewind keeps the checkpoint and reads up to it again).
     pub fn verified(&self) -> u32 {
-        self.verified
+        self.verified.min(self.height())
     }
 
     /// `block` passed [`check_shape`]; `opened` is what [`open_outputs`]
@@ -764,8 +828,8 @@ impl LightWallet {
         let Some(settled) = self.settled.as_ref().map(|s| s.ledger.height) else {
             return;
         };
-        let floor = if self.verified > 0 {
-            settled.min(self.verified)
+        let floor = if self.verified() > 0 {
+            settled.min(self.verified())
         } else {
             settled
         };
@@ -794,7 +858,7 @@ impl LightWallet {
             height: self.height(),
             tip: self.tip,
             pending: !self.pending.is_empty(),
-            verified: self.verified,
+            verified: self.verified(),
             ..LightBalance::default()
         };
         for owned in self.current.unspent() {
@@ -2111,15 +2175,18 @@ mod tests {
         assert_eq!(control, 20 * ATOMS, "a read that knows #1 from the start finds it");
     }
 
-    /// AUDIT (light wallet "fictitious chain"): a page server cannot hide or
-    /// forge an output inside the chain it serves (each block is checked
-    /// against its header; see `a_page_that_is_not_its_block_is_refused`),
-    /// but nothing checks proof of work: it can serve another branch, even
-    /// one that leaves the chain below a checkpoint the wallet confirmed. The
-    /// wallet goes back to its settled copy, lowers `verified` and shows the
-    /// branch until a signed checkpoint at a height it covers says otherwise.
+    /// Bug bounty (26/12/2026, light wallet "fictitious chain"): a page
+    /// server cannot hide or forge an output inside the chain it serves
+    /// (each block is checked against its header; see
+    /// `a_page_that_is_not_its_block_is_refused`), but nothing checks proof
+    /// of work: it can serve another branch, even one that leaves the chain
+    /// under a checkpoint the wallet confirmed. The wallet went back to its
+    /// settled copy, lowered `verified` and showed the branch until a signed
+    /// checkpoint at a height it covered said otherwise. Now such a page is
+    /// refused, at the tip and while the wallet reads again after a branch
+    /// change above the checkpoint, and the checkpoint stays.
     #[test]
-    fn audit_a_fake_branch_below_a_confirmed_checkpoint_is_shown_until_checked() {
+    fn a_fake_branch_under_a_confirmed_checkpoint_is_refused() {
         let alice = Account::from_seed(&[61; 32], NET, 0).unwrap();
         let shop = Account::from_seed(&[62; 32], NET, 0).unwrap();
         let mut chain = Chain::new();
@@ -2149,19 +2216,47 @@ mod tests {
             .unwrap();
         let mut fake = fork_point.clone();
         fake.mine(&alice, vec![fake_payment], 1);
-        for _ in 0..4 {
+        for _ in 0..6 {
             fake.mine(&alice, vec![], 1);
         }
-        shops.add_page(&shop, &fake.page(shops.next())).unwrap();
-        fake.sync(&mut shops, &shop);
-        let (verified, shown) = (shops.verified(), shops.balance().spendable_atoms);
-        eprintln!("AUDIT fake branch: verified {h} -> {verified}, spendable shown {shown} atoms");
-        assert!(verified < h, "the confirmed checkpoint was given up");
-        assert_eq!(shown, 1_000 * ATOMS, "the fake payment shows as spendable");
-
-        // The signed checkpoint at 6 catches it, if the wallet is given one.
-        assert!(shops.confirm_checkpoint(h, &real).is_err());
+        // At the tip: refused, nothing undone, the checkpoint kept.
+        assert!(shops.add_page(&shop, &fake.page(shops.next())).is_err());
+        assert_eq!((shops.height(), shops.verified()), (h, h));
         assert_eq!(shops.balance().spendable_atoms, 0);
+        assert_eq!(shops.balance().verified, h);
+
+        // Two blocks more on the real chain, and the server's branch goes
+        // past them: the wallet goes back (its state is above the
+        // checkpoint), but reading again it refuses the block 4 of the
+        // branch, which is not the one the checkpoint signed.
+        let at_checkpoint = chain.clone();
+        chain.mine(&alice, vec![], 0);
+        chain.mine(&alice, vec![], 0);
+        chain.sync(&mut shops, &shop);
+        assert_eq!(shops.height(), h + 2);
+        shops.add_page(&shop, &fake.page(shops.next())).unwrap();
+        assert!(shops.height() < h, "back under the branch");
+        let refused = shops.add_page(&shop, &fake.page(shops.next()));
+        assert!(refused.is_err());
+        assert_eq!(shops.height(), 3, "the blocks the branch shares with the chain");
+        assert_eq!(shops.balance().spendable_atoms, 0, "the fake payment never shows");
+        assert_eq!(shops.balance().verified, 3, "never above what it read");
+        // The real pages bring the signed blocks again: the checkpoint stands.
+        chain.sync(&mut shops, &shop);
+        assert_eq!((shops.height(), shops.verified()), (h + 2, h));
+        assert!(shops.confirm_checkpoint(h, &real).unwrap());
+
+        // Control: a branch change above the checkpoint is followed.
+        let mut reorganised = at_checkpoint;
+        for _ in 0..3 {
+            reorganised.mine(&alice, vec![], 2);
+        }
+        shops.add_page(&shop, &reorganised.page(shops.next())).unwrap();
+        reorganised.sync(&mut shops, &shop);
+        assert_eq!((shops.height(), shops.verified()), (h + 3, h));
+        let tip = reorganised.blocks.last().unwrap().hash.clone();
+        assert!(shops.confirm_checkpoint(h + 3, &tip).unwrap());
+        assert_eq!(shops.verified(), h + 3);
     }
 
     /// Bug bounty #24 (26/12/2026): a branch that is not authentic (no proof
