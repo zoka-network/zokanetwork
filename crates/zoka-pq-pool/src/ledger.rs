@@ -299,6 +299,29 @@ pub fn coinbase_outputs_allowed(network: u8, height: u32) -> usize {
     }
 }
 
+/// First block of the testnet where a coinbase must carry `Digest::ZERO` as
+/// its anchor (`ZB-SP2ZJ3`). Left `None` until a coordinated activation
+/// height is scheduled so running testnet nodes never fork unexpectedly.
+pub const TESTNET_COINBASE_ANCHOR_HEIGHT: Option<u32> = None;
+/// Low activation height on regtest so tests rehearse both before and after.
+pub const REGTEST_COINBASE_ANCHOR_HEIGHT: u32 = 8;
+
+/// First block of `network` where coinbase `statement.anchor` must be zero.
+/// Mainnet enforces it from block 1.
+pub fn coinbase_anchor_height(network: u8) -> Option<u32> {
+    match network {
+        2 => TESTNET_COINBASE_ANCHOR_HEIGHT,
+        3 => Some(REGTEST_COINBASE_ANCHOR_HEIGHT),
+        _ => Some(1),
+    }
+}
+
+/// Whether block `height` of `network` requires `statement.anchor == Digest::ZERO`
+/// on its coinbase.
+pub fn coinbase_zero_anchor_required(network: u8, height: u32) -> bool {
+    coinbase_anchor_height(network).is_some_and(|from| height >= from)
+}
+
 /// An incremental note tree: the left nodes that still wait for a right
 /// sibling, one per set bit of `count`. Enough to append and compute the root
 /// of the full tree, so a node keeps this per block instead of every note.

@@ -123,7 +123,7 @@ impl Transaction {
             if self.statement.commitments.len() > crate::ledger::coinbase_outputs_allowed(network, height) {
                 return Err(Error::Ledger("coinbase outputs"));
             }
-            return self.verify_coinbase();
+            return self.verify_coinbase(network, height);
         }
         // Which circuit a block of this height accepts is a consensus rule:
         // the network upgrade of `ledger::proof_v4_height`.
@@ -137,8 +137,13 @@ impl Transaction {
     /// the values add up to what the coinbase mints. A coinbase that pays
     /// several addresses gives each of them something: a note worth nothing
     /// would only weigh on every wallet that scans it.
-    fn verify_coinbase(&self) -> Result<(), Error> {
+    fn verify_coinbase(&self, network: u8, height: u32) -> Result<(), Error> {
         let s = &self.statement;
+        if crate::ledger::coinbase_zero_anchor_required(network, height)
+            && s.anchor != Digest::ZERO
+        {
+            return Err(Error::Ledger("coinbase anchor"));
+        }
         let shared = s.commitments.len() > 1;
         let mut total = 0u64;
         for (index, (cm, opening)) in s.commitments.iter().zip(&self.openings).enumerate() {
@@ -472,6 +477,37 @@ mod tests {
         }
         assert_eq!(coinbase_outputs_allowed(3, upgrade - 1), 1);
         assert_eq!(coinbase_outputs_allowed(3, upgrade), MAX_COINBASE_OUTPUTS);
+    }
+
+    #[test]
+    fn coinbase_requires_zero_anchor_once_activated() {
+        let alice = Account::from_seed(&[63; 32], 3, 0).unwrap();
+        let nonzero = Digest([7; crate::crypto::WORDS]);
+        let before = crate::ledger::REGTEST_COINBASE_ANCHOR_HEIGHT - 1;
+        let at = crate::ledger::REGTEST_COINBASE_ANCHOR_HEIGHT;
+
+        let mut cb_before = coinbase_paying(&[Payment::new(alice.address(), 12)], before).unwrap();
+        cb_before.statement.anchor = nonzero;
+        cb_before.statement.binding = cb_before.effects_digest().unwrap();
+        assert!(cb_before.verify(3, before).is_ok());
+
+        let mut cb_at = coinbase_paying(&[Payment::new(alice.address(), 12)], at).unwrap();
+        cb_at.statement.anchor = nonzero;
+        cb_at.statement.binding = cb_at.effects_digest().unwrap();
+        assert!(matches!(
+            cb_at.verify(3, at),
+            Err(Error::Ledger("coinbase anchor"))
+        ));
+
+        let valid_at = coinbase_paying(&[Payment::new(alice.address(), 12)], at).unwrap();
+        assert!(valid_at.verify(3, at).is_ok());
+
+        // Mainnet enforces zero anchor from block 1; testnet stays off until scheduled.
+        assert!(crate::ledger::coinbase_zero_anchor_required(1, 1));
+        assert_eq!(
+            crate::ledger::coinbase_zero_anchor_required(2, u32::MAX),
+            crate::ledger::TESTNET_COINBASE_ANCHOR_HEIGHT.is_some()
+        );
     }
 
     #[test]
