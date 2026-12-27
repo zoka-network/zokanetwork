@@ -374,6 +374,22 @@ async fn with_state<T: Send + 'static>(
     .map_err(err)?
 }
 
+/// [`with_state`] without the gate, for work that takes it only when it must:
+/// admitting a payment verifies its proof outside it (`NodeState::admit`).
+async fn with_work<T: Send + 'static>(
+    state: &NodeState,
+    action: impl FnOnce(&NodeState) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let permit = state.work.clone().acquire_owned().await.map_err(err)?;
+    let state = state.clone();
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        action(&state)
+    })
+    .await
+    .map_err(err)?
+}
+
 /// Caller holds the gate. Returns whether `block` became the canonical tip.
 pub(crate) fn import_mined_locked(state: &NodeState, block: &Block) -> Result<bool, String> {
     let (_, previous) = stark_net::tip_id(state)?;
@@ -840,11 +856,7 @@ async fn pull_mempool(
             Err(reason) if rejected(&reason) => continue,
             Err(reason) => return Err(reason),
         };
-        let accepted = with_state(state, move |state| {
-            let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
-            state.admit(&ledger, tx)
-        })
-        .await;
+        let accepted = with_work(state, move |state| state.admit(tx)).await;
         match accepted {
             Ok(()) => {}
             Err(reason) if reason.contains("already in mempool") => {}
@@ -3425,12 +3437,9 @@ mod tests {
         tokio::time::sleep(CYCLE_EVERY).await;
 
         let started = tokio::time::Instant::now();
-        with_state(&wallet.state, move |state| {
-            let ledger = stark::branch(&state.storage, state.profile, &tip(state)?)?;
-            state.admit(&ledger, payment)
-        })
-        .await
-        .unwrap();
+        with_work(&wallet.state, move |state| state.admit(payment))
+            .await
+            .unwrap();
         while !seed.state.mempool.lock().unwrap().contains(&id) {
             assert!(
                 started.elapsed() < CYCLE_EVERY / 2,

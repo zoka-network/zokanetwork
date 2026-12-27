@@ -92,8 +92,9 @@ const PUBLIC_WRITERS: usize = 2;
 /// A payment is about 2 MB (one input, two outputs, block 4079 of the
 /// testnet): a slow uplink takes a while to send one.
 const PUBLIC_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
-/// Payments relayed for every public client, and for each. One costs the
-/// node's gate the check of its STARK (about 15 ms).
+/// Payments relayed for every public client, and for each. One costs a
+/// public writer the check of its STARK, outside the node's gate since the
+/// bug bounty of 26/12/2026 (#18/F5).
 const SEND_RATE: f64 = 1.0 / 3.0;
 const SEND_BURST: f64 = 6.0;
 const CLIENT_SEND_RATE: f64 = 1.0 / 20.0;
@@ -176,14 +177,39 @@ impl NodeState {
         })
     }
 
-    /// Put a payment in the mempool, judged against `ledger`, and wake the
-    /// outbound sessions: they relay it now, not at their next cycle (load
-    /// test 13/12: a payment waited up to 5 s on each hop).
-    pub fn admit(&self, ledger: &impl LedgerState, tx: Transaction) -> Result<(), String> {
-        self.mempool
-            .lock()
-            .map_err(|_| "mempool poisoned")?
-            .insert(ledger, tx)?;
+    /// Put a payment in the mempool, judged against the canonical tip, and
+    /// wake the outbound sessions: they relay it now, not at their next cycle
+    /// (load test 13/12: a payment waited up to 5 s on each hop).
+    ///
+    /// Caller holds a permit that bounds this work (a crypto permit, or a
+    /// public writer's), and neither `gate` nor the mempool's lock: they are
+    /// taken here for the cheap checks only, before the proof and again
+    /// after it. Until 5.5.1 the proof was verified with both held,
+    /// ~130 ms, as long for a forged proof of the right shape, which costs
+    /// nothing to make: every such payment a peer sent froze the node's sync,
+    /// mining and API for that long (bug bounty #18/F5, 26/12/2026). Two
+    /// payments of the same note verified at once cannot both get in: the
+    /// checks after the proof run under the mempool's lock, and the second
+    /// finds the first there.
+    pub fn admit(&self, tx: Transaction) -> Result<(), String> {
+        let next_height = {
+            let _gate = self.gate.lock().map_err(|_| "node gate poisoned")?;
+            let ledger = stark::branch(&self.storage, self.profile, &self.tip()?)?;
+            self.mempool
+                .lock()
+                .map_err(|_| "mempool poisoned")?
+                .precheck(&ledger, &tx)?;
+            ledger.height().checked_add(1).ok_or("STARK height overflow")?
+        };
+        let proved = stark::ProvedTransfer::verify(tx, self.profile.network, next_height)?;
+        {
+            let _gate = self.gate.lock().map_err(|_| "node gate poisoned")?;
+            let ledger = stark::branch(&self.storage, self.profile, &self.tip()?)?;
+            self.mempool
+                .lock()
+                .map_err(|_| "mempool poisoned")?
+                .insert_proved(&ledger, proved)?;
+        }
         self.arrivals.send_modify(|n| *n = n.wrapping_add(1));
         Ok(())
     }
@@ -968,7 +994,7 @@ async fn public_status(
             .latest_checkpoint()
             .map_err(ApiError::internal)?
             .map(|cp| serde_json::json!({"height":cp.height,"block_hash":cp.block_hash}));
-        let peers = state.peers.status();
+        let peers = state.peers.status(u64::from(ledger.height));
         let addresses = stark_directory::count(&state.storage).map_err(directory_error)?;
         json_response(StatusCode::OK, &serde_json::json!({
             "chain_id":state.profile.chain_id,"ticker":state.profile.ticker(),
@@ -1034,7 +1060,7 @@ async fn status(
         let height = u64::from(ledger.height);
         // How far the network is, as its peers tell: an exchange's wallet
         // trusts its balance only while its node is in step.
-        let peers = state.peers.status();
+        let peers = state.peers.status(height);
         let network_height = peers["best_height"].as_u64().unwrap_or(0).max(height);
         json_response(StatusCode::OK, &serde_json::json!({
             "chain_id":state.profile.chain_id,"ticker":state.profile.ticker(),"pool_version":2,
@@ -1649,16 +1675,46 @@ async fn block_stats(
 ) -> ApiResult<Response> {
     let count = query.count.unwrap_or(180).clamp(1, MAX_STATS_BLOCKS);
     blocking(permit, move || {
-        let _gate = state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"))?;
+        // A chain that moves under the reading shows as a block whose parent
+        // is not the one before it: the reading starts over, twice at most.
+        for _ in 0..3 {
+            if let Some(body) = read_block_stats(&state, count, query.before)? {
+                return Ok(cached(json_response(StatusCode::OK, &body)?, "public, max-age=30"));
+            }
+        }
+        Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the chain changed while it was being read; retry",
+        ))
+    })
+    .await
+}
+
+/// What [`block_stats`] answers, or None when the canonical chain changed
+/// between two of its blocks. The gate is taken only to find which block is
+/// canonical at each height, a point read; the block itself, ~13 MB when
+/// full, is read outside it: a body is stored under its hash and never
+/// changes. Until 5.5.1 one request of 30 bytes for 720 full blocks held the
+/// gate ~14 s, every peer, miner and local request of the node waiting (bug
+/// bounty, 26/12/2026). It also stops once [`PUBLIC_TIMEOUT`] has passed, when
+/// the client is gone.
+fn read_block_stats(
+    state: &NodeState,
+    count: u64,
+    before: Option<u64>,
+) -> ApiResult<Option<serde_json::Value>> {
+    let started = std::time::Instant::now();
+    let gate = || state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"));
+    let (tip, start, end, anchor, mut parent) = {
+        let _gate = gate()?;
         let tip = state.storage.get_chain_height().map_err(ApiError::internal)?;
-        let end = query.before.map_or(tip, |before| before.saturating_sub(1)).min(tip);
+        let end = before.map_or(tip, |before| before.saturating_sub(1)).min(tip);
         if end < super::GENESIS_HEIGHT {
-            let body = serde_json::json!({"height":tip,"blocks":[]});
-            return Ok(cached(json_response(StatusCode::OK, &body)?, "public, max-age=30"));
+            return Ok(Some(serde_json::json!({"height":tip,"blocks":[]})));
         }
         let start = end.saturating_sub(count - 1).max(super::GENESIS_HEIGHT);
-        let anchor = anchor_time(&state)?;
-        let mut parent = if start == super::GENESIS_HEIGHT {
+        let anchor = anchor_time(state)?;
+        let parent = if start == super::GENESIS_HEIGHT {
             state.profile.genesis_parent().header
         } else {
             state
@@ -1667,29 +1723,43 @@ async fn block_stats(
                 .map_err(ApiError::internal)?
                 .ok_or_else(|| ApiError::internal("a canonical block is missing"))?
         };
-        let mut entries = Vec::with_capacity((end - start + 1) as usize);
-        for height in start..=end {
-            let block = state
-                .storage
-                .get_canonical_block_by_height(height)
-                .map_err(ApiError::internal)?
-                .ok_or_else(|| ApiError::internal("a canonical block is missing"))?;
-            let target = target_after(&state, &parent, anchor)?;
-            let interval = (height > super::GENESIS_HEIGHT)
-                .then(|| block.header.timestamp.saturating_sub(parent.timestamp));
-            entries.push(serde_json::json!({
-                "height":height,"timestamp":block.header.timestamp,"interval_secs":interval,
-                "difficulty_bits":difficulty::bits_of_target(&target),
-                "hashrate_estimate_hps":difficulty::network_hashrate_for_target(&target),
-                "transactions":block.quantic_transactions.len(),
-                "size_bytes":block.quantic_transactions.iter().map(Vec::len).sum::<usize>(),
-            }));
-            parent = block.header;
+        (tip, start, end, anchor, parent)
+    };
+    let mut entries = Vec::with_capacity((end - start + 1) as usize);
+    for height in start..=end {
+        if started.elapsed() > PUBLIC_TIMEOUT {
+            return Err(ApiError::new(
+                StatusCode::REQUEST_TIMEOUT,
+                "request deadline exceeded",
+            ));
         }
-        let body = serde_json::json!({"height":tip,"blocks":entries});
-        Ok(cached(json_response(StatusCode::OK, &body)?, "public, max-age=30"))
-    })
-    .await
+        let hash = {
+            let _gate = gate()?;
+            state
+                .storage
+                .get_canonical_block_hash_at_height(height)
+                .map_err(ApiError::internal)?
+        };
+        let block = match hash {
+            Some(hash) => state.storage.get_block(&hash).map_err(ApiError::internal)?,
+            None => None,
+        };
+        let Some(block) = block.filter(|block| block.header.prev_hash == parent.hash) else {
+            return Ok(None);
+        };
+        let target = target_after(state, &parent, anchor)?;
+        let interval = (height > super::GENESIS_HEIGHT)
+            .then(|| block.header.timestamp.saturating_sub(parent.timestamp));
+        entries.push(serde_json::json!({
+            "height":height,"timestamp":block.header.timestamp,"interval_secs":interval,
+            "difficulty_bits":difficulty::bits_of_target(&target),
+            "hashrate_estimate_hps":difficulty::network_hashrate_for_target(&target),
+            "transactions":block.quantic_transactions.len(),
+            "size_bytes":block.quantic_transactions.iter().map(Vec::len).sum::<usize>(),
+        }));
+        parent = block.header;
+    }
+    Ok(Some(serde_json::json!({"height":tip,"blocks":entries})))
 }
 
 #[derive(Deserialize)]
@@ -1991,7 +2061,7 @@ async fn supply_max() -> Response {
 pub fn record_network_sample(state: &NodeState) -> Result<(), String> {
     let tip = state.tip()?;
     let next = child_target(state, &tip).map_err(|e| e.message)?;
-    let peers = state.peers.status();
+    let peers = state.peers.status(tip.block_height);
     let mempool = state.mempool.lock().map_err(|_| "mempool poisoned")?.len();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2043,22 +2113,29 @@ async fn submit_transaction(
     content_type(&headers, "application/octet-stream")?;
     blocking(permit, move || {
         let tx = Transaction::decode(&body).map_err(ApiError::invalid)?;
-        let id = hex::encode(tx.txid());
-        let _gate = state
-            .gate
-            .lock()
-            .map_err(|_| ApiError::internal("node gate poisoned"))?;
+        let txid = tx.txid();
+        let id = hex::encode(txid);
+        let held = |state: &NodeState| -> ApiResult<bool> {
+            Ok(state
+                .mempool
+                .lock()
+                .map_err(|_| ApiError::internal("mempool poisoned"))?
+                .contains(&txid))
+        };
         // Retrying an upload after a lost response must acknowledge the same
         // payment, not turn it into a rejection that frees the wallet's notes.
-        if state.mempool.lock().map_err(|_| ApiError::internal("mempool poisoned"))?
-            .contains(&tx.txid())
-        {
-            return json_response(StatusCode::OK,
-                &serde_json::json!({"txid":id,"accepted":true,"already_known":true}));
+        let known = || {
+            json_response(StatusCode::OK,
+                &serde_json::json!({"txid":id,"accepted":true,"already_known":true}))
+        };
+        if held(&state)? {
+            return known();
         }
-        let tip = current_tip(state.profile, &state.storage)?;
-        let ledger = stark::branch(&state.storage, state.profile, &tip).map_err(ApiError::internal)?;
-        state.admit(&ledger, tx).map_err(ApiError::invalid)?;
+        // The proof is verified without the gate (`NodeState::admit`): the
+        // same payment may have come in meanwhile, by a peer or a retry.
+        if let Err(reason) = state.admit(tx) {
+            return if held(&state)? { known() } else { Err(ApiError::invalid(reason)) };
+        }
         json_response(
             StatusCode::ACCEPTED,
             &serde_json::json!({"txid":id,"accepted":true}),
@@ -3904,5 +3981,134 @@ mod tests {
         assert!(state.follows(&checkpoint).unwrap());
         stark::template(&state.storage, Profile::REGTEST, &ours[3], &alice, vec![], t0 + 121 + 120 * 4)
             .unwrap();
+    }
+}
+
+/// Prueba de la auditoría de disponibilidad (26/12/2026): cuánto tiene
+/// tomado el gate del nodo un GET público sobre bloques grandes. Hasta la
+/// 5.5.1 `/blocks/stats` lo tenía tomado mientras leía todos sus bloques.
+#[cfg(test)]
+mod aud_disponibilidad {
+    use super::*;
+    use axum::body::Body;
+    use rand::RngCore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+    use tower::ServiceExt;
+
+    /// Saves `count` synthetic blocks of 16 transactions of `tx_bytes`
+    /// random bytes each, then times the public reads through
+    /// `public_router` while a thread measures the longest wait for the
+    /// node's gate. Returns what `/blocks/stats` took and that longest wait.
+    async fn reads_over(count: u64, tx_bytes: usize, label: &str) -> (Duration, Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(RocksDbStorage::new(dir.path()).unwrap());
+        storage
+            .put_raw(DB_MARKER, Profile::REGTEST.chain_id.as_bytes().to_vec())
+            .unwrap();
+        let state = NodeState::new(storage.clone()).unwrap();
+        let mut parent = Profile::REGTEST.genesis_parent();
+        let mut rng = rand::thread_rng();
+        let t = Instant::now();
+        for height in 1..=count {
+            let mut block = parent.clone();
+            block.header.block_height = height;
+            block.header.prev_hash = parent.header.hash.clone();
+            block.header.timestamp = 1_700_000_000 + 120 * height;
+            block.header.hash = format!("{:064x}", 0xa0d0_0000u64 + height);
+            block.quantic_transactions = (0..16)
+                .map(|_| {
+                    let mut tx = vec![0u8; tx_bytes];
+                    rng.fill_bytes(&mut tx);
+                    tx
+                })
+                .collect();
+            storage.save_block(&block).unwrap();
+            parent = block;
+        }
+        storage.set_chain_height(count).unwrap();
+        eprintln!(
+            "AUD API [{label}] {count} bloques sintéticos de {} KB guardados en {:?}",
+            16 * tx_bytes / 1000,
+            t.elapsed()
+        );
+        let app = public_router(state.clone());
+        let mut stats = None;
+        for uri in [
+            format!("/blocks/stats?count={count}"),
+            "/blocks/recent?count=25".to_string(),
+            format!("/blocks/{count}/summary"),
+            "/mining".to_string(),
+            format!("/transactions/{}", "ab".repeat(32)),
+        ] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let probe = {
+                let state = state.clone();
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    let mut worst = Duration::ZERO;
+                    while !stop.load(Ordering::Relaxed) {
+                        let t = Instant::now();
+                        drop(state.gate.lock().unwrap());
+                        worst = worst.max(t.elapsed());
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    worst
+                })
+            };
+            let t = Instant::now();
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(&uri)
+                        .header("cf-connecting-ip", "198.51.100.7")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let took = t.elapsed();
+            let body = axum::body::to_bytes(response.into_body(), 1 << 24).await.unwrap();
+            stop.store(true, Ordering::Relaxed);
+            let worst = probe.join().unwrap();
+            eprintln!(
+                "AUD API [{label}] {uri}: {status} en {took:?} ({} bytes); el gate del nodo estuvo tomado hasta {worst:?} seguidos",
+                body.len()
+            );
+            if uri.starts_with("/blocks/stats") {
+                assert_eq!(status, StatusCode::OK);
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["blocks"].as_array().unwrap().len() as u64, count);
+                stats = Some((took, worst));
+            }
+        }
+        // What a P2P GET_BLOCK does under the gate (stark_net::handle_request).
+        let t = Instant::now();
+        let block = storage.get_canonical_block_by_height(count).unwrap().unwrap();
+        let read = t.elapsed();
+        let json = serde_json::to_vec(&block).unwrap();
+        eprintln!(
+            "AUD P2P [{label}] GET_BLOCK bajo el gate: leer {read:?}, total con JSON {:?}, respuesta de {} KB",
+            t.elapsed(),
+            json.len() >> 10
+        );
+        stats.unwrap()
+    }
+
+    /// `/blocks/stats` over 24 full blocks: since the fix the gate is taken
+    /// only to find each canonical block, never while one is read, so it
+    /// stays taken a small part of the whole request (until 5.5.1, all of it).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn block_stats_release_the_gate_between_full_blocks() {
+        let (took, worst) = reads_over(24, 800_000, "bloques llenos").await;
+        assert!(worst * 3 < took, "the gate was held {worst:?} of {took:?}");
+    }
+
+    /// Control: the same reads over blocks of today's size.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn public_reads_small_blocks_control() {
+        reads_over(40, 200, "bloques chicos").await;
     }
 }
