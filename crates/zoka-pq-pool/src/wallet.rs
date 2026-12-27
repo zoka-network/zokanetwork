@@ -1020,4 +1020,54 @@ mod tests {
         // Bob, who pays alice, can only guess: his own mark is not hers.
         assert!(!open(&bob.change_memo(rho), &bob, rho));
     }
+
+
+    /// AUDIT NUEVO-B: one changed character of a full, short, public or
+    /// integrated address. Every Base58 position, every other Base58 letter:
+    /// how many of those texts still decode as an address.
+    #[test]
+    fn audit_nuevo_b_one_changed_character_is_refused() {
+        const ALPHABET: &str = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        let mutants = |text: &str, prefix: &str, step: usize| -> Vec<String> {
+            let body: Vec<char> = text[prefix.len()..].chars().collect();
+            let mut out = Vec::new();
+            for i in (0..body.len()).step_by(step) {
+                for c in ALPHABET.chars().filter(|&c| c != body[i]) {
+                    let mut changed = body.clone();
+                    changed[i] = c;
+                    out.push(format!("{prefix}{}", changed.into_iter().collect::<String>()));
+                }
+            }
+            out
+        };
+        for network in [1u8, 2] {
+            let account = Account::from_seed(&[91; 32], network, 0).unwrap();
+            let full = account.address();
+            let text = full.encode().unwrap();
+            // The full form is ~1,750 characters: every 7th position, all letters.
+            let tried = mutants(&text, full_prefix(network), 7);
+            let passed = tried.iter().filter(|t| Address::decode(t, network).is_ok()).count();
+            let short = full.short().unwrap();
+            let tried_short = mutants(&short, address_prefix(network), 1);
+            let passed_short = tried_short.iter().filter(|t| ShortAddress::decode(t, network).is_ok()).count();
+            let integrated = crate::integrated::IntegratedAddress::new(full.short_address().unwrap(), 4242).encode();
+            let int_prefix = if network == 1 { address_prefix(1) } else { crate::integrated::integrated_prefix(network) };
+            let tried_int = mutants(&integrated, int_prefix, 1);
+            let passed_int = tried_int
+                .iter()
+                .filter(|t| crate::integrated::IntegratedAddress::decode(t, network).is_ok())
+                .count();
+            eprintln!(
+                "AUDIT NUEVO-B network {network}: full {passed}/{} decoded, short {passed_short}/{} decoded, integrated {passed_int}/{} decoded",
+                tried.len(), tried_short.len(), tried_int.len()
+            );
+            assert_eq!((passed, passed_short, passed_int), (0, 0, 0));
+            // Control: the texts themselves decode, and a short one matches
+            // only its own full address.
+            assert!(Address::decode(&text, network).is_ok());
+            let other = Account::from_seed(&[92; 32], network, 0).unwrap().address();
+            assert!(full.short_address().unwrap().matches(&full));
+            assert!(!full.short_address().unwrap().matches(&other));
+        }
+    }
 }
