@@ -939,11 +939,14 @@ mod tests {
         assert_eq!(spend.value, full.balance().balance_atoms);
     }
 
-    /// AUDIT (exported view key and extra addresses): a view key, full or
-    /// incoming, is one address's (`show-view-key` exports address 0's). A
-    /// payment to the same seed's address #1 is invisible to it.
+    /// Bug bounty (26/12/2026, exported view key and extra addresses): a
+    /// view key, full or incoming, is one address's, and a payment to the
+    /// same seed's address #1 is invisible to address 0's. `show-view-key`
+    /// exported address 0's as the whole wallet's; it now takes `--index N`
+    /// and says which address the key covers (see
+    /// `a_view_key_is_shown_for_each_address` in the wallet CLI).
     #[test]
-    fn audit_a_view_key_covers_one_address_only() {
+    fn a_view_key_covers_one_address_only() {
         let seed = [34; 32];
         let main = Account::from_seed(&seed, 2, 0).unwrap();
         let extra = Account::from_seed(&seed, 2, 1).unwrap();
@@ -966,11 +969,10 @@ mod tests {
         let by_extra = seen(extra.incoming_view_key().unwrap());
         let mut full = Viewer::new(main.view_key().unwrap());
         full.add_page(&page).unwrap();
-        eprintln!(
-            "AUDIT view key per address: address 0's incoming key sees {by_main}, its full key {}; address 1's key sees {by_extra}",
-            full.balance().received_atoms
-        );
-        assert_eq!((by_main, full.balance().received_atoms, by_extra), (0, 0, 40));
+        let mut full_extra = Viewer::new(extra.view_key().unwrap());
+        full_extra.add_page(&page).unwrap();
+        assert_eq!((by_main, full.balance().received_atoms), (0, 0));
+        assert_eq!((by_extra, full_extra.balance().received_atoms), (40, 40));
     }
 
     /// The change of `owner`, marked as [`crate::transaction::transfer`]

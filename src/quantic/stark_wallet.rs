@@ -51,7 +51,7 @@ use super::{
 };
 use crate::economics::{format_zka_amount, parse_zka_amount};
 
-const USAGE: &str = "usage: zoka quantic-pq-wallet <new|generate-phrase|restore|address|addresses|new-address|publish-address|integrated-address|parse-address|list|balance|history|estimate-fee|send|show-phrase|show-view-key|change-password|backup|import-backup> --network testnet|mainnet|regtest --dir DIR [--name WALLET | --address ITS_ADDRESS] [--password-env VAR | --password-file FILE | --password-stdin] [--api http://127.0.0.1:9140 (mainnet: 9240)] [history: --limit N] [show-view-key: --incoming] [restore: --phrase-env VAR or the phrase on stdin] [restore: --addresses N (1 to 8, default 1)] [estimate-fee and send: --amount COINS (ZKA; ZOKA on the mainnet)] [send: --to FULL_SHORT_OR_INTEGRATED [--memo TEXT]] [integrated-address: --tag N] [parse-address: --address TEXT] [change-password: --new-password-env VAR] [backup: --out FILE] [import-backup: --file FILE] [--json]";
+const USAGE: &str = "usage: zoka quantic-pq-wallet <new|generate-phrase|restore|address|addresses|new-address|publish-address|integrated-address|parse-address|list|balance|history|estimate-fee|send|show-phrase|show-view-key|change-password|backup|import-backup> --network testnet|mainnet|regtest --dir DIR [--name WALLET | --address ITS_ADDRESS] [--password-env VAR | --password-file FILE | --password-stdin] [--api http://127.0.0.1:9140 (mainnet: 9240)] [history: --limit N] [show-view-key: --incoming] [show-view-key: --index N] [restore: --phrase-env VAR or the phrase on stdin] [restore: --addresses N (1 to 8, default 1)] [estimate-fee and send: --amount COINS (ZKA; ZOKA on the mainnet)] [send: --to FULL_SHORT_OR_INTEGRATED [--memo TEXT]] [integrated-address: --tag N] [parse-address: --address TEXT] [change-password: --new-password-env VAR] [backup: --out FILE] [import-backup: --file FILE] [--json]";
 const DEFAULT_API: &str = "http://127.0.0.1:9140";
 /// The node API a wallet of `profile` asks without `--api`: 9140 on the
 /// testnet (and regtest), 9240 on the mainnet, as `Profile::default_api`.
@@ -1061,22 +1061,40 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
             let password = required_password(args)?;
             // `--incoming`: the half of the key that reads what arrives.
             let incoming = flag(args, "--incoming");
-            let key = blocking(move || {
-                let (account, _) = stark_cli::open_wallet(&path, &password)?;
-                Ok(Zeroizing::new(if incoming {
+            // `--index N`: the key of another of the wallet's addresses. Bug
+            // bounty (26/12/2026): each address has its own key, and the one
+            // of the main address was shown as the whole wallet's.
+            let index: u32 = match option(args, "--index") {
+                None => 0,
+                Some(text) => text.parse().map_err(|_| "--index must be a number")?,
+            };
+            let (key, count) = blocking(move || {
+                let (mut accounts, _) = stark_cli::open_wallet_accounts(&path, &password)?;
+                let count = accounts.len() as u32;
+                if index >= count {
+                    return Err(format!(
+                        "the wallet has {count} address(es): --index 0 to {}",
+                        count - 1
+                    ));
+                }
+                let account = accounts.swap_remove(index as usize);
+                let key = Zeroizing::new(if incoming {
                     account.incoming_view_key().map_err(error)?.encode()
                 } else {
                     account.view_key().map_err(error)?.encode()
-                }))
+                });
+                Ok((key, count))
             })
             .await?;
-            Ok(if incoming {
-                json!({"name":name,"view_key":key.as_str(),"kind":"incoming",
-                    "note":"whoever holds this key sees what this wallet receives, with amounts and memos; it does not see what the wallet spends or its balance, and it cannot spend"})
-            } else {
-                json!({"name":name,"view_key":key.as_str(),"kind":"full",
-                    "note":"whoever holds this key sees every payment and the balance of this wallet; it cannot spend"})
-            })
+            let note = match (incoming, count) {
+                (true, 1) => "whoever holds this key sees what this wallet receives, with amounts and memos; it does not see what the wallet spends or its balance, and it cannot spend".to_string(),
+                (false, 1) => "whoever holds this key sees every payment and the balance of this wallet; it cannot spend".to_string(),
+                (true, _) => format!("whoever holds this key sees what address {index} of this wallet receives, with amounts and memos, and nothing of its other addresses (the wallet has {count}, each with its own key: --index 0 to {}); it does not see what the wallet spends or its balance, and it cannot spend", count - 1),
+                (false, _) => format!("whoever holds this key sees the payments and the balance of address {index} of this wallet only (the wallet has {count}, each with its own key: --index 0 to {}); it cannot spend", count - 1),
+            };
+            let kind = if incoming { "incoming" } else { "full" };
+            Ok(json!({"name":name,"view_key":key.as_str(),"kind":kind,"index":index,
+                "addresses":count,"note":note}))
         }
         "change-password" => {
             let (name, path) = store.select(args)?;
@@ -1538,6 +1556,46 @@ mod tests {
         }
         assert!(stark_cli::add_address(&file, "a test password").is_err());
         assert!(act("new-address", &with(dir.path(), &closed)).await.is_err());
+    }
+
+    /// Bug bounty (26/12/2026): each address has its own view key, and
+    /// `show-view-key` showed the main one's as the whole wallet's. With
+    /// `--index N` it shows any address's, and with more than one address
+    /// it says which one the key covers. One address: as before.
+    #[tokio::test]
+    async fn a_view_key_is_shown_for_each_address() {
+        let dir = tempfile::tempdir().unwrap();
+        act("new", &with(dir.path(), &["--name", "alice"])).await.unwrap();
+        let file = dir.path().join("wallets").join("alice.json");
+        let only = act("show-view-key", &with(dir.path(), &["--name", "alice"])).await.unwrap();
+        assert_eq!((only["index"].clone(), only["addresses"].clone()), (json!(0), json!(1)));
+        assert_eq!(
+            only["note"],
+            "whoever holds this key sees every payment and the balance of this wallet; it cannot spend"
+        );
+        assert!(act("show-view-key", &with(dir.path(), &["--name", "alice", "--index", "1"])).await.is_err());
+
+        let closed = ["--name", "alice", "--api", "http://127.0.0.1:9"];
+        act("new-address", &with(dir.path(), &closed)).await.unwrap();
+        let (accounts, _) = stark_cli::open_wallet_accounts(&file, "a test password").unwrap();
+        for (index, account) in accounts.iter().enumerate() {
+            let index = index.to_string();
+            let at = ["--name", "alice", "--index", index.as_str()];
+            let full = act("show-view-key", &with(dir.path(), &at)).await.unwrap();
+            assert_eq!(full["view_key"], account.view_key().unwrap().encode().as_str());
+            assert_eq!((full["kind"].clone(), full["addresses"].clone()), (json!("full"), json!(2)));
+            let note = full["note"].as_str().unwrap();
+            assert!(note.contains(&format!("address {index} of this wallet only")) && note.contains("--index 0 to 1"), "{note}");
+            let incoming = act("show-view-key", &[with(dir.path(), &at), args(&["--incoming"])].concat())
+                .await
+                .unwrap();
+            assert_eq!(incoming["view_key"], account.incoming_view_key().unwrap().encode().as_str());
+            assert!(incoming["note"].as_str().unwrap().contains(&format!("address {index} of this wallet")));
+        }
+        let main = act("show-view-key", &with(dir.path(), &["--name", "alice"])).await.unwrap();
+        assert_eq!(main["view_key"], accounts[0].view_key().unwrap().encode().as_str());
+        assert!(act("show-view-key", &with(dir.path(), &["--name", "alice", "--index", "2"])).await.is_err());
+        assert!(act("show-view-key", &with(dir.path(), &["--name", "alice", "--index", "one"])).await.is_err());
     }
 
     /// Bug bounty ZQ-12 (26/12/2026): a restore read for the main address
