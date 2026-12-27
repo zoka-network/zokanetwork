@@ -58,7 +58,8 @@ use crate::quantic::{
         ledger::ATOMS,
         light::PAYMENT_LIFETIME,
         model::MAX_INPUTS,
-        scan::{IncomingViewer, ScanPage, MAX_SCAN_BLOCKS, MAX_SCAN_PAGE_BYTES},
+        commitment::block_hash,
+        scan::{IncomingViewer, ScanPage2, MAX_SCAN_BLOCKS, MAX_SCAN_PAGE_BYTES},
         wallet::IncomingViewKey,
     },
     stark_peers::MINING_SYNC_SLACK,
@@ -97,6 +98,20 @@ const WATCH_ONLY: i64 = -32007;
 const WATCH_REREAD: u32 = 100;
 /// Pages a watch-only server reads per sync, like the light wallet.
 const WATCH_PAGE_BUDGET: usize = 400;
+/// Hashes of the last blocks a watch-only server read, to link the next
+/// block read to them and to check a checkpoint against them.
+const WATCH_HASHES: u32 = 1024;
+/// Times a watch-only server reads again in one sync when the node's blocks
+/// change under it.
+const WATCH_ATTEMPTS: usize = 3;
+
+/// What a watch-only server does when a page does not follow what it read.
+enum Reread {
+    /// Read again from above this block.
+    From(u32),
+    /// Stop this sync, for this reason.
+    Stop(String),
+}
 
 type RpcResult = Result<Value, (i64, String)>;
 
@@ -637,7 +652,13 @@ pub(crate) struct Watcher {
     short: ShortAddress,
     full: String,
     node: NodeView,
+    /// The highest checkpoint of the node whose block is the one this server
+    /// read at that height: what is final.
     checkpoint: u32,
+    /// The hash of each block read at or above `checkpoint`, and of the last
+    /// [`WATCH_HASHES`] blocks: what the next block read has to name as its
+    /// parent, and what a checkpoint is checked against.
+    hashes: BTreeMap<u32, String>,
     lag: Option<String>,
 }
 
@@ -656,6 +677,7 @@ impl Watcher {
             api,
             node: NodeView::default(),
             checkpoint: 0,
+            hashes: BTreeMap::new(),
             lag: None,
         };
         opened.sync();
@@ -670,9 +692,24 @@ impl Watcher {
         self.lag = self.read();
     }
 
-    /// El estado del nodo y los bloques nuevos. Sobre el último checkpoint
-    /// (o los últimos [`WATCH_REREAD`] bloques) vuelve a leer en cada vuelta:
-    /// un nodo que cambió de rama sirve ahí otros bloques.
+    /// Forget what was read above block `height`, to read it again.
+    fn rewind(&mut self, height: u32) {
+        self.viewer.rewind(height);
+        self.hashes.retain(|at, _| *at <= height);
+    }
+
+    /// The node's status and the new blocks, as `/scan2` pages: each block
+    /// with its header, whose hash is checked, and its parent's hash.
+    ///
+    /// Bug bounty ZQ-06(f) (26/12/2026): this server read `/scan` pages,
+    /// without parents, went back only to the height of the node's checkpoint
+    /// and called final everything at or below it, without checking that the
+    /// blocks it had read there were that checkpoint's branch. A deposit of
+    /// a branch the node had left (while this server missed a few syncs)
+    /// stayed, and turned final. Now a block has to name the last one read
+    /// as its parent, a checkpoint is final only if its hash is the one read
+    /// at its height, and if either fails the server reads again from the
+    /// last checkpoint it did confirm (or from the start).
     fn read(&mut self) -> Option<String> {
         let status = match api_json(&self.api, "GET", "/status", None, Duration::from_secs(20)) {
             Ok((200, status)) => status,
@@ -683,36 +720,122 @@ impl Watcher {
             return Some("the node at --api runs another chain".into());
         }
         self.node = node_view(&status);
-        self.checkpoint = status["checkpoint"]["height"]
-            .as_u64()
-            .and_then(|h| u32::try_from(h).ok())
-            .unwrap_or(0);
         let Some(tip) = self.node.height.and_then(|h| u32::try_from(h).ok()) else {
             return Some("the node did not say its height".into());
         };
-        let settled = self.checkpoint.max(tip.saturating_sub(WATCH_REREAD)).min(tip);
-        self.viewer.rewind(settled);
+        let reported = status["checkpoint"]["height"]
+            .as_u64()
+            .and_then(|h| u32::try_from(h).ok())
+            .zip(status["checkpoint"]["block_hash"].as_str().map(str::to_string));
+        // Above the last checkpoint it confirmed, or in the last
+        // [`WATCH_REREAD`] blocks, a node that moved to another branch serves
+        // other blocks: they are read again at each sync.
+        let again = self.checkpoint.max(tip.saturating_sub(WATCH_REREAD)).min(self.height());
+        self.rewind(again);
+        for attempt in 1..=WATCH_ATTEMPTS {
+            match self.read_pages(tip) {
+                Ok(()) => {}
+                Err(Reread::From(height)) => {
+                    self.rewind(height);
+                    continue;
+                }
+                Err(Reread::Stop(reason)) => return Some(reason),
+            }
+            match reported.as_ref().filter(|(height, _)| *height > self.checkpoint) {
+                Some((height, hash)) if *height <= self.height() => match self.hashes.get(height) {
+                    Some(read) if read == hash => self.confirm(*height),
+                    // Another branch was read there (the node moved while
+                    // this server read it): from the last confirmed one
+                    // again, and after the last attempt what was read stays,
+                    // not final.
+                    Some(_) if attempt < WATCH_ATTEMPTS => {
+                        self.rewind(self.checkpoint);
+                        continue;
+                    }
+                    Some(_) => {
+                        return Some(
+                            "the node's checkpoint is not the block it serves at that height: nothing above the last checkpoint read is final yet".into(),
+                        )
+                    }
+                    // Too old to tell: it confirms nothing.
+                    None => {}
+                },
+                _ => {}
+            }
+            return None;
+        }
+        Some("the node's blocks keep changing: reading again at the next sync".into())
+    }
+
+    /// Pages from the next block up to the node's tip, each block linked to
+    /// the last one read.
+    fn read_pages(&mut self, tip: u32) -> Result<(), Reread> {
         for _ in 0..WATCH_PAGE_BUDGET {
             if self.viewer.next() > tip {
-                return None;
+                return Ok(());
             }
-            let path = format!("/scan?from={}&count={MAX_SCAN_BLOCKS}", self.viewer.next());
-            let bytes = match api_bytes(&self.api, &path, MAX_SCAN_PAGE_BYTES) {
-                Ok(bytes) => bytes,
-                Err(reason) => return Some(reason),
+            let path = format!("/scan2?from={}&count={MAX_SCAN_BLOCKS}", self.viewer.next());
+            let bytes = api_bytes(&self.api, &path, MAX_SCAN_PAGE_BYTES).map_err(Reread::Stop)?;
+            let Ok(page) = ScanPage2::decode(&bytes) else {
+                return Err(Reread::Stop("the node sent an unreadable scan page".into()));
             };
-            let Ok(page) = ScanPage::decode(&bytes) else {
-                return Some("the node sent an unreadable scan page".into());
-            };
+            if page.network != self.profile.network || page.from != self.viewer.next() {
+                return Err(Reread::Stop("the node's scan page was refused: not the page asked for".into()));
+            }
             let empty = page.blocks.is_empty();
-            if let Err(reason) = self.viewer.add_page(&page) {
-                return Some(format!("the node's scan page was refused: {reason}"));
+            for block in &page.blocks {
+                let height = block.height;
+                let hash = block_hash(
+                    &block.prev_hash,
+                    &block.merkle_root,
+                    &block.state_root,
+                    block.timestamp,
+                    block.nonce,
+                    u64::from(height),
+                );
+                if hash != block.hash {
+                    return Err(Reread::Stop("the node's scan page was refused: a block hash does not match its header".into()));
+                }
+                let parent = height.checked_sub(1).filter(|h| *h > 0);
+                if let Some(parent) = parent {
+                    match self.hashes.get(&parent) {
+                        Some(read) if *read == block.prev_hash => {}
+                        // The node's chain leaves the one read at or below
+                        // the parent: from the last confirmed checkpoint, or,
+                        // if it leaves that one too, from the start.
+                        Some(_) | None => {
+                            let from = if parent > self.checkpoint { self.checkpoint } else { 0 };
+                            if from == 0 {
+                                self.checkpoint = 0;
+                            }
+                            return Err(Reread::From(from));
+                        }
+                    }
+                }
+                if let Err(reason) = self.viewer.add(&block.view()) {
+                    return Err(Reread::Stop(format!("the node's scan page was refused: {reason}")));
+                }
+                self.hashes.insert(height, block.hash.clone());
             }
+            self.forget_old_hashes();
             if empty {
-                return None;
+                return Ok(());
             }
         }
-        Some(format!("read up to block {} of {tip}", self.height()))
+        Err(Reread::Stop(format!("read up to block {} of {tip}", self.height())))
+    }
+
+    fn confirm(&mut self, height: u32) {
+        self.checkpoint = height;
+        self.forget_old_hashes();
+    }
+
+    /// Below the confirmed checkpoint the chain never changes: only its hash
+    /// and the last [`WATCH_HASHES`] are kept.
+    fn forget_old_hashes(&mut self) {
+        let keep = self.checkpoint.max(self.height().saturating_sub(WATCH_HASHES));
+        let checkpoint = self.checkpoint;
+        self.hashes.retain(|at, _| *at >= keep || *at == checkpoint);
     }
 
     fn ready(&self) -> Result<(), (i64, String)> {
@@ -1440,9 +1563,9 @@ mod tests {
         assert!(secret_file(&dir.path().join("missing"), "the RPC token").is_err());
     }
 
-    /// A node by hand for the watch-only server: `/status` and `/scan` from
+    /// A node by hand for the watch-only server: `/status` and `/scan2` from
     /// what the test puts in `chain` (the status JSON and the blocks).
-    fn audit_hand_node(chain: Arc<Mutex<(Value, Vec<zoka_pq_pool::scan::ScanBlock>)>>) -> String {
+    fn hand_node(chain: Arc<Mutex<(Value, Vec<zoka_pq_pool::scan::ScanBlock2>)>>) -> String {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let api = format!("http://{}", listener.local_addr().unwrap());
@@ -1459,14 +1582,19 @@ mod tests {
                 let (status, blocks) = chain.lock().unwrap().clone();
                 let (kind, body) = if path == "/status" {
                     ("application/json", serde_json::to_vec(&status).unwrap())
-                } else if let Some(query) = path.strip_prefix("/scan?from=") {
-                    let from: u32 = query.split('&').next().unwrap().parse().unwrap();
+                } else if let Some(query) = path.strip_prefix("/scan2?from=") {
+                    let mut query = query.split('&');
+                    let from: u32 = query.next().unwrap().parse().unwrap();
+                    let count: u32 = query.next().and_then(|c| c.strip_prefix("count=")?.parse().ok()).unwrap();
                     let tip = status["height"].as_u64().unwrap() as u32;
-                    let page = zoka_pq_pool::scan::ScanPage {
+                    let page = zoka_pq_pool::scan::ScanPage2 {
                         network: 3,
                         tip,
                         from,
-                        blocks: blocks.into_iter().filter(|b| b.height >= from && b.height <= tip).collect(),
+                        blocks: blocks
+                            .into_iter()
+                            .filter(|b| b.height >= from && b.height <= tip && b.height < from + count)
+                            .collect(),
                     };
                     ("application/octet-stream", page.encode().unwrap())
                 } else {
@@ -1483,67 +1611,136 @@ mod tests {
         api
     }
 
-    /// AUDIT ("orphaned deposit marked final"): the watch-only server keeps
-    /// what it read at or below the checkpoint height the node reports, and
-    /// calls it final, without checking it read that branch. A deposit read
-    /// on branch A, then a reorganisation it did not see (its node busy for
-    /// a few syncs) and a checkpoint above the deposit on branch B: the
-    /// deposit, which branch B does not have, stays and turns final.
-    #[test]
-    fn audit_the_watcher_finalises_a_deposit_of_an_abandoned_branch() {
+    /// Blocks for [`hand_node`] with real header hashes, each naming its
+    /// parent: `len` blocks, the first `fork` of branch 0 and the rest of
+    /// `branch`, with a deposit of 40 to `exchange` in block `deposit`.
+    fn hand_chain(
+        exchange: &zoka_pq_pool::wallet::Account,
+        len: u32,
+        fork: u32,
+        branch: u8,
+        deposit: Option<u32>,
+    ) -> Vec<zoka_pq_pool::scan::ScanBlock2> {
         use zoka_pq_pool::{
             crypto::{Digest, WORDS},
-            scan::{ScanBlock, ScanOutput, ScanTransaction},
-            wallet::{encrypt_note, Account, MEMO_BYTES},
+            scan::{ScanBlock2, ScanOutput, ScanTransaction2},
+            wallet::{encrypt_note, MEMO_BYTES},
         };
-        let exchange = Account::from_seed(&[95; 32], 3, 0).unwrap();
-        let miner = Account::from_seed(&[96; 32], 3, 0).unwrap();
-        let output = |to: &Account, value: u64, rho: u32| {
-            let (note, envelope) = encrypt_note(&to.address(), value, &[0; MEMO_BYTES], None, Digest([rho; WORDS])).unwrap();
+        let output = |value: u64, rho: u32| {
+            let (note, envelope) =
+                encrypt_note(&exchange.address(), value, &[0; MEMO_BYTES], None, Digest([rho; WORDS])).unwrap();
             ScanOutput { commitment: note.commitment(3).unwrap(), envelope }
         };
-        let block = |height: u32, branch: u8, deposit: bool| {
-            let mut transactions = vec![ScanTransaction {
-                txid: [height as u8; 32], coinbase: true, inputs: 0, fee: 0,
-                outputs: vec![output(&miner, 7, 100 + height + 50 * u32::from(branch))],
+        let mut blocks: Vec<ScanBlock2> = Vec::new();
+        for height in 1..=len {
+            let on = if height <= fork { 0 } else { branch };
+            let mut transactions = vec![ScanTransaction2 {
+                txid: [height as u8; 32], nullifiers: Vec::new(), fee: 0, outputs: Vec::new(),
             }];
-            if deposit {
-                transactions.push(ScanTransaction {
-                    txid: [0xd0; 32], coinbase: false, inputs: 1, fee: 1, outputs: vec![output(&exchange, 40 * ATOMS, 7)],
+            if deposit == Some(height) {
+                transactions.push(ScanTransaction2 {
+                    txid: [0xd0; 32], nullifiers: vec![Digest([height; WORDS])], fee: 1,
+                    outputs: vec![output(40 * ATOMS, 7 + height)],
                 });
             }
-            ScanBlock { height, hash: format!("{branch:02x}{height:062x}"), timestamp: 1_000 + u64::from(height) * 120, transactions }
-        };
-        let status = |height: u32, checkpoint: u32| json!({
-            "chain_id": Profile::REGTEST.chain_id, "height": height, "in_step": true, "network_height": height,
-            "checkpoint": {"height": checkpoint, "block_hash": format!("{:064x}", checkpoint)},
-        });
-        let branch_a: Vec<ScanBlock> = (1..=5).map(|h| block(h, 0, h == 4)).collect();
-        let branch_b: Vec<ScanBlock> = (1..=7).map(|h| block(h, if h <= 3 { 0 } else { 1 }, false)).collect();
+            let prev_hash = blocks.last().map_or_else(|| "0".repeat(64), |b| b.hash.clone());
+            let merkle_root = format!("{height:064x}");
+            let state_root = format!("{on:02x}{height:062x}");
+            let timestamp = 1_000 + u64::from(height) * 120;
+            let nonce = u64::from(on);
+            let hash = block_hash(&prev_hash, &merkle_root, &state_root, timestamp, nonce, u64::from(height));
+            blocks.push(ScanBlock2 { height, hash, prev_hash, merkle_root, state_root, nonce, timestamp, transactions });
+        }
+        blocks
+    }
+
+    /// The node's `/status` over `blocks`, with its checkpoint at `checkpoint`.
+    fn hand_status(blocks: &[zoka_pq_pool::scan::ScanBlock2], checkpoint: u32) -> Value {
+        json!({
+            "chain_id": Profile::REGTEST.chain_id, "height": blocks.len(), "in_step": true,
+            "network_height": blocks.len(),
+            "checkpoint": {"height": checkpoint, "block_hash": blocks[checkpoint as usize - 1].hash},
+        })
+    }
+
+    /// Bug bounty ZQ-06(f) (26/12/2026, "orphaned deposit marked final"):
+    /// the watch-only server kept what it had read at or below the
+    /// checkpoint height the node reported, and called it final, without
+    /// checking it had read that branch. A deposit read on branch A, then a
+    /// reorganisation it did not see (its node busy for a few syncs) and a
+    /// checkpoint above the deposit on branch B: the deposit, which branch B
+    /// does not have, stayed and turned final. Now every block read names
+    /// the last one as its parent, and a checkpoint counts only if its hash
+    /// is the block read at its height.
+    #[test]
+    fn the_watcher_never_finalises_a_deposit_of_an_abandoned_branch() {
+        let exchange = zoka_pq_pool::wallet::Account::from_seed(&[95; 32], 3, 0).unwrap();
         let key = exchange.incoming_view_key().unwrap().encode();
-        let mut results = Vec::new();
+        let branch_a = hand_chain(&exchange, 5, 5, 0, Some(4));
+        let branch_b = hand_chain(&exchange, 7, 3, 1, None);
+        assert_eq!(branch_a[2].hash, branch_b[2].hash, "the branches share blocks 1 to 3");
         for checkpoint_after in [5u32, 2] {
-            let chain = Arc::new(Mutex::new((status(5, 2), branch_a.clone())));
-            let api = audit_hand_node(chain.clone());
+            let chain = Arc::new(Mutex::new((hand_status(&branch_a, 2), branch_a.clone())));
+            let api = hand_node(chain.clone());
             let mut watcher = Watcher::open(Profile::REGTEST, &key, api).unwrap();
+            assert!(watcher.lag.is_none(), "{:?}", watcher.lag);
             let before = watcher.deposits();
             assert_eq!(before.len(), 1);
             assert_eq!(before[0].0["finalized"], false);
             // Branch B, and a checkpoint at `checkpoint_after` on it.
-            *chain.lock().unwrap() = (status(7, checkpoint_after), branch_b.clone());
+            *chain.lock().unwrap() = (hand_status(&branch_b, checkpoint_after), branch_b.clone());
             watcher.sync();
-            let after: Vec<Value> = watcher.deposits().into_iter().map(|(d, _)| d).collect();
-            eprintln!(
-                "AUDIT watcher: checkpoint {checkpoint_after} after the reorganisation -> deposits {} (finalized {:?}), lag {:?}",
-                after.len(), after.iter().map(|d| d["finalized"].clone()).collect::<Vec<_>>(), watcher.lag
-            );
-            results.push(after);
+            assert!(watcher.lag.is_none(), "{:?}", watcher.lag);
+            assert!(watcher.deposits().is_empty(), "checkpoint {checkpoint_after}: the deposit is gone");
+            assert_eq!((watcher.height(), watcher.checkpoint), (7, checkpoint_after));
         }
-        // Checkpoint above the deposit: the orphaned deposit stays, final.
-        assert_eq!(results[0].len(), 1);
-        assert_eq!(results[0][0]["finalized"], true);
-        // Control, checkpoint below it: read again, the deposit is gone.
-        assert!(results[1].is_empty());
+
+        // Deeper than the blocks read again at each sync: the deposit at 10,
+        // the branch change at 5, the node's checkpoint far above both.
+        let long_a = hand_chain(&exchange, 160, 160, 0, Some(10));
+        let long_b = hand_chain(&exchange, 170, 5, 2, None);
+        let chain = Arc::new(Mutex::new((hand_status(&long_a, 2), long_a.clone())));
+        let mut watcher = Watcher::open(Profile::REGTEST, &key, hand_node(chain.clone())).unwrap();
+        assert_eq!(watcher.deposits().len(), 1);
+        *chain.lock().unwrap() = (hand_status(&long_b, 165), long_b.clone());
+        watcher.sync();
+        assert!(watcher.lag.is_none(), "{:?}", watcher.lag);
+        assert!(watcher.deposits().is_empty());
+        assert_eq!((watcher.height(), watcher.checkpoint), (170, 165));
+    }
+
+    /// The other half of ZQ-06(f): a checkpoint whose hash is not the block
+    /// read at its height finalises nothing, and the server says it lags; one
+    /// that matches finalises what is at or below it.
+    #[test]
+    fn the_watcher_finalises_only_under_a_checkpoint_it_read() {
+        let exchange = zoka_pq_pool::wallet::Account::from_seed(&[97; 32], 3, 0).unwrap();
+        let key = exchange.incoming_view_key().unwrap().encode();
+        let blocks = hand_chain(&exchange, 6, 6, 0, Some(4));
+        let mut other = hand_status(&blocks, 5);
+        other["checkpoint"]["block_hash"] = json!("ab".repeat(32));
+        let chain = Arc::new(Mutex::new((other, blocks.clone())));
+        let mut watcher = Watcher::open(Profile::REGTEST, &key, hand_node(chain.clone())).unwrap();
+        let deposits = watcher.deposits();
+        assert_eq!(deposits.len(), 1);
+        assert_eq!(deposits[0].0["finalized"], false);
+        assert_eq!(watcher.checkpoint, 0);
+        assert!(watcher.lag.as_deref().is_some_and(|lag| lag.contains("checkpoint")), "{:?}", watcher.lag);
+        assert!(watcher.ready().is_err());
+        // The node's checkpoint is the block read there: final.
+        *chain.lock().unwrap() = (hand_status(&blocks, 5), blocks.clone());
+        watcher.sync();
+        assert!(watcher.lag.is_none(), "{:?}", watcher.lag);
+        assert_eq!(watcher.checkpoint, 5);
+        assert_eq!(watcher.deposits()[0].0["finalized"], true);
+        // A block whose hash is not its header's stops the sync.
+        let mut forged = blocks.clone();
+        forged.push(hand_chain(&exchange, 7, 7, 0, None).pop().unwrap());
+        forged[6].nonce += 1;
+        *chain.lock().unwrap() = (hand_status(&forged, 5), forged);
+        watcher.sync();
+        assert!(watcher.lag.as_deref().is_some_and(|lag| lag.contains("hash")), "{:?}", watcher.lag);
+        assert_eq!(watcher.height(), 6);
     }
 
     /// AUDIT (decimal comma, CLI and RPC): what `--amount` (CLI, ZSilent
