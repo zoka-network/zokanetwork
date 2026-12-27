@@ -73,12 +73,28 @@ pub async fn connect(seeds: &[NodeDescriptor], route: Route) -> Result<Client, S
 
 /// Like [`connect`], with the peers the phone learned: up to
 /// [`FIRST_LEARNED`] that answered lately, then the seeds, then up to
-/// [`LAST_LEARNED`] others. Each answer or failure is noted in `peers`.
+/// [`LAST_LEARNED`] others. Handshake failures are noted in `peers`; callers
+/// that know a peer served a real answer should use [`connect_peer`] and call
+/// [`PhonePeers::mark_answered`] or [`PhonePeers::mark_failed`] after the call.
 pub async fn connect_with(
     peers: &mut PhonePeers,
     seeds: &[NodeDescriptor],
     route: Route,
 ) -> Result<Client, String> {
+    connect_peer(peers, seeds, route)
+        .await
+        .map(|(client, _)| client)
+}
+
+/// Like [`connect_with`], returning the connected peer's id so the caller can
+/// mark it answered only after it serves a valid response (never on handshake
+/// alone, which would let a hostile learned peer stay fresh for [`FRESH_SECS`]
+/// and eclipse seeds).
+pub async fn connect_peer(
+    peers: &mut PhonePeers,
+    seeds: &[NodeDescriptor],
+    route: Route,
+) -> Result<(Client, EndpointId), String> {
     let candidates = peers.candidates(seeds, route, super::now_secs());
     let mut last = match route {
         Route::Direct => "no seed to dial".to_string(),
@@ -87,10 +103,7 @@ pub async fn connect_with(
     for peer in &candidates {
         let id = peer.endpoint_addr.id;
         match dial(peer, route).await {
-            Ok(client) => {
-                peers.answered(id, super::now_secs());
-                return Ok(client);
-            }
+            Ok(client) => return Ok((client, id)),
             Err(reason) => {
                 peers.failed(id, super::now_secs());
                 last = format!("peer {}: {reason}", id.fmt_short());
@@ -312,6 +325,16 @@ impl PhonePeers {
                 stark_net::over_tor(first.into_iter().chain(seeds).chain(rest).collect())
             }
         }
+    }
+
+    /// Record a valid application-level answer from `id`.
+    pub fn mark_answered(&mut self, id: EndpointId) {
+        self.answered(id, super::now_secs());
+    }
+
+    /// Record a failed request or invalid answer from `id`.
+    pub fn mark_failed(&mut self, id: EndpointId) {
+        self.failed(id, super::now_secs());
     }
 
     fn answered(&mut self, id: EndpointId, now: u64) {
