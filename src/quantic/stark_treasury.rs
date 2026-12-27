@@ -153,8 +153,25 @@ impl Treasury {
     }
 
     fn add_page(&mut self, page: &ScanPage2) -> Result<(), String> {
+        let expected = self
+            .height()
+            .checked_add(1)
+            .ok_or_else(|| "treasury height overflow".to_string())?;
+        if page.network != self.network || page.from != expected {
+            return Err(format!(
+                "treasury page mismatch: expected network {} from {expected}, got {} from {}",
+                self.network, page.network, page.from
+            ));
+        }
+        if self.wallets.iter().any(|w| w.viewer.next() != expected) {
+            self.restart()?;
+            return Err("treasury wallets out of sync; restarted".into());
+        }
         for wallet in &mut self.wallets {
-            wallet.viewer.add_page2(page).map_err(|e| e.to_string())?;
+            if let Err(error) = wallet.viewer.add_page2(page) {
+                let _ = self.restart();
+                return Err(error.to_string());
+            }
         }
         for block in &page.blocks {
             self.issued = self.issued.saturating_add(subsidy(block.height));
@@ -268,6 +285,12 @@ pub fn catch_up(state: &NodeState) -> Result<bool, String> {
             caught_up = true;
             break;
         }
+        if let Some(last_hash) = treasury.last.as_ref().map(|(_, hash)| hash.as_str()) {
+            if page.blocks.first().is_some_and(|block| block.prev_hash != last_hash) {
+                treasury.restart()?;
+                break;
+            }
+        }
         treasury.add_page(&page)?;
     }
     let seen = Seen {
@@ -331,5 +354,93 @@ mod tests {
         let mut extra: serde_json::Value = serde_json::from_str(&good).unwrap();
         extra["extra"] = true.into();
         assert!(refused(extra.to_string()), "an unknown field");
+    }
+
+    #[test]
+    fn a_failed_or_desynced_page_keeps_treasury_wallets_in_lockstep() {
+        use crate::quantic::stark::protocol::scan::ScanBlock2;
+
+        let profile = profile();
+        let team = Account::from_seed(&[73; 32], profile.network, 0).unwrap();
+        let other = Account::from_seed(&[74; 32], profile.network, 0).unwrap();
+        let full = |account: &Account| account.view_key().unwrap().encode();
+        let good = file(serde_json::json!([
+            {"label":"A","view_key":full(&team)},
+            {"label":"B","view_key":full(&other)},
+        ]));
+        let mut treasury = Treasury::from_file(&good, profile).unwrap();
+
+        let block = |height: u32, hash: &str| ScanBlock2 {
+            height,
+            hash: hash.to_string(),
+            prev_hash: "0".to_string(),
+            merkle_root: "0".to_string(),
+            state_root: "0".to_string(),
+            timestamp: 0,
+            nonce: 0,
+            transactions: Vec::new(),
+        };
+        let page1 = ScanPage2 {
+            network: profile.network,
+            from: 1,
+            tip: 2,
+            blocks: vec![block(1, "h1")],
+        };
+        treasury.add_page(&page1).unwrap();
+        assert_eq!(treasury.height(), 1);
+        assert_eq!(treasury.issued, subsidy(1));
+        assert_eq!(treasury.last, Some((1, "h1".to_string())));
+
+        // A page with a wrong `from` is rejected without touching any wallet.
+        let wrong_from = ScanPage2 {
+            network: profile.network,
+            from: 5,
+            tip: 5,
+            blocks: vec![block(5, "h5")],
+        };
+        assert!(treasury.add_page(&wrong_from).is_err());
+        assert_eq!(treasury.height(), 1);
+        assert_eq!(treasury.wallets[1].viewer.next(), 2);
+
+        // A malformed block inside a page resets every wallet, issued, and last together.
+        let bad_height = ScanPage2 {
+            network: profile.network,
+            from: 2,
+            tip: 3,
+            blocks: vec![block(3, "h3")],
+        };
+        assert!(treasury.add_page(&bad_height).is_err());
+        assert_eq!(treasury.height(), 0);
+        assert_eq!(treasury.wallets[1].viewer.next(), 1);
+        assert_eq!(treasury.issued, 0);
+        assert_eq!(treasury.last, None);
+
+        // Reading cleanly from block 1 recovers.
+        treasury.add_page(&page1).unwrap();
+        assert_eq!(treasury.height(), 1);
+        assert_eq!(treasury.wallets[1].viewer.next(), 2);
+
+        // If wallets ever skew externally, add_page restarts them together instead of advancing one.
+        treasury.wallets[1]
+            .viewer
+            .add_page2(&ScanPage2 {
+                network: profile.network,
+                from: 2,
+                tip: 2,
+                blocks: vec![block(2, "h2")],
+            })
+            .unwrap();
+        assert_ne!(treasury.wallets[0].viewer.next(), treasury.wallets[1].viewer.next());
+        let page2 = ScanPage2 {
+            network: profile.network,
+            from: 2,
+            tip: 2,
+            blocks: vec![block(2, "h2")],
+        };
+        assert!(treasury.add_page(&page2).is_err());
+        assert_eq!(treasury.wallets[0].viewer.next(), 1);
+        assert_eq!(treasury.wallets[1].viewer.next(), 1);
+        assert_eq!(treasury.issued, 0);
+        assert_eq!(treasury.last, None);
     }
 }
