@@ -1409,7 +1409,8 @@ fn refuse_mainnet_keys_before_genesis(profile: Profile, signer: &CheckpointSigne
 /// corrects the branch (signed by hand) is not signed over again higher up:
 /// signing resumes once the node reorganizes. One key of a k-of-n authority
 /// signs every block `COSIGNED_CONFIRMATIONS` below the tip, the heights all
-/// of them sign, each only once (`checkpoint_authority::record_own_cosignature`);
+/// of them sign, each only once and only on the branch of the block it signed
+/// last (`checkpoint_authority::record_own_cosignature`);
 /// a single key signs every `AUTHORITY_SIGN_INTERVAL` blocks,
 /// `AUTHORITY_CONFIRMATIONS` below the tip. Hold `gate`.
 fn sign_due(
@@ -1453,7 +1454,7 @@ fn sign_due(
         return if keys.is_cosigned() { Ok(None) } else { Err("nothing signed".into()) };
     };
     if keys.is_cosigned() {
-        checkpoint_authority::record_own_cosignature(&state.storage, height).map_err(err)?;
+        checkpoint_authority::record_own_cosignature(&state.storage, height, &hash).map_err(err)?;
     }
     let acceptance = state.accept_checkpoint(&checkpoint)?;
     Ok(Some((checkpoint, acceptance)))

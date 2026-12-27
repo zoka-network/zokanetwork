@@ -119,6 +119,12 @@ pub const MAX_PARTIAL_LEAD: u64 = 2 * COSIGNED_CONFIRMATIONS;
 /// La última altura que firmó este nodo como una de las claves de k de n.
 #[cfg(feature = "pq-experimental")]
 const OWN_COSIGNATURE_KEY: &str = "checkpoint:signed:own";
+/// The block of that height, as JSON ([`OwnCosignedBlock`]), written with it:
+/// the key signs only blocks of that block's branch
+/// ([`record_own_cosignature`], bug bounty #21). A key of its own, so the
+/// height keeps the 8 bytes that nodes up to 5.5.1 read.
+#[cfg(feature = "pq-experimental")]
+const OWN_COSIGNED_BLOCK_KEY: &str = "checkpoint:signed:own:block";
 /// En el nodo de la autoridad: la última firma de la otra versión, la que su
 /// propia política no guarda, para seguir reenviándola a los nodos que la usan.
 const COMPAT_LATEST_KEY: &str = "checkpoint:signed:compat:latest";
@@ -188,6 +194,10 @@ pub enum CheckpointError {
     /// Partial signatures for a block more than [`MAX_PARTIAL_LEAD`] above
     /// this node's tip: not kept (a complete checkpoint would be).
     TooFarAhead { tip: u64, received: u64 },
+    /// This key of a k-of-n authority signed `block_hash` at `height` last,
+    /// and the canonical chain no longer holds it: it signs nothing off that
+    /// branch until a checkpoint at or above `height` holds here.
+    OffOwnBranch { height: u64, block_hash: String },
     Storage(String),
 }
 
@@ -236,6 +246,11 @@ impl fmt::Display for CheckpointError {
             Self::TooFarAhead { tip, received } => write!(
                 f,
                 "partial checkpoint signatures at {received} are too far above this node's tip at {tip}"
+            ),
+            Self::OffOwnBranch { height, block_hash } => write!(
+                f,
+                "this key signed block {block_hash} at {height}, which the canonical chain no longer \
+                 holds: it signs nothing off that branch until a checkpoint at or above it"
             ),
             Self::Storage(err) => write!(f, "signed checkpoint storage error: {err}"),
         }
@@ -1679,21 +1694,96 @@ pub fn last_own_cosignature(storage: &RocksDbStorage) -> Result<Option<u64>, Che
     Ok(Some(u64::from_le_bytes(bytes)))
 }
 
+/// The block this node last signed as one of the keys of a k-of-n authority.
+#[cfg(feature = "pq-experimental")]
+#[derive(Serialize, Deserialize)]
+struct OwnCosignedBlock {
+    height: u64,
+    block_hash: String,
+}
+
+/// [`OwnCosignedBlock`], when it is the one of [`last_own_cosignature`]: a
+/// database from 5.5.1 has the height only, and a 5.5.1 binary run on it
+/// after this one moves the height on without the block.
+#[cfg(feature = "pq-experimental")]
+fn last_own_cosigned_block(storage: &RocksDbStorage) -> Result<Option<(u64, String)>, CheckpointError> {
+    let Some(height) = last_own_cosignature(storage)? else {
+        return Ok(None);
+    };
+    let Some(bytes) = storage
+        .get_raw(OWN_COSIGNED_BLOCK_KEY)
+        .map_err(|e| CheckpointError::Storage(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    let block: OwnCosignedBlock =
+        serde_json::from_slice(&bytes).map_err(|e| CheckpointError::Storage(e.to_string()))?;
+    Ok((block.height == height).then_some((block.height, block.block_hash)))
+}
+
 /// Se anota antes de soltar la firma. Un firmante no firma nunca dos veces la
 /// misma altura ni una más baja: si una reorganización le cambiara el bloque,
 /// dos hashes con su firma podrían completar dos checkpoints distintos.
+///
+/// Nor a block off the branch of the one it signed last. Only the latest
+/// checkpoint rules, so a key common to two quorums (two quorums of a 2 of 3
+/// always share one) that signed a block and then, after its node
+/// reorganized, a higher one on another branch, helped make a checkpoint
+/// that undoes what the older one had made final (bug bounty #21,
+/// 26/12/2026). So `block_hash` must be this node's canonical block at
+/// `height`, and the block this key signed last must still be canonical,
+/// unless a checkpoint at or above its height holds here: the authority
+/// already moved past it without this key, which then follows. A key left
+/// off its branch waits for that checkpoint ([`CheckpointError::OffOwnBranch`]).
 #[cfg(feature = "pq-experimental")]
 pub fn record_own_cosignature(
     storage: &RocksDbStorage,
     height: u64,
+    block_hash: &str,
 ) -> Result<(), CheckpointError> {
     if last_own_cosignature(storage)?.is_some_and(|last| height <= last) {
         return Err(CheckpointError::Storage(
             "own cosignature height must increase".into(),
         ));
     }
+    let canonical = |height: u64| {
+        storage
+            .get_canonical_block_hash_at_height(height)
+            .map_err(|e| CheckpointError::Storage(e.to_string()))
+    };
+    if canonical(height)?.as_deref() != Some(block_hash) {
+        return Err(CheckpointError::Storage(format!(
+            "block {block_hash} to sign is not this node's canonical block at {height}"
+        )));
+    }
+    if let Some((signed, signed_hash)) = last_own_cosigned_block(storage)? {
+        let still_canonical = canonical(signed)?.as_deref() == Some(signed_hash.as_str());
+        let moved_past = match latest_signed_checkpoint(storage)? {
+            Some(latest) if latest.height >= signed => {
+                canonical(latest.height)?.as_deref() == Some(latest.block_hash.as_str())
+            }
+            _ => false,
+        };
+        if !still_canonical && !moved_past {
+            return Err(CheckpointError::OffOwnBranch {
+                height: signed,
+                block_hash: signed_hash,
+            });
+        }
+    }
+    let block = serde_json::to_vec(&OwnCosignedBlock {
+        height,
+        block_hash: block_hash.to_string(),
+    })
+    .map_err(|e| CheckpointError::Storage(e.to_string()))?;
     storage
-        .write_durable_raw_batch(&[(OWN_COSIGNATURE_KEY, &height.to_le_bytes())], &[])
+        .write_durable_raw_batch(
+            &[
+                (OWN_COSIGNATURE_KEY, &height.to_le_bytes()),
+                (OWN_COSIGNED_BLOCK_KEY, &block),
+            ],
+            &[],
+        )
         .map_err(|e| CheckpointError::Storage(e.to_string()))
 }
 
@@ -2626,15 +2716,18 @@ mod tests {
     #[test]
     fn la_altura_firmada_sobrevive_al_reinicio_y_no_retrocede() {
         let (storage, dir) = storage();
-        record_own_cosignature(&storage, 33).unwrap();
+        for height in 32..=34 {
+            storage.set_block_hash_at_height(height, &hash('a')).unwrap();
+        }
+        record_own_cosignature(&storage, 33, &hash('a')).unwrap();
         drop(storage);
         let storage = RocksDbStorage::new(dir.path()).unwrap();
         assert_eq!(last_own_cosignature(&storage).unwrap(), Some(33));
         for height in [32, 33] {
-            assert!(record_own_cosignature(&storage, height).is_err());
+            assert!(record_own_cosignature(&storage, height, &hash('a')).is_err());
         }
         assert_eq!(last_own_cosignature(&storage).unwrap(), Some(33));
-        record_own_cosignature(&storage, 34).unwrap();
+        record_own_cosignature(&storage, 34, &hash('a')).unwrap();
     }
 
     #[cfg(feature = "pq-experimental")]
@@ -2690,7 +2783,8 @@ mod tests {
         assert_eq!(aligned_height_to_sign(200, Some(197)), None);
         let (storage, _dir) = storage();
         assert_eq!(last_own_cosignature(&storage).unwrap(), None);
-        record_own_cosignature(&storage, 180).unwrap();
+        storage.set_block_hash_at_height(180, &hash('a')).unwrap();
+        record_own_cosignature(&storage, 180, &hash('a')).unwrap();
         assert_eq!(last_own_cosignature(&storage).unwrap(), Some(180));
 
         // Cada firmante firma con su número; uno que no es del conjunto, nada.
@@ -3269,13 +3363,16 @@ mod tests {
         assert!(latest.signers().eq([1u8, 2]));
     }
 
-    /// AUDITORIA #21: nada ata un checkpoint al anterior. Dos quórums de un
-    /// 2 de 3 que comparten la clave 12 hacen checkpoints de dos bloques sin
-    /// relación conocida y el segundo reemplaza al primero; el registro de
-    /// la firma propia guarda solo la altura.
+    /// Bug bounty #21: nothing ties a checkpoint to the one before it, and
+    /// that stays (only the latest rules, as documented): a node takes a
+    /// newer checkpoint of a block with no known relation to the older one.
+    /// Two quorums of a 2 of 3 always share a key, though, and that key now
+    /// signs only blocks of the branch it signed last: key 12, after signing
+    /// A at 100, refuses B at 101 once its node is on B, until a checkpoint
+    /// at or above 100 holds there. Until 5.5.1 it kept the height only.
     #[cfg(feature = "pq-experimental")]
     #[test]
-    fn aud_21_dos_quorums_con_una_clave_comun_firman_ramas_distintas() {
+    fn zq21_a_key_signs_only_blocks_of_the_branch_it_signed_last() {
         let authority = two_of_three();
         let (storage, _dir) = storage();
         assert_eq!(accept_signed_checkpoint(&storage, CHAIN, &cosign(11, 0, 100, 'a'), &authority), Ok(Acceptance::Partial));
@@ -3293,15 +3390,70 @@ mod tests {
             accept_signed_checkpoint(&storage, CHAIN, &lower, &authority),
             Err(CheckpointError::Stale { .. })
         ));
-        // Una altura más con un bloque de otra rama: la clave 12 firma las dos.
+        // The design, as before: one height up with a block of another
+        // branch is the newer checkpoint.
         let mut other_branch = cosign(12, 1, 101, 'b');
         assert!(other_branch.merge(&cosign(13, 2, 101, 'b')));
         let accepted = accept_signed_checkpoint(&storage, CHAIN, &other_branch, &authority);
         let latest = latest_signed_checkpoint(&storage).unwrap().unwrap();
-        println!("AUD-21 otra rama: {accepted:?}; vigente {} {}", latest.height, &latest.block_hash[..8]);
         assert_eq!(accepted, Ok(Acceptance::Accepted));
         assert_eq!((latest.height, latest.block_hash), (101, hash('b')));
-        record_own_cosignature(&storage, 100).unwrap();
-        record_own_cosignature(&storage, 101).unwrap();
+
+        // Key 12's own node. Its canonical chain holds A at 100 and 101.
+        let (own, _d1) = self::storage();
+        let canonical = |height: u64, block: char| {
+            own.set_block_hash_at_height(height, &hash(block)).unwrap()
+        };
+        canonical(100, 'a');
+        record_own_cosignature(&own, 100, &hash('a')).unwrap();
+        // Control: the next block of its branch is signed.
+        canonical(101, 'd');
+        record_own_cosignature(&own, 101, &hash('d')).unwrap();
+        // Never a block that is not its canonical one.
+        assert!(matches!(record_own_cosignature(&own, 102, &hash('e')), Err(CheckpointError::Storage(_))));
+        // It reorganizes to B, below its last block: nothing signed on B.
+        for height in 100..=103 {
+            canonical(height, 'b');
+        }
+        let refused = record_own_cosignature(&own, 102, &hash('b'));
+        println!("ZQ21 key 12 asked to sign B after A: {refused:?}");
+        assert_eq!(refused, Err(CheckpointError::OffOwnBranch { height: 101, block_hash: hash('d') }));
+        assert_eq!(last_own_cosignature(&own).unwrap(), Some(101));
+        // A checkpoint on B by the other keys, but below its last block: no.
+        let mut b100 = cosign(11, 0, 100, 'b');
+        assert!(b100.merge(&cosign(13, 2, 100, 'b')));
+        assert_eq!(accept_signed_checkpoint(&own, CHAIN, &b100, &authority), Ok(Acceptance::Accepted));
+        assert!(matches!(record_own_cosignature(&own, 102, &hash('b')), Err(CheckpointError::OffOwnBranch { .. })));
+        // At its height: the authority moved past it without this key, which
+        // follows from then on.
+        let mut b101 = cosign(11, 0, 101, 'b');
+        assert!(b101.merge(&cosign(13, 2, 101, 'b')));
+        assert_eq!(accept_signed_checkpoint(&own, CHAIN, &b101, &authority), Ok(Acceptance::Accepted));
+        record_own_cosignature(&own, 102, &hash('b')).unwrap();
+        record_own_cosignature(&own, 103, &hash('b')).unwrap();
+        assert_eq!(last_own_cosignature(&own).unwrap(), Some(103));
+    }
+
+    /// A database from 5.5.1 keeps the height only: the first signature after
+    /// the update keeps its block too. A block kept for an older height (a
+    /// 5.5.1 binary signed after this one) binds nothing.
+    #[cfg(feature = "pq-experimental")]
+    #[test]
+    fn zq21_a_database_without_the_signed_block_takes_the_next_one() {
+        let (storage, _dir) = storage();
+        storage.put_raw(OWN_COSIGNATURE_KEY, 100u64.to_le_bytes().to_vec()).unwrap();
+        storage.set_block_hash_at_height(101, &hash('a')).unwrap();
+        record_own_cosignature(&storage, 101, &hash('a')).unwrap();
+        storage.set_block_hash_at_height(101, &hash('b')).unwrap();
+        storage.set_block_hash_at_height(102, &hash('b')).unwrap();
+        assert!(matches!(
+            record_own_cosignature(&storage, 102, &hash('b')),
+            Err(CheckpointError::OffOwnBranch { height: 101, .. })
+        ));
+        // A 5.5.1 binary signs 105 on this database: the block of 101 no
+        // longer binds.
+        storage.put_raw(OWN_COSIGNATURE_KEY, 105u64.to_le_bytes().to_vec()).unwrap();
+        storage.set_block_hash_at_height(106, &hash('b')).unwrap();
+        record_own_cosignature(&storage, 106, &hash('b')).unwrap();
     }
 }
