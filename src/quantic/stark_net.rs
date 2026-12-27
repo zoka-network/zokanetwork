@@ -2746,10 +2746,13 @@ mod aud_disponibilidad {
         );
         let before = rss();
         let mut held = Vec::new();
+        // One endpoint each: since ZQ-07b one endpoint holds at most
+        // MAX_SESSIONS_PER_ENDPOINT sessions, so this is what a Sybil pins.
         for _ in 0..sessions {
+            let attacker = attacker_endpoint().await;
             let (connection, mut send, recv) = raw_session(&attacker, &descriptor).await;
             send.write_all(&[GET_BLOCK, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 4]).await.unwrap();
-            held.push((connection, send, recv));
+            held.push((connection, send, recv, attacker));
         }
         tokio::time::sleep(Duration::from_secs(5)).await;
         let grown = rss().saturating_sub(before);
