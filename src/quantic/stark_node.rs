@@ -476,6 +476,12 @@ struct CheckpointRelay {
     pushed: BTreeSet<(u64, String, Vec<u8>)>,
     /// Digest of the peer's partial signatures last taken from it.
     pulled: Option<String>,
+    /// The lowest of those partials left aside because it was too far above
+    /// this node's tip (`checkpoint_authority::MAX_PARTIAL_LEAD`): taken again
+    /// once the tip gets there, though the peer's digest has not changed. A
+    /// node that dials the signers while it catches up adds their signatures
+    /// up once it has.
+    ahead: Option<u64>,
 }
 
 /// Bring the newer of the two latest checkpoints to the side that lacks it.
@@ -546,9 +552,16 @@ async fn exchange_checkpoint(
             }
             relay.pushed.insert(mark);
         }
-        if remote.partials.is_some() && remote.partials != relay.pulled {
+        let reached = match relay.ahead {
+            Some(height) => {
+                let tip = with_state(state, |state| state.storage.get_chain_height().map_err(err)).await?;
+                tip.saturating_add(checkpoint_authority::MAX_PARTIAL_LEAD) >= height
+            }
+            None => false,
+        };
+        if remote.partials.is_some() && (remote.partials != relay.pulled || reached) {
             match client.partial_checkpoints().await {
-                Ok(partials) => take_partials(client, state, partials).await?,
+                Ok(partials) => relay.ahead = take_partials(client, state, partials).await?,
                 Err(reason) if rejected(&reason) => {
                     eprintln!("STARK partial checkpoints from a peer: {reason}")
                 }
@@ -562,16 +575,28 @@ async fn exchange_checkpoint(
 
 /// Keep the peer's partial signatures above this node's checkpoint. Each one
 /// is verified on its way in; one that completes a block is the checkpoint.
+/// Those too far above this node's tip to be kept are left aside without a
+/// word: returns the lowest of them, to take again once the tip gets there.
 async fn take_partials(
     client: &Client,
     state: &NodeState,
     partials: Vec<SignedCheckpoint>,
-) -> Result<(), String> {
-    let outcome = with_state(state, move |state| {
+) -> Result<Option<u64>, String> {
+    let (outcome, ahead) = with_state(state, move |state| {
         let mut floor = state.latest_checkpoint()?.map(|cp| cp.height);
+        let ceiling = state
+            .storage
+            .get_chain_height()
+            .map_err(err)?
+            .saturating_add(checkpoint_authority::MAX_PARTIAL_LEAD);
         let mut outcome = Vec::new();
+        let mut ahead: Option<u64> = None;
         for partial in partials {
             if floor.is_some_and(|height| height >= partial.height) {
+                continue;
+            }
+            if partial.height > ceiling {
+                ahead = Some(ahead.map_or(partial.height, |lowest| lowest.min(partial.height)));
                 continue;
             }
             let accepted = state.accept_checkpoint(&partial);
@@ -580,7 +605,7 @@ async fn take_partials(
             }
             outcome.push((partial.height, partial.block_hash, accepted));
         }
-        Ok(outcome)
+        Ok((outcome, ahead))
     })
     .await?;
     for (height, hash, accepted) in outcome {
@@ -593,7 +618,7 @@ async fn take_partials(
             Err(reason) => eprintln!("STARK partial checkpoint {height} from a peer refused: {reason}"),
         }
     }
-    Ok(())
+    Ok(ahead)
 }
 
 #[derive(Default)]

@@ -106,6 +106,16 @@ const PARTIALS_KEY: &str = "checkpoint:signed:partials";
 /// Cuántos bloques con firmas incompletas guarda: los más altos.
 #[cfg(feature = "pq-experimental")]
 pub const MAX_PARTIALS: usize = 8;
+/// How far above this node's own tip a partial signature may be kept. Honest
+/// keys sign [`COSIGNED_CONFIRMATIONS`] below their own tip, so a node in step
+/// with them never sees one above its tip; this leaves room for a node a few
+/// blocks behind. Without it one key of the authority filled the
+/// [`MAX_PARTIALS`] places with heights above 4,000,000,000 and the honest
+/// signatures, all lower, were dropped as they came and never added up (bug
+/// bounty ZQ-06A, 26/12/2026). A complete checkpoint is taken at any height,
+/// as before: one key alone cannot make one.
+#[cfg(feature = "pq-experimental")]
+pub const MAX_PARTIAL_LEAD: u64 = 2 * COSIGNED_CONFIRMATIONS;
 /// La última altura que firmó este nodo como una de las claves de k de n.
 #[cfg(feature = "pq-experimental")]
 const OWN_COSIGNATURE_KEY: &str = "checkpoint:signed:own";
@@ -175,6 +185,9 @@ pub enum CheckpointError {
         kept: String,
         received: String,
     },
+    /// Partial signatures for a block more than [`MAX_PARTIAL_LEAD`] above
+    /// this node's tip: not kept (a complete checkpoint would be).
+    TooFarAhead { tip: u64, received: u64 },
     Storage(String),
 }
 
@@ -219,6 +232,10 @@ impl fmt::Display for CheckpointError {
             } => write!(
                 f,
                 "conflicting signed checkpoint at {height}: kept {kept}, received {received}"
+            ),
+            Self::TooFarAhead { tip, received } => write!(
+                f,
+                "partial checkpoint signatures at {received} are too far above this node's tip at {tip}"
             ),
             Self::Storage(err) => write!(f, "signed checkpoint storage error: {err}"),
         }
@@ -1443,6 +1460,7 @@ fn accept_cosigned(
     if let Some(known) = against_accepted(storage, checkpoint)? {
         return Ok(known);
     }
+    let tip = chain_tip(storage)?;
     let mut partials = partial_checkpoints(storage)?;
     let held = partials.iter().position(|partial| partial.same_block(checkpoint));
     let (merged, added) = match held {
@@ -1478,32 +1496,105 @@ fn accept_cosigned(
             .map_err(|e| CheckpointError::Storage(e.to_string()))?;
         return Ok(Acceptance::Accepted);
     }
+    if merged.height > tip.saturating_add(MAX_PARTIAL_LEAD) {
+        return Err(CheckpointError::TooFarAhead {
+            tip,
+            received: merged.height,
+        });
+    }
     partials.push(merged);
     partials.sort_by(|a, b| b.height.cmp(&a.height));
-    partials.truncate(MAX_PARTIALS);
+    share_partials(&mut partials);
     write_partials(storage, &partials)?;
-    Ok(if added {
+    // What the sharing gave up right away is not held: nothing to pass on.
+    let kept = partials.iter().any(|partial| {
+        partial.same_block(checkpoint)
+            && checkpoint
+                .signers()
+                .all(|signer| partial.signers().any(|held| held == signer))
+    });
+    Ok(if added && kept {
         Acceptance::Partial
     } else {
         Acceptance::AlreadyKnown
     })
 }
 
-/// Las firmas parciales que este nodo tiene, la más alta primero. Se
-/// verificaron al guardarse; el nodo las reenvía a sus pares.
+/// The height of this node's canonical tip, which bounds the partial
+/// signatures it keeps ([`MAX_PARTIAL_LEAD`]).
+#[cfg(feature = "pq-experimental")]
+fn chain_tip(storage: &RocksDbStorage) -> Result<u64, CheckpointError> {
+    storage
+        .get_chain_height()
+        .map_err(|e| CheckpointError::Storage(e.to_string()))
+}
+
+/// At most [`MAX_PARTIALS`] blocks with partial signatures, `partials` sorted
+/// highest first. While there are more, the key with the most signatures
+/// held gives up its lowest one: no key can push out another key's
+/// signatures while it holds more than that key does, so one key's made-up
+/// blocks cost only its own share. Until 5.5.1 the lowest blocks went,
+/// whoever had signed them, and one key's high made-up blocks evicted every
+/// honest one (bug bounty ZQ-06A, 26/12/2026). The limit itself stays: nodes
+/// up to 5.5.1 refuse a longer list from a peer.
+#[cfg(feature = "pq-experimental")]
+fn share_partials(partials: &mut Vec<SignedCheckpoint>) {
+    while partials.len() > MAX_PARTIALS {
+        let mut held: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::new();
+        for signer in partials.iter().flat_map(SignedCheckpoint::signers) {
+            *held.entry(signer).or_default() += 1;
+        }
+        let Some(most) = held.values().copied().max() else {
+            return;
+        };
+        let heaviest = |signer: u8| held.get(&signer) == Some(&most);
+        let Some(index) = partials
+            .iter()
+            .rposition(|partial| partial.signers().any(heaviest))
+        else {
+            return;
+        };
+        let entry = &mut partials[index];
+        if let Some(at) = entry
+            .cosignatures
+            .iter()
+            .position(|cosignature| heaviest(cosignature.signer))
+        {
+            entry.cosignatures.remove(at);
+        }
+        if entry.cosignatures.is_empty() {
+            partials.remove(index);
+        }
+    }
+}
+
+/// The partial signatures this node holds, highest first, that can still
+/// count: above the latest checkpoint and at most [`MAX_PARTIAL_LEAD`] above
+/// the tip. The node forwards them to its peers. The window is applied as
+/// they are read, not only as they come: a node up to 5.5.1 kept any height,
+/// so the blocks one key flooded it with (bug bounty ZQ-06A, 26/12/2026) are
+/// neither forwarded nor counted after the update.
 #[cfg(feature = "pq-experimental")]
 pub fn partial_checkpoints(
     storage: &RocksDbStorage,
 ) -> Result<Vec<SignedCheckpoint>, CheckpointError> {
-    match storage
+    let stored: Vec<SignedCheckpoint> = match storage
         .get_raw(PARTIALS_KEY)
         .map_err(|e| CheckpointError::Storage(e.to_string()))?
     {
         Some(bytes) => {
-            serde_json::from_slice(&bytes).map_err(|e| CheckpointError::Storage(e.to_string()))
+            serde_json::from_slice(&bytes).map_err(|e| CheckpointError::Storage(e.to_string()))?
         }
-        None => Ok(Vec::new()),
-    }
+        None => return Ok(Vec::new()),
+    };
+    let floor = latest_signed_checkpoint(storage)?.map(|latest| latest.height);
+    let ceiling = chain_tip(storage)?.saturating_add(MAX_PARTIAL_LEAD);
+    Ok(stored
+        .into_iter()
+        .filter(|partial| {
+            partial.height <= ceiling && floor.map_or(true, |floor| partial.height > floor)
+        })
+        .collect())
 }
 
 /// Una huella de las firmas parciales que tiene este nodo, o `None` si no
@@ -1896,11 +1987,16 @@ mod tests {
         std::iter::repeat(byte).take(64).collect()
     }
 
+    /// The database of a node whose tip is block [`TIP`]: partial signatures
+    /// are kept up to `MAX_PARTIAL_LEAD` above it.
     fn storage() -> (RocksDbStorage, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let storage = RocksDbStorage::new(dir.path().to_str().unwrap()).unwrap();
+        storage.set_chain_height(TIP).unwrap();
         (storage, dir)
     }
+
+    const TIP: u64 = 1_000;
 
     #[test]
     fn una_firma_valida_se_verifica_y_una_alterada_no() {
@@ -2939,49 +3035,118 @@ mod tests {
         }
     }
 
-    /// AUDITORIA ZQ-06a: una sola clave de un 2 de 3 llena las parciales con
-    /// alturas futuras y las firmas honestas de las otras dos se descartan al
-    /// llegar, sin juntarse nunca. Un par sin clave no puede hacerlo.
+    /// AUDITORIA ZQ-06a: una sola clave de un 2 de 3 llenaba las parciales
+    /// con alturas futuras y las firmas honestas de las otras dos se
+    /// descartaban al llegar, sin juntarse nunca (bug bounty, 26/12/2026).
+    /// Now a partial more than `MAX_PARTIAL_LEAD` above the tip is not kept, a
+    /// key gives up its own signatures before anyone else's while it holds
+    /// more of them, and the flood a node up to 5.5.1 kept is dropped as the
+    /// partials are read. A peer without a key still does nothing.
     #[cfg(feature = "pq-experimental")]
     #[test]
-    fn aud_zq06a_una_clave_desaloja_las_parciales_honestas() {
+    fn zq06a_one_key_cannot_evict_the_honest_partials() {
         let authority = two_of_three();
-        // Control: sin la inundación, la segunda firma honesta completa.
+        let accept = |db: &RocksDbStorage, checkpoint: SignedCheckpoint| {
+            accept_signed_checkpoint(db, CHAIN, &checkpoint, &authority)
+        };
+        let signed_by = |db: &RocksDbStorage, signer: u8| {
+            partial_checkpoints(db)
+                .unwrap()
+                .iter()
+                .filter(|partial| partial.signers().any(|held| held == signer))
+                .count()
+        };
+        // Honest keys sign a few blocks below their tip.
+        let honest = TIP - COSIGNED_CONFIRMATIONS;
+        // Control: without the flood the second honest signature completes.
         let (clean, _d0) = storage();
-        assert_eq!(accept_signed_checkpoint(&clean, CHAIN, &cosign(12, 1, 60, 'a'), &authority), Ok(Acceptance::Partial));
-        assert_eq!(accept_signed_checkpoint(&clean, CHAIN, &cosign(13, 2, 60, 'a'), &authority), Ok(Acceptance::Accepted));
+        assert_eq!(accept(&clean, cosign(12, 1, honest, 'a')), Ok(Acceptance::Partial));
+        assert_eq!(accept(&clean, cosign(13, 2, honest, 'a')), Ok(Acceptance::Accepted));
 
         let (storage, _dir) = storage();
-        // Un par sin clave de la autoridad: rechazado.
-        assert_eq!(
-            accept_signed_checkpoint(&storage, CHAIN, &cosign(99, 0, 4_000_000_000, 'f'), &authority),
-            Err(CheckpointError::BadSignature)
-        );
-        // La clave 0 (comprometida) firma 8 alturas futuras con hashes inventados.
+        // A peer without a key of the authority: refused.
+        assert_eq!(accept(&storage, cosign(99, 0, 4_000_000_000, 'f')), Err(CheckpointError::BadSignature));
+        // Key 0 (compromised) signs 8 future heights with made-up hashes:
+        // refused, and nothing is kept.
         for k in 0..MAX_PARTIALS as u64 {
             assert_eq!(
-                accept_signed_checkpoint(&storage, CHAIN, &cosign(11, 0, 4_000_000_000 + k, 'f'), &authority),
-                Ok(Acceptance::Partial)
+                accept(&storage, cosign(11, 0, 4_000_000_000 + k, 'f')),
+                Err(CheckpointError::TooFarAhead { tip: TIP, received: 4_000_000_000 + k })
             );
         }
-        // Las dos claves honestas firman el bloque 60 una tras otra.
-        let r1 = accept_signed_checkpoint(&storage, CHAIN, &cosign(12, 1, 60, 'a'), &authority);
-        let r2 = accept_signed_checkpoint(&storage, CHAIN, &cosign(13, 2, 60, 'a'), &authority);
-        println!("AUD-ZQ06a honest partials: {r1:?} {r2:?}");
+        assert!(partial_checkpoints(&storage).unwrap().is_empty());
+        // Within reach of the tip it still fills every place, above the
+        // honest height...
+        for k in 0..MAX_PARTIALS as u64 {
+            let height = honest + 1 + k % (COSIGNED_CONFIRMATIONS + MAX_PARTIAL_LEAD);
+            let block = char::from(b'f' + (k / (COSIGNED_CONFIRMATIONS + MAX_PARTIAL_LEAD)) as u8);
+            assert_eq!(accept(&storage, cosign(11, 0, height, block)), Ok(Acceptance::Partial), "{k}");
+        }
+        assert_eq!(signed_by(&storage, 0), MAX_PARTIALS);
+        // ...and the honest signatures still add up: key 0 gives up its own.
+        let r1 = accept(&storage, cosign(12, 1, honest, 'a'));
+        assert_eq!(signed_by(&storage, 0), MAX_PARTIALS - 1);
+        let r2 = accept(&storage, cosign(13, 2, honest, 'a'));
+        println!("ZQ06a honest partials: {r1:?} {r2:?}");
         assert_eq!(r1, Ok(Acceptance::Partial));
-        assert_eq!(r2, Ok(Acceptance::Partial));
-        assert_eq!(latest_signed_checkpoint(&storage).unwrap(), None);
-        assert!(partial_checkpoints(&storage).unwrap().iter().all(|p| p.height >= 4_000_000_000));
-        // Seguridad intacta: un mensaje con las dos firmas juntas sí entra,
-        // y las parciales futuras siguen ahí después.
-        let mut both = cosign(12, 1, 61, 'b');
-        assert!(both.merge(&cosign(13, 2, 61, 'b')));
-        assert_eq!(accept_signed_checkpoint(&storage, CHAIN, &both, &authority), Ok(Acceptance::Accepted));
-        assert_eq!(partial_checkpoints(&storage).unwrap().len(), MAX_PARTIALS);
-        // Y siguen desalojando las parciales honestas de más arriba.
-        assert_eq!(accept_signed_checkpoint(&storage, CHAIN, &cosign(12, 1, 62, 'c'), &authority), Ok(Acceptance::Partial));
-        assert_eq!(accept_signed_checkpoint(&storage, CHAIN, &cosign(13, 2, 62, 'c'), &authority), Ok(Acceptance::Partial));
-        assert_eq!(latest_signed_checkpoint(&storage).unwrap().unwrap().height, 61);
+        assert_eq!(r2, Ok(Acceptance::Accepted));
+        assert_eq!(latest_signed_checkpoint(&storage).unwrap().unwrap().height, honest);
+        // The next block too, with the flood still there.
+        assert_eq!(accept(&storage, cosign(12, 1, honest + 1, 'b')), Ok(Acceptance::Partial));
+        assert_eq!(accept(&storage, cosign(13, 2, honest + 1, 'b')), Ok(Acceptance::Accepted));
+        assert_eq!(latest_signed_checkpoint(&storage).unwrap().unwrap().height, honest + 1);
+        // Safety as before: both signatures in one message come in.
+        let mut both = cosign(12, 1, honest + 2, 'c');
+        assert!(both.merge(&cosign(13, 2, honest + 2, 'c')));
+        assert_eq!(accept(&storage, both), Ok(Acceptance::Accepted));
+
+        // A database that a node up to 5.5.1 let be flooded: the far blocks
+        // are neither forwarded nor counted, and the next write drops them.
+        let (old, _d1) = self::storage();
+        let flood: Vec<_> = (0..MAX_PARTIALS as u64)
+            .map(|k| cosign(11, 0, 4_000_000_000 + k, 'f'))
+            .collect();
+        write_partials(&old, &flood).unwrap();
+        assert!(partial_checkpoints(&old).unwrap().is_empty());
+        assert_eq!(accept(&old, cosign(12, 1, honest, 'a')), Ok(Acceptance::Partial));
+        let raw: Vec<SignedCheckpoint> =
+            serde_json::from_slice(&old.get_raw(PARTIALS_KEY).unwrap().unwrap()).unwrap();
+        assert_eq!(raw.len(), 1, "{raw:?}");
+        assert_eq!(accept(&old, cosign(13, 2, honest, 'a')), Ok(Acceptance::Accepted));
+    }
+
+    /// Sharing the places: the key with the most signatures held gives up its
+    /// lowest, and blocks signed by more than one key lose only that key's
+    /// signature. With a single key it is the old rule (its highest stay), as
+    /// `las_parciales_guardadas_son_pocas_y_las_mas_altas` checks.
+    #[cfg(feature = "pq-experimental")]
+    #[test]
+    fn the_key_with_the_most_partials_gives_up_its_lowest() {
+        let at = |signers: &[(u8, u8)], height: u64| {
+            let mut partial = cosign(signers[0].0, signers[0].1, height, 'a');
+            for (byte, signer) in &signers[1..] {
+                assert!(partial.merge(&cosign(*byte, *signer, height, 'a')));
+            }
+            partial
+        };
+        // Key 0 alone in seven blocks, keys 1 and 2 together in two lower ones
+        // (as with a higher threshold): one too many.
+        let mut partials: Vec<_> = (0..7).map(|k| at(&[(11, 0)], 990 - k)).collect();
+        partials.push(at(&[(12, 1), (13, 2)], 950));
+        partials.push(at(&[(12, 1), (13, 2)], 940));
+        partials.sort_by(|a, b| b.height.cmp(&a.height));
+        share_partials(&mut partials);
+        assert_eq!(partials.len(), MAX_PARTIALS);
+        assert_eq!(partials.iter().filter(|p| p.signers().eq([0u8])).count(), 6);
+        assert_eq!(partials.iter().filter(|p| p.signers().eq([1u8, 2])).count(), 2);
+        assert!(!partials.iter().any(|p| p.height == 984), "key 0's lowest went");
+        // When a key shares its lowest block, only its signature goes.
+        let mut shared: Vec<_> = (0..8).map(|k| at(&[(11, 0)], 990 - k)).collect();
+        shared.push(at(&[(11, 0), (12, 1)], 900));
+        share_partials(&mut shared);
+        assert_eq!(shared.len(), MAX_PARTIALS);
+        let lowest = shared.last().unwrap();
+        assert_eq!((lowest.height, lowest.signers().collect::<Vec<_>>()), (900, vec![1]));
     }
 
     /// AUDITORIA ZQ-06b: una parcial guardada no se vuelve a verificar al
