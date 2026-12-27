@@ -915,8 +915,15 @@ async fn refresh_templates(hub: Arc<Hub>) {
             match tokio::task::spawn_blocking(move || builder.build_job(&payout)).await {
                 Ok(Ok(job)) => {
                     hub.warm(&job.seed);
-                    if let Ok(mut jobs) = hub.current.lock() {
-                        jobs.insert(key.clone(), job);
+                    // Not for an address whose last miner left meanwhile: its
+                    // job would stay behind (miners, then current: the order
+                    // of release_payout).
+                    if let Ok(miners) = hub.miners.lock() {
+                        if miners.contains_key(&key) {
+                            if let Ok(mut jobs) = hub.current.lock() {
+                                jobs.insert(key.clone(), job);
+                            }
+                        }
                     }
                     let _ = hub.jobs.send(key);
                 }
@@ -1070,15 +1077,7 @@ async fn session(hub: Arc<Hub>, stream: TcpStream, mut admission: Option<Admissi
     // Pase lo que pase, el minero deja de contar para su direccion de cobro.
     if let Some(key) = payout {
         if let Ok(mut miners) = hub.miners.lock() {
-            if let Some(count) = miners.get_mut(&key) {
-                *count = count.saturating_sub(1);
-                if *count == 0 {
-                    miners.remove(&key);
-                    if let Ok(mut jobs) = hub.current.lock() {
-                        jobs.remove(&key);
-                    }
-                }
-            }
+            release_payout(&mut miners, &hub, &key);
         }
     }
     result
@@ -1286,6 +1285,34 @@ pub fn worker_name(raw: &str) -> String {
     }
 }
 
+/// Whether a login for `key` passes [`Backend::max_payout_addresses`]: a new
+/// address takes a slot, but the address it leaves (`previous`) gives its
+/// slot back if this connection was its only miner.
+fn too_many_payouts(miners: &HashMap<String, usize>, key: &str, previous: Option<&str>, limit: usize) -> bool {
+    if miners.contains_key(key) {
+        return false;
+    }
+    let freed = previous.is_some_and(|previous| previous != key && miners.get(previous).is_some_and(|count| *count <= 1));
+    miners.len() - usize::from(freed) >= limit
+}
+
+/// A connection stops mining for `key`: with its last miner, the address and
+/// its job go, and so does its slot of [`Backend::max_payout_addresses`].
+/// Bug bounty 26/12/2026: before, a login with another address on the same
+/// connection left the old one counted at zero for good, so 16 logins on one
+/// connection kept every other address out of the node.
+fn release_payout(miners: &mut HashMap<String, usize>, hub: &Hub, key: &str) {
+    if let Some(count) = miners.get_mut(key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            miners.remove(key);
+            if let Ok(mut jobs) = hub.current.lock() {
+                jobs.remove(key);
+            }
+        }
+    }
+}
+
 /// Un login: el trabajo de la conexión, o el error para el minero (el `Err`
 /// de afuera es un error de la conexión).
 async fn login(
@@ -1304,6 +1331,7 @@ async fn login(
         .unwrap_or("")
         .to_string();
     let resolver = Arc::clone(hub);
+    let previous = payout.clone();
     let built = tokio::task::spawn_blocking(move || {
         resolver.backend.ready()?;
         // Modo pool: el login tiene que ser una dirección; la conexión cuenta
@@ -1323,7 +1351,7 @@ async fn login(
             let busy = resolver
                 .miners
                 .lock()
-                .map(|miners| miners.len() >= resolver.backend.max_payout_addresses() && !miners.contains_key(&key))
+                .map(|miners| too_many_payouts(&miners, &key, previous.as_deref(), resolver.backend.max_payout_addresses()))
                 .unwrap_or(true);
             if busy {
                 return Err("too many payout addresses on this node".to_string());
@@ -1347,17 +1375,15 @@ async fn login(
     hub.warm(&job.seed);
     if payout.as_deref() != Some(key.as_str()) {
         let mut miners = hub.miners.lock().map_err(|_| "miners lock poisoned".to_string())?;
-        if miners.len() >= hub.backend.max_payout_addresses() && !miners.contains_key(&key) {
+        if too_many_payouts(&miners, &key, payout.as_deref(), hub.backend.max_payout_addresses()) {
             drop(miners);
             if let Some(miner) = &miner {
                 hub.backend.pool_connection(miner, false);
             }
             return Ok(Err("too many payout addresses on this node".to_string()));
         }
-        if let Some(previous) = payout.as_ref() {
-            if let Some(count) = miners.get_mut(previous) {
-                *count = count.saturating_sub(1);
-            }
+        if let Some(previous) = payout.as_deref() {
+            release_payout(&mut miners, hub, previous);
         }
         *miners.entry(key.clone()).or_insert(0) += 1;
         *payout = Some(key);
@@ -1621,54 +1647,52 @@ mod aud_disponibilidad {
         assert!(gone(&closed), "{closed:?}");
     }
 
-    /// ZQ-09 (slots de pago, Stratum sin --pool): a login with another
-    /// address on the same connection leaves the old one counted at 0, and
-    /// nothing removes it.
+    /// Payout slots (Stratum without --pool, bug bounty 26/12/2026): before,
+    /// a login with another address on the same connection left the old one
+    /// counted at zero, and nothing removed it: 16 logins on one connection
+    /// kept every other address out for good. Now an address and its job go
+    /// with their last miner. Control: 16 miners with 16 addresses still
+    /// keep a 17th out, and one of them may move to it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn aud_zq09_payout_slots_leak_on_relogin() {
+    async fn zq09_payout_slots_are_given_back_on_relogin() {
         let dir = tempfile::tempdir().unwrap();
         let state = state(&dir);
         let backend = Arc::new(StarkBackend::new(state, None).unwrap());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let bind = listener.local_addr().unwrap();
-        tokio::spawn(serve_listener(listener, backend));
-        let addresses: Vec<String> = (0..20u8)
+        let (bind, hub) = serve_with(backend, Limits::default()).await;
+        let addresses: Vec<String> = (0..17u8)
             .map(|i| Account::from_seed(&[100 + i; 32], 3, 0).unwrap().address().encode().unwrap())
             .collect();
-        let (mut writer, mut lines) = connect(bind).await;
-        let mut latest = None;
-        let mut accepted = 0;
-        for (i, address) in addresses.iter().take(17).enumerate() {
-            let reply = call(&mut writer, &mut lines, json!({"id": i, "method": "login",
-                "params": {"login": address, "pass": "x"}}), &mut latest).await;
-            if reply["error"].is_null() {
-                accepted += 1;
-            } else {
-                eprintln!("AUD ZQ09 login {i}: {}", reply["error"]["message"]);
-            }
-        }
         let count = |hub: &Hub| {
             let miners = hub.miners.lock().unwrap();
             (miners.len(), miners.values().filter(|c| **c == 0).count())
         };
-        let hub = HUB.get().unwrap();
-        eprintln!("AUD ZQ09 una conexión, 17 logins: {accepted} aceptados; (entradas, en cero) = {:?}", count(hub));
+        let jobs = |hub: &Hub| hub.current.lock().unwrap().len();
+        let login = |i: usize, address: &str| json!({"id": i, "method": "login", "params": {"login": address, "pass": "x"}});
+        let (mut writer, mut lines) = connect(bind).await;
+        let mut latest = None;
+        for (i, address) in addresses.iter().enumerate() {
+            let reply = call(&mut writer, &mut lines, login(i, address), &mut latest).await;
+            assert!(reply["error"].is_null(), "login {i}: {reply}");
+        }
+        assert_eq!((count(&hub), jobs(&hub)), ((1, 0), 1), "one connection, one address and its job");
         drop(writer);
         drop(lines);
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        eprintln!("AUD ZQ09 tras cerrar la conexión: (entradas, en cero) = {:?}", count(hub));
-        let mut results = Vec::new();
+        assert!(eventually(|| count(&hub) == (0, 0) && jobs(&hub) == 0).await, "{:?}", count(&hub));
+
         let mut keep = Vec::new();
-        for (i, address) in addresses[17..19].iter().enumerate() {
+        for (i, address) in addresses.iter().take(MAX_PAYOUT_ADDRESSES).enumerate() {
             let (mut writer, mut lines) = connect(bind).await;
-            let reply = call(&mut writer, &mut lines, json!({"id": 100 + i, "method": "login",
-                "params": {"login": address, "pass": "x"}}), &mut latest).await;
-            results.push(reply["error"]["message"].as_str().unwrap_or("OK").to_string());
+            let reply = call(&mut writer, &mut lines, login(100 + i, address), &mut latest).await;
+            assert!(reply["error"].is_null(), "miner {i}: {reply}");
             keep.push((writer, lines));
         }
-        eprintln!("AUD ZQ09 dos mineros honestos nuevos, después: {results:?}");
-        assert_eq!(results[0], "OK");
-        assert!(results[1].contains("too many payout addresses"));
+        let (mut writer, mut lines) = connect(bind).await;
+        let refused = call(&mut writer, &mut lines, login(200, &addresses[16]), &mut latest).await;
+        assert!(refused["error"]["message"].as_str().unwrap().contains("too many payout addresses"), "{refused}");
+        let (writer, lines) = &mut keep[0];
+        let moved = call(writer, lines, login(201, &addresses[16]), &mut latest).await;
+        assert!(moved["error"].is_null(), "{moved}");
+        assert_eq!((count(&hub), jobs(&hub)), ((MAX_PAYOUT_ADDRESSES, 0), MAX_PAYOUT_ADDRESSES));
     }
 
     /// ZQ-09C (bug bounty 26/12/2026): before, every submission, wrong ones
