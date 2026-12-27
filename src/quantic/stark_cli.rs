@@ -234,6 +234,22 @@ pub(crate) fn create_wallet(
     seed: &[u8; 32],
     password: &str,
 ) -> Result<String, String> {
+    create_wallet_with(path, profile, seed, password, 1)
+}
+
+/// [`create_wallet`] that reads for `addresses` receive addresses (the seed's
+/// accounts `0..addresses`, 1 to [`MAX_ADDRESSES`]): what a restore writes
+/// when the wallet it restores had more than its main one.
+pub(crate) fn create_wallet_with(
+    path: &Path,
+    profile: Profile,
+    seed: &[u8; 32],
+    password: &str,
+    addresses: u32,
+) -> Result<String, String> {
+    if !(1..=MAX_ADDRESSES).contains(&addresses) {
+        return Err("a wallet has one to eight addresses".into());
+    }
     let account = Account::from_seed(seed, profile.network, 0).map_err(error)?;
     let address = account.address().encode().map_err(error)?;
     let encrypted = crate::wallet::storage::encrypt_data(seed, password).map_err(error)?;
@@ -242,7 +258,7 @@ pub(crate) fn create_wallet(
         chain_id: profile.chain_id.into(),
         address: address.clone(),
         encrypted_seed_hex: hex::encode(encrypted),
-        addresses: 1,
+        addresses,
     };
     write_new(path, &serde_json::to_vec_pretty(&file).map_err(error)?)?;
     Ok(address)

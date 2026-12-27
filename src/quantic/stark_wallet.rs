@@ -39,7 +39,7 @@ use super::{
     stark::{
         protocol::{
             integrated::{random_tag, tag_allowed, tag_memo, zoka_id_input, IntegratedAddress},
-            light::LightWallet,
+            light::{LightWallet, MAX_ADDRESSES},
             scan::{ScanPage2, MAX_SCAN_BLOCKS, MAX_SCAN_PAGE_BYTES},
             transaction::Transaction,
             wallet::{Account, Address, ShortAddress},
@@ -51,7 +51,7 @@ use super::{
 };
 use crate::economics::{format_zka_amount, parse_zka_amount};
 
-const USAGE: &str = "usage: zoka quantic-pq-wallet <new|generate-phrase|restore|address|addresses|new-address|publish-address|integrated-address|parse-address|list|balance|history|estimate-fee|send|show-phrase|show-view-key|change-password|backup|import-backup> --network testnet|mainnet|regtest --dir DIR [--name WALLET | --address ITS_ADDRESS] [--password-env VAR | --password-file FILE | --password-stdin] [--api http://127.0.0.1:9140 (mainnet: 9240)] [history: --limit N] [show-view-key: --incoming] [restore: --phrase-env VAR or the phrase on stdin] [estimate-fee and send: --amount COINS (ZKA; ZOKA on the mainnet)] [send: --to FULL_SHORT_OR_INTEGRATED [--memo TEXT]] [integrated-address: --tag N] [parse-address: --address TEXT] [change-password: --new-password-env VAR] [backup: --out FILE] [import-backup: --file FILE] [--json]";
+const USAGE: &str = "usage: zoka quantic-pq-wallet <new|generate-phrase|restore|address|addresses|new-address|publish-address|integrated-address|parse-address|list|balance|history|estimate-fee|send|show-phrase|show-view-key|change-password|backup|import-backup> --network testnet|mainnet|regtest --dir DIR [--name WALLET | --address ITS_ADDRESS] [--password-env VAR | --password-file FILE | --password-stdin] [--api http://127.0.0.1:9140 (mainnet: 9240)] [history: --limit N] [show-view-key: --incoming] [restore: --phrase-env VAR or the phrase on stdin] [restore: --addresses N (1 to 8, default 1)] [estimate-fee and send: --amount COINS (ZKA; ZOKA on the mainnet)] [send: --to FULL_SHORT_OR_INTEGRATED [--memo TEXT]] [integrated-address: --tag N] [parse-address: --address TEXT] [change-password: --new-password-env VAR] [backup: --out FILE] [import-backup: --file FILE] [--json]";
 const DEFAULT_API: &str = "http://127.0.0.1:9140";
 /// The node API a wallet of `profile` asks without `--api`: 9140 on the
 /// testnet (and regtest), 9240 on the mainnet, as `Profile::default_api`.
@@ -825,6 +825,24 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
             if path.exists() {
                 return Err(format!("a wallet named {name} already exists"));
             }
+            // `restore --addresses N`: bug bounty ZQ-12 (26/12/2026). A
+            // restore read for the main address only, and an address added
+            // later (`new-address`) is read from then on: payments that had
+            // reached the other addresses of the restored wallet were never
+            // found. The addresses come from the seed and their index, so a
+            // restore told how many the wallet had reads them all from its
+            // first block.
+            let addresses: u32 = match option(args, "--addresses") {
+                None => 1,
+                Some(_) if action == "new" => {
+                    return Err("--addresses is for restore: a new wallet starts with one address, and new-address adds more".into());
+                }
+                Some(text) => text
+                    .parse()
+                    .ok()
+                    .filter(|count| (1..=MAX_ADDRESSES).contains(count))
+                    .ok_or("--addresses must be a number from 1 to 8")?,
+            };
             let password = required_password(args)?;
             let seed = if action == "new" {
                 fresh_seed()?
@@ -844,8 +862,19 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
             let address = blocking({
                 let seed = seed.clone();
                 move || {
-                    leftover_state(&path, &seed, profile)?;
-                    stark_cli::create_wallet(&path, profile, &seed, &password)
+                    // A state of this seed left from before is kept; if it
+                    // read for fewer addresses, it never read the others'
+                    // past, which is what `--addresses` asks for.
+                    if let Some(state) = leftover_state(&path, &seed, profile)? {
+                        if state.addresses() < addresses && state.height() > 0 {
+                            return Err(format!(
+                                "the wallet state left at {} read the chain for {} address(es), not {addresses}: once no payment of this wallet is waiting to be mined, move it away and restore again, so that every address is read from the start",
+                                light_path(&path).display(),
+                                state.addresses()
+                            ));
+                        }
+                    }
+                    stark_cli::create_wallet_with(&path, profile, &seed, &password, addresses)
                 }
             })
             .await?;
@@ -853,6 +882,8 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
                 json!({"name":name,"address":address,"short_address":short_of(&address, profile)});
             if action == "new" {
                 reply["recovery_phrase"] = phrase_of(&seed)?.as_str().into();
+            } else {
+                reply["addresses"] = addresses.into();
             }
             Ok(reply)
         }
@@ -931,6 +962,10 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
         "new-address" => {
             let (name, path) = store.select(args)?;
             let password = required_password(args)?;
+            // A wallet that already read the chain reads the new address
+            // from now on only (ZQ-12): said in the reply, with the way to
+            // find what an earlier copy of the wallet received there.
+            let has_read = light_path(&path).exists();
             let (index, address) = blocking(move || {
                 let _lock = stark_cli::wallet_lock(&path)?;
                 stark_cli::add_address(&path, &password)
@@ -941,9 +976,17 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
             // Published right away, so its short form works; a node that is
             // off leaves it for `publish-address --index` later.
             let published = blocking(move || publish(&api, address)).await;
-            Ok(json!({"name":name,"index":index,"address":full,"short_address":short,
+            let mut reply = json!({"name":name,"index":index,"address":full,"short_address":short,
                 "published":published.is_ok(),"publish_error":published.err(),
-                "note":"payments to this address are found from now on; give it out after creating it"}))
+                "note":"payments to this address are found from now on; give it out after creating it"});
+            if has_read {
+                reply["history_note"] = format!(
+                    "this wallet had already read the chain, so address {index} is read from now on: if an earlier copy of this wallet (same recovery phrase) made it and was paid there, those payments are not in this wallet's balance or history. To find them, restore the wallet from its recovery phrase with --addresses {}, which reads every address from the start",
+                    index + 1
+                )
+                .into();
+            }
+            Ok(reply)
         }
         "publish-address" => {
             let (name, path) = store.select(args)?;
@@ -1495,6 +1538,87 @@ mod tests {
         }
         assert!(stark_cli::add_address(&file, "a test password").is_err());
         assert!(act("new-address", &with(dir.path(), &closed)).await.is_err());
+    }
+
+    /// Bug bounty ZQ-12 (26/12/2026): a restore read for the main address
+    /// only, and an address added later is read from then on, so what had
+    /// reached the restored wallet's other addresses was never found.
+    /// `restore --addresses N` reads them all from the first block;
+    /// `new-address` on a wallet that already read the chain says how.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restore_told_its_addresses_finds_their_past() {
+        let dir = tempfile::tempdir().unwrap();
+        let miner = act("new", &with(dir.path(), &["--name", "miner"])).await.unwrap();
+        let miner_address = Address::decode(miner["address"].as_str().unwrap(), 3).unwrap();
+        act("new", &with(dir.path(), &["--name", "shop"])).await.unwrap();
+        let closed = ["--name", "shop", "--api", "http://127.0.0.1:9"];
+        let second = act("new-address", &with(dir.path(), &closed)).await.unwrap();
+        assert!(second.get("history_note").is_none(), "nothing read yet: {second}");
+        let storage =
+            Arc::new(crate::storage::RocksDbStorage::new(dir.path().join("node")).unwrap());
+        storage
+            .put_raw(stark_api::DB_MARKER, Profile::REGTEST.chain_id.as_bytes().to_vec())
+            .unwrap();
+        let node = stark_api::NodeState::new(storage).unwrap();
+        stark_node::mine_once(&node, miner_address.clone()).await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api = format!("http://{}", listener.local_addr().unwrap());
+        let served = node.clone();
+        let server = tokio::spawn(async move { axum::serve(listener, stark_api::router(served)).await });
+        let on = |name: &str, more: &[&str]| {
+            [with(dir.path(), &["--name", name, "--api", &api]), args(more)].concat()
+        };
+        // Paid at the shop's address #1.
+        let to = second["address"].as_str().unwrap();
+        act("send", &on("miner", &["--to", to, "--amount", "20"])).await.unwrap();
+        stark_node::mine_once(&node, miner_address.clone()).await.unwrap();
+        let phrase = {
+            let shop = dir.path().join("wallets").join("shop.json");
+            let (_, _, seed) = stark_cli::open_wallet_seed(&shop, "a test password").unwrap();
+            phrase_of(&seed).unwrap()
+        };
+        let restore = |name: &str, more: &[&str]| {
+            [with(dir.path(), &["--name", name, "--phrase", phrase.as_str()]), args(more)].concat()
+        };
+
+        // Restored with its main address only: #1's payment is not found.
+        let one = act("restore", &restore("one", &[])).await.unwrap();
+        assert_eq!(one["addresses"], 1);
+        let seen = act("balance", &on("one", &[])).await.unwrap();
+        assert_eq!(seen["spendable_atoms"], 0, "{seen}");
+        // Its state, left by itself with fewer addresses, is not taken for a
+        // read of all of them.
+        let one_file = dir.path().join("wallets").join("one.json");
+        let aside = dir.path().join("one-aside.json");
+        fs::rename(&one_file, &aside).unwrap();
+        let refused = act("restore", &restore("one", &["--addresses", "2"])).await.unwrap_err();
+        assert!(refused.contains("not 2") && refused.contains("move it away"), "{refused}");
+        assert!(!one_file.exists());
+        fs::rename(&aside, &one_file).unwrap();
+        // Adding #1 now reads it from here on, and the reply says so.
+        let later = act("new-address", &with(dir.path(), &["--name", "one", "--api", "http://127.0.0.1:9"]))
+            .await
+            .unwrap();
+        assert_eq!(later["address"], second["address"]);
+        let note = later["history_note"].as_str().unwrap();
+        assert!(note.contains("--addresses 2"), "{note}");
+        let still = act("balance", &on("one", &[])).await.unwrap();
+        assert_eq!(still["spendable_atoms"], 0, "{still}");
+
+        // Told it had two: both are read from the first block.
+        let two = act("restore", &restore("two", &["--addresses", "2"])).await.unwrap();
+        assert_eq!(two["addresses"], 2);
+        let found = act("balance", &on("two", &[])).await.unwrap();
+        assert_eq!(found["spendable_atoms"], 20 * ATOMS, "{found}");
+        let listed = act("addresses", &with(dir.path(), &["--name", "two"])).await.unwrap();
+        assert_eq!(listed["addresses"][1]["address"], second["address"]);
+
+        // Out of range, or on a new wallet: refused.
+        for count in ["0", "9", "two"] {
+            assert!(act("restore", &restore("other", &["--addresses", count])).await.is_err(), "{count}");
+        }
+        assert!(act("new", &with(dir.path(), &["--name", "other", "--addresses", "2"])).await.is_err());
+        server.abort();
     }
 
     #[tokio::test]

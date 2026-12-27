@@ -2113,7 +2113,7 @@ mod tests {
     }
 
     /// Page after page for a wallet of several addresses.
-    fn audit_sync_for(chain: &Chain, wallet: &mut LightWallet, accounts: &[Account]) {
+    fn sync_for(chain: &Chain, wallet: &mut LightWallet, accounts: &[Account]) {
         for _ in 0..10 {
             wallet.add_page_for(accounts, &chain.page(wallet.next())).unwrap();
             if wallet.in_sync() {
@@ -2123,13 +2123,17 @@ mod tests {
         panic!("the wallet does not catch up");
     }
 
-    /// AUDIT ZQ-12 (restoring additional addresses): the addresses come from
-    /// the seed and an index, so a restore can derive them again, but it reads
-    /// for as many as it is told before its first page. A restore that starts
-    /// with one (what `restore` writes) does not see what came to #1, and
-    /// adding #1 afterwards reads it from the next block only.
+    /// Bug bounty ZQ-12 (26/12/2026, restoring additional addresses): the
+    /// addresses come from the seed and an index, so a restore can derive
+    /// them again, but the engine reads for as many as it is told before its
+    /// first page. One that starts with one does not see what came to #1,
+    /// and adding #1 afterwards reads it from the next block only: that is
+    /// why the CLI's `restore --addresses N` tells the engine before the
+    /// first page (see `a_restore_told_its_addresses_finds_their_past` in
+    /// the wallet CLI), and `new-address` on a wallet that already read the
+    /// chain says so.
     #[test]
-    fn audit_restore_sees_only_the_addresses_it_reads_for() {
+    fn a_restore_reads_the_past_only_of_the_addresses_it_starts_with() {
         let alice = Account::from_seed(&[51; 32], NET, 0).unwrap();
         let seed = [52; 32];
         let account = |i: u32| Account::from_seed(&seed, NET, i).unwrap();
@@ -2160,21 +2164,18 @@ mod tests {
         let two = vec![account(0), account(1)];
         // Restored from the words with one address.
         let mut restored = LightWallet::new(NET, 1).unwrap();
-        audit_sync_for(&chain, &mut restored, &one);
+        sync_for(&chain, &mut restored, &one);
         let first = restored.balance().spendable_atoms;
         // `new-address` after the restore: #1 again, read from the next block.
         restored.set_addresses(2).unwrap();
         chain.mine(&alice, vec![], 0);
-        audit_sync_for(&chain, &mut restored, &two);
+        sync_for(&chain, &mut restored, &two);
         let after_adding = restored.balance().spendable_atoms;
         // Positive control: told two addresses before its first page.
         let mut told = LightWallet::new(NET, 1).unwrap();
         told.set_addresses(2).unwrap();
-        audit_sync_for(&chain, &mut told, &two);
+        sync_for(&chain, &mut told, &two);
         let control = told.balance().spendable_atoms;
-        eprintln!(
-            "AUDIT restore: one address {first}, after new-address {after_adding}, told two {control} atoms"
-        );
         assert_eq!(first, 0, "the restore does not see #1");
         assert_eq!(after_adding, 0, "adding #1 later does not find its past payment");
         assert_eq!(control, 20 * ATOMS, "a read that knows #1 from the start finds it");
