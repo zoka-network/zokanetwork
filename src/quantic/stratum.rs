@@ -1045,6 +1045,10 @@ fn job_params(hub: &Hub, job: &Arc<Job>, extranonce: u32, pool: &mut Option<Pool
     session.next_wire += 1;
     let wire = format!("{}-{:x}", job.id, session.next_wire);
     let params = job.notification(&hub.chain_id, extranonce, &wire, &target);
+    // Bug bounty ZB-CGFWMH / ZB-ZKPR0P: never keep two live difficulty targets
+    // for the same job template, or a miner can test both thresholds and earn
+    // 2-5x its work by picking the highest difficulty each share passes.
+    session.sent.retain(|sent| sent.job.id != job.id);
     session.sent.push_back(SentJob {
         wire,
         job: Arc::clone(job),
