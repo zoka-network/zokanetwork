@@ -71,6 +71,17 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// Inbound sessions. Each one holds at most one stream, and verification
 /// work shares the node's two crypto permits whatever this number is.
 const MAX_CONNECTIONS: usize = 64;
+/// Inbound sessions one endpoint may hold at once. An honest node keeps one
+/// with each peer, two while a probe or a one-off tool overlaps it. Until
+/// 5.5.1 the [`MAX_CONNECTIONS`] were for anyone, and a single endpoint took
+/// them all and kept them with `PEERS`, so nobody else got in (bug bounty
+/// ZQ-07b, 26/12/2026).
+const MAX_SESSIONS_PER_ENDPOINT: usize = 4;
+/// Inbound sessions from one direct IP address (IPv6 by its /64), whatever
+/// endpoints it uses: room for several nodes behind one NAT, or phones behind
+/// a carrier's. A connection through a relay or Tor shows no address of the
+/// peer, only its endpoint, which [`MAX_SESSIONS_PER_ENDPOINT`] bounds.
+const MAX_SESSIONS_PER_IP: usize = 16;
 /// How long a request body has to arrive once its header did, plus a second
 /// for every [`MIN_BODY_RATE`] bytes it announced, and never more than
 /// [`REQUEST_TIMEOUT`]. A body is read before the request takes a crypto
@@ -238,6 +249,76 @@ impl ServerIdentity {
     }
 }
 
+/// What the inbound sessions past their TLS handshake hold, by endpoint and
+/// by direct IP (bug bounty ZQ-07b, 26/12/2026). Checked once TLS has shown
+/// both: an address a sender only claims cannot use up somebody else's room.
+#[derive(Default)]
+struct Slots(std::sync::Mutex<std::collections::BTreeMap<SlotKey, usize>>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SlotKey {
+    Endpoint(EndpointId),
+    Ip(std::net::IpAddr),
+}
+
+/// One session's place in [`Slots`], given back when it ends.
+struct Slot {
+    slots: Arc<Slots>,
+    keys: Vec<SlotKey>,
+}
+
+/// IPv4 as it is; IPv6, also an IPv4-mapped one, by its /64: one machine
+/// usually has the whole /64.
+fn ip_group(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip.to_canonical() {
+        std::net::IpAddr::V6(v6) => {
+            let s = v6.segments();
+            std::net::Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0).into()
+        }
+        v4 => v4,
+    }
+}
+
+impl Slots {
+    /// A place for one more session of `endpoint`, from `ip` when it came
+    /// directly; None while either already holds its share. Loopback has no
+    /// share of its own: it is this machine's own tools, never a remote peer.
+    fn take(self: &Arc<Self>, endpoint: EndpointId, ip: Option<std::net::IpAddr>) -> Option<Slot> {
+        let mut wanted = vec![(SlotKey::Endpoint(endpoint), MAX_SESSIONS_PER_ENDPOINT)];
+        if let Some(ip) = ip.filter(|ip| !ip.to_canonical().is_loopback()) {
+            wanted.push((SlotKey::Ip(ip_group(ip)), MAX_SESSIONS_PER_IP));
+        }
+        let mut held = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if wanted
+            .iter()
+            .any(|(key, share)| held.get(key).is_some_and(|n| n >= share))
+        {
+            return None;
+        }
+        for (key, _) in &wanted {
+            *held.entry(*key).or_insert(0) += 1;
+        }
+        Some(Slot {
+            slots: self.clone(),
+            keys: wanted.into_iter().map(|(key, _)| key).collect(),
+        })
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut held = self.slots.0.lock().unwrap_or_else(|p| p.into_inner());
+        for key in &self.keys {
+            if let Some(n) = held.get_mut(key) {
+                *n -= 1;
+                if *n == 0 {
+                    held.remove(key);
+                }
+            }
+        }
+    }
+}
+
 fn transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .max_concurrent_bidi_streams(1u32.into())
@@ -330,6 +411,7 @@ pub async fn serve_bound(
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     let budget = Arc::new(Semaphore::new(BODY_BUDGET_KIB));
     let signers = Arc::new(Semaphore::new(HANDSHAKE_SIGNERS));
+    let slots = Arc::new(Slots::default());
     let task = tokio::spawn(async move {
         while let Some(incoming) = listener.accept().await {
             let Ok(permit) = connections.clone().try_acquire_owned() else {
@@ -341,24 +423,34 @@ pub async fn serve_bound(
             let server_id = listener.id();
             let budget = budget.clone();
             let signers = signers.clone();
+            let slots = slots.clone();
             tokio::spawn(async move {
                 let _permit = permit;
                 let _inbound = state.peers.inbound();
                 // A node in Tor mode arrives on the stream transport, whose
                 // circuit adds seconds to every round trip.
-                let limit = match incoming.remote_addr() {
-                    iroh::endpoint::IncomingAddr::Custom(_) => TOR_HANDSHAKE_TIMEOUT,
-                    _ => HANDSHAKE_TIMEOUT,
+                let (limit, ip) = match incoming.remote_addr() {
+                    iroh::endpoint::IncomingAddr::Custom(_) => (TOR_HANDSHAKE_TIMEOUT, None),
+                    iroh::endpoint::IncomingAddr::Ip(address) => {
+                        (HANDSHAKE_TIMEOUT, Some(address.ip()))
+                    }
+                    _ => (HANDSHAKE_TIMEOUT, None),
                 };
                 let connected = tokio::time::timeout(limit, async {
                     let connection = incoming.await.map_err(err)?;
+                    // Before the ML-DSA signature, the costly part of the
+                    // handshake: a peer over its share gets nothing signed.
+                    let Some(slot) = slots.take(connection.remote_id(), ip) else {
+                        connection.close(2u32.into(), b"too many STARK sessions from this peer");
+                        return Err("STARK sessions per peer".into());
+                    };
                     let (send, recv) =
                         authenticate_server(&connection, server_id, &identity, &state, &signers)
                             .await?;
-                    Ok::<_, String>((connection, send, recv))
+                    Ok::<_, String>((connection, send, recv, slot))
                 })
                 .await;
-                if let Ok(Ok((connection, send, recv))) = connected {
+                if let Ok(Ok((connection, send, recv, _slot))) = connected {
                     // Named while the session lasts: GET /peers lists it.
                     let _session = state.peers.inbound_session(connection.remote_id());
                     let _ = serve_requests(&connection, send, recv, state, &budget).await;
@@ -620,9 +712,30 @@ async fn serve_requests(
     budget: &Arc<Semaphore>,
 ) -> Result<(), String> {
     let mut exchange = Exchange::default();
+    // A session lives on requests for the chain. `PEERS` and `ANNOUNCE` are
+    // answered from the peer table alone, and until 5.5.1 a `PEERS` every
+    // minute kept a session, and its slot, for ever (bug bounty ZQ-07b,
+    // 26/12/2026): they no longer keep it open. An honest session asks HEAD
+    // every cycle, every few seconds.
+    let mut kept = tokio::time::Instant::now();
     loop {
+        let header =
+            tokio::time::timeout_at(kept + REQUEST_TIMEOUT, read_request_header(&mut recv)).await;
+        let (tag, len) = match header {
+            Ok(Ok(header)) => header,
+            Ok(Err(_)) => {
+                connection.close(1u32.into(), b"invalid STARK request");
+                return Err("STARK request ended".into());
+            }
+            Err(_) => {
+                connection.close(0u32.into(), b"STARK session idle");
+                return Err("STARK session idle".into());
+            }
+        };
+        if !matches!(tag, PEERS | ANNOUNCE) {
+            kept = tokio::time::Instant::now();
+        }
         let request = async {
-            let (tag, len) = read_request_header(&mut recv).await?;
             // The whole body first, whatever the request: only then may it
             // wait for a crypto permit (bug bounty ZQ-07, 26/12/2026).
             let body = read_body(&mut recv, len, budget).await?;
@@ -2226,11 +2339,31 @@ mod aud_disponibilidad {
         server.close().await;
     }
 
-    /// ZQ-07: the 64 inbound sessions are for everyone; one endpoint takes
-    /// them all and keeps them past REQUEST_TIMEOUT with PEERS, which needs
-    /// no permit. Everyone else is refused.
+    /// A session as an attacker opens it, or the error that stops it: a
+    /// server over the endpoint's share closes the connection after TLS.
+    async fn try_raw_session(
+        endpoint: &Endpoint,
+        descriptor: &NodeDescriptor,
+    ) -> Result<(Connection, SendStream, RecvStream), String> {
+        let connection = endpoint
+            .connect(descriptor.endpoint_addr.clone(), ALPN)
+            .await
+            .map_err(err)?;
+        let (mut send, mut recv) = connection.open_bi().await.map_err(err)?;
+        send.write_all(MAGIC).await.map_err(err)?;
+        let mut hello = vec![0; ML_DSA_65_PUBLIC_KEY_BYTES + ML_DSA_65_SIGNATURE_BYTES];
+        recv.read_exact(&mut hello).await.map_err(err)?;
+        Ok((connection, send, recv))
+    }
+
+    /// ZQ-07b: until 5.5.1 the 64 inbound sessions were for everyone, and one
+    /// endpoint took them all and kept them past REQUEST_TIMEOUT with PEERS,
+    /// which needs no permit: everyone else was refused (bug bounty ZQ-07b,
+    /// 26/12/2026). Now one endpoint gets MAX_SESSIONS_PER_ENDPOINT, an
+    /// honest peer still gets in, and sessions that only ask PEERS close once
+    /// REQUEST_TIMEOUT has passed, while one that asks for the chain stays.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn aud_zq07_one_endpoint_takes_every_inbound_slot() {
+    async fn zq07b_one_endpoint_holds_its_share_and_only_while_it_works() {
         let (state, _dir) = state();
         let server = serve(
             state.clone(),
@@ -2242,57 +2375,90 @@ mod aud_disponibilidad {
         let descriptor = localhost(&server);
         let endpoint = attacker_endpoint().await;
         let mut held = Vec::new();
+        let mut refused = 0;
         let start = Instant::now();
         for _ in 0..MAX_CONNECTIONS {
-            held.push(raw_session(&endpoint, &descriptor).await);
+            match tokio::time::timeout(Duration::from_secs(10), try_raw_session(&endpoint, &descriptor)).await {
+                Ok(Ok(session)) => held.push(session),
+                _ => refused += 1,
+            }
         }
         eprintln!(
-            "AUD ZQ07 {} sesiones de UN endpoint en {:?}; estado: {}",
+            "ZQ07b {} sesiones de UN endpoint y {refused} rechazadas en {:?}; estado: {}",
             held.len(),
             start.elapsed(),
             state.peers.status()
         );
-        let t = Instant::now();
-        let refused =
-            tokio::time::timeout(Duration::from_secs(30), Client::connect(&descriptor, presets::Minimal)).await;
-        let outcome = match &refused {
-            Ok(Ok(_)) => "autenticada".to_string(),
-            Ok(Err(error)) => format!("rechazada: {error}"),
-            Err(_) => "plazo vencido".to_string(),
-        };
-        eprintln!("AUD ZQ07 conexión honesta número 65: {outcome} tras {:?}", t.elapsed());
-        assert!(!matches!(refused, Ok(Ok(_))));
-        let mut bytes = 0usize;
+        assert_eq!(held.len(), MAX_SESSIONS_PER_ENDPOINT);
+        let start = Instant::now();
+        let mut honest = Client::connect(&descriptor, presets::Minimal).await.unwrap();
+        assert_eq!(honest.head().await.unwrap().height, 0);
+
+        // The held sessions ask only PEERS; the honest one asks HEAD.
         for _ in 0..2 {
-            tokio::time::sleep(Duration::from_secs(70)).await;
+            tokio::time::sleep(Duration::from_secs(50)).await;
             for (_, send, recv) in held.iter_mut() {
                 send.write_all(&[PEERS, 0, 0, 0, 0]).await.unwrap();
                 let (status, _) = read_resp(recv).await;
                 assert_eq!(status, 0);
-                bytes += 5;
             }
+            assert_eq!(honest.head().await.unwrap().height, 0);
         }
-        let refused =
-            tokio::time::timeout(Duration::from_secs(30), Client::connect(&descriptor, presets::Minimal)).await;
+        for (connection, _, _) in &held {
+            let closed = tokio::time::timeout(
+                (REQUEST_TIMEOUT + Duration::from_secs(10)).saturating_sub(start.elapsed()),
+                connection.closed(),
+            )
+            .await;
+            assert!(closed.is_ok(), "a session that only asks PEERS keeps its slot");
+        }
         eprintln!(
-            "AUD ZQ07 a los {:?} (> REQUEST_TIMEOUT de 120 s) siguen las {} sesiones con {} bytes de PEERS en total; conexión honesta: {}",
-            start.elapsed(),
-            held.len(),
-            bytes,
-            if matches!(refused, Ok(Ok(_))) { "autenticada" } else { "rechazada" }
+            "ZQ07b a los {:?} las sesiones que solo piden PEERS están cerradas; la honesta responde",
+            start.elapsed()
         );
-        assert!(!matches!(refused, Ok(Ok(_))));
-        let (connection, _, _) = held.pop().unwrap();
-        connection.close(0u32.into(), b"bye");
+        assert_eq!(honest.head().await.unwrap().height, 0);
+        // Their slots are free again.
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let freed = Client::connect(&descriptor, presets::Minimal).await;
-        eprintln!(
-            "AUD ZQ07 tras soltar una sesión, conexión honesta: {}",
-            if freed.is_ok() { "autenticada" } else { "rechazada" }
-        );
-        assert!(freed.is_ok());
+        let again = try_raw_session(&endpoint, &descriptor).await;
+        assert!(again.is_ok(), "{:?}", again.err());
+        honest.close().await;
         endpoint.close().await;
         server.close().await;
+    }
+
+    /// The shares of [`Slots`]: per endpoint, per direct IP (IPv6 by /64),
+    /// none by address through a relay, and given back when a session ends.
+    #[test]
+    fn zq07b_slots_bound_each_endpoint_and_each_address() {
+        let slots = Arc::new(Slots::default());
+        let endpoint = |seed: u8| ServerIdentity::from_seed(&[seed; 32]).unwrap().endpoint_id();
+        let ip: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+        let mut taken: Vec<_> = (0..MAX_SESSIONS_PER_ENDPOINT)
+            .map(|_| slots.take(endpoint(1), Some(ip)).unwrap())
+            .collect();
+        assert!(slots.take(endpoint(1), Some(ip)).is_none(), "the endpoint's share");
+        assert!(slots.take(endpoint(1), None).is_none(), "through a relay too");
+        for seed in 2..=(MAX_SESSIONS_PER_IP - MAX_SESSIONS_PER_ENDPOINT + 1) as u8 {
+            taken.push(slots.take(endpoint(seed), Some(ip)).unwrap());
+        }
+        assert!(slots.take(endpoint(99), Some(ip)).is_none(), "the address's share");
+        assert!(slots.take(endpoint(99), Some("203.0.113.10".parse().unwrap())).is_some());
+        assert!(slots.take(endpoint(99), None).is_some(), "a relay shows no address");
+        taken.pop();
+        assert!(slots.take(endpoint(98), Some(ip)).is_some(), "given back when it ends");
+
+        let a: std::net::IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let b: std::net::IpAddr = "2001:db8:1:2:bbbb::2".parse().unwrap();
+        let c: std::net::IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(ip_group(a), ip_group(b));
+        assert_ne!(ip_group(a), ip_group(c));
+        let mapped: std::net::IpAddr = "::ffff:203.0.113.9".parse().unwrap();
+        assert_eq!(ip_group(mapped), ip);
+        // This machine's own tools: bounded by endpoint only.
+        let local: Vec<_> = (100..100 + MAX_SESSIONS_PER_IP as u8 + 4)
+            .map(|seed| slots.take(endpoint(seed), Some("127.0.0.1".parse().unwrap())))
+            .collect();
+        assert!(local.iter().all(Option::is_some), "loopback has no share of its own");
     }
 
     async fn mine_here(state: &NodeState, parent: Block, txs: Vec<Transaction>, timestamp: u64) -> Block {
