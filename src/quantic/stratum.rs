@@ -57,6 +57,11 @@ pub const TEMPLATE_REFRESH: Duration = Duration::from_secs(30);
 pub const MAX_PAYOUT_ADDRESSES: usize = 16;
 /// Trabajos viejos que todavía aceptan aciertos (los que llegan tarde).
 const RECENT_JOBS: usize = 8;
+/// The accepted shares one job keeps against replays (ZQ-09C), about a
+/// megabyte. More than a job ever gets: it takes shares for [`RECENT_JOBS`]
+/// refreshes at most, and in a pool each connection sends one every
+/// [`POOL_SHARE_SECS`]. A full job takes no more, as if it were stale.
+const MAX_JOB_SHARES: usize = 1 << 16;
 /// Una línea de JSON más larga que esto no es de un minero.
 const MAX_LINE_BYTES: usize = 8 * 1024;
 /// Conexiones a la vez. Abierto a la red local, nadie llena el nodo de
@@ -373,9 +378,18 @@ struct Job {
     seed: Vec<u8>,
     tip: String,
     created: Instant,
+    /// The nonces (extranonce and nonce) of the shares accepted on this job.
+    /// They live and go with the job, so a share is credited once for as
+    /// long as its job takes shares (ZQ-09C).
+    seen: Mutex<HashSet<u64>>,
 }
 
 impl Job {
+    /// The nonces of the shares accepted on this job ([`Job::seen`]).
+    fn accepted(&self) -> Result<std::sync::MutexGuard<'_, HashSet<u64>>, String> {
+        self.seen.lock().map_err(|_| "shares lock poisoned".to_string())
+    }
+
     fn blob(&self, chain_id: &str, extranonce: u32) -> Vec<u8> {
         let header = &self.block.header;
         pow::quantic_pow_blob_without_nonce(
@@ -415,7 +429,6 @@ struct Hub {
     recent: Mutex<VecDeque<Arc<Job>>>,
     /// Conexiones activas por dirección de cobro.
     miners: Mutex<HashMap<String, usize>>,
-    seen: Mutex<HashSet<(String, u64)>>,
     next_extranonce: AtomicU32,
     next_job: AtomicU64,
     engine: Mutex<Option<(Vec<u8>, Box<dyn PowEngine>)>>,
@@ -509,7 +522,6 @@ impl Hub {
             current: Mutex::new(HashMap::new()),
             recent: Mutex::new(VecDeque::new()),
             miners: Mutex::new(HashMap::new()),
-            seen: Mutex::new(HashSet::new()),
             next_extranonce: AtomicU32::new(rand::random::<u32>() | 1),
             next_job: AtomicU64::new(1),
             engine: Mutex::new(None),
@@ -549,6 +561,7 @@ impl Hub {
             share_target,
             seed,
             created: Instant::now(),
+            seen: Mutex::new(HashSet::new()),
         });
         if let Ok(mut recent) = self.recent.lock() {
             recent.push_back(Arc::clone(&job));
@@ -623,13 +636,13 @@ impl Hub {
             .and_then(|bytes| bytes.try_into().ok())
             .ok_or_else(|| "nonce must be 4 bytes of hex".to_string())?;
         let nonce = (u64::from(extranonce) << 32) | u64::from(u32::from_le_bytes(nonce_bytes));
-        if let Ok(mut seen) = self.seen.lock() {
-            if !seen.insert((job.id.clone(), nonce)) {
-                return Err("duplicate share".to_string());
-            }
-            if seen.len() > 100_000 {
-                seen.clear();
-            }
+        // Bug bounty 26/12/2026 (ZQ-09C): before, every submission entered
+        // one set of nonces for all jobs, wrong ones too, and the set was
+        // emptied whole past 100,000: junk could empty it and a share be
+        // credited twice. Now only a share that reaches its target enters,
+        // in its own job's set, which goes with the job.
+        if job.accepted()?.contains(&nonce) {
+            return Err("duplicate share".to_string());
         }
         let header = &job.block.header;
         let blob = pow::build_quantic_pow_input(
@@ -647,6 +660,17 @@ impl Hub {
         }
         if !difficulty::hash_meets_target(&hash, share_target) {
             return Err("low difficulty share".to_string());
+        }
+        {
+            // Checked again under the lock: the same share may have come
+            // twice at once.
+            let mut seen = job.accepted()?;
+            if seen.len() >= MAX_JOB_SHARES {
+                return Err(STALE.to_string());
+            }
+            if !seen.insert(nonce) {
+                return Err("duplicate share".to_string());
+            }
         }
         if let Some((miner, weight)) = credit {
             self.backend.pool_share(miner, weight, job.network_difficulty);
@@ -1448,13 +1472,17 @@ mod aud_disponibilidad {
     }
 
     fn solve(job: &Value) -> (String, String) {
+        solve_from(job, 0)
+    }
+
+    fn solve_from(job: &Value, start: u32) -> (String, String) {
         let mut blob = hex::decode(job["blob"].as_str().unwrap()).unwrap();
         let seed = hex::decode(job["seed_hash"].as_str().unwrap()).unwrap();
         let target: [u8; 8] = hex::decode(job["target"].as_str().unwrap()).unwrap().try_into().unwrap();
         let target = u64::from_le_bytes(target);
         let engine = pow::build_engine(P.pow_algorithm(), &seed).unwrap();
         let offset = pow::QUANTIC_POW_NONCE_OFFSET;
-        for nonce in 0u32.. {
+        for nonce in start.. {
             blob[offset..offset + 4].copy_from_slice(&nonce.to_le_bytes());
             let hash = engine.calculate_hash(&blob).unwrap();
             if u64::from_le_bytes(hash[24..32].try_into().unwrap()) < target {
@@ -1557,33 +1585,26 @@ mod aud_disponibilidad {
         assert!(results[1].contains("too many payout addresses"));
     }
 
-    /// ZQ-09 (replay): invalid submissions enter `seen` like good ones, and
-    /// once it passes 100 000 it is cleared whole: a share already credited
-    /// is credited again. The 100 000 entries are put in directly here; over
-    /// the network each costs one submission with a job id the connection
-    /// was sent.
+    /// ZQ-09C (bug bounty 26/12/2026): before, every submission, wrong ones
+    /// too, entered one set of nonces for all jobs, and the set was emptied
+    /// whole past 100,000: junk could empty it and a share already credited
+    /// was credited again. Now each job keeps the nonces of its accepted
+    /// shares while it takes shares; junk never enters, and a full job takes
+    /// no new share. The job is filled directly here; over the network that
+    /// costs 65,536 real shares.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn aud_zq09_share_credited_twice_after_dedup_clear() {
+    async fn zq09c_a_share_is_credited_once() {
         let dir = tempfile::tempdir().unwrap();
         let state = state(&dir);
-        let solo = Account::from_seed(&[84; 32], 3, 0).unwrap();
+        mined_to_pool_start(&state);
         let alice = Account::from_seed(&[81; 32], 3, 0).unwrap();
         let mallory = Account::from_seed(&[82; 32], 3, 0).unwrap();
-        let first = StarkBackend::new(state.clone(), None).unwrap();
-        let solo_full = solo.address().encode().unwrap();
-        while state.tip().unwrap().block_height + 1 < u64::from(REGTEST_COINBASE_OUTPUTS_HEIGHT) {
-            let (mut block, _) = first.template(&solo_full).unwrap();
-            let parent = state.tip().unwrap();
-            let target = crate::quantic::compact_target_for_child(&state.storage, P.chain_id, &parent).unwrap();
-            crate::quantic::solve_pow(P.chain_id, &mut block, target).unwrap();
-            crate::state::chain::apply_block(&state.storage, P.chain_id, &block).unwrap();
-        }
         let config = PoolConfig { stratum: "127.0.0.1:3333".into(), ..PoolConfig::default() };
         let pool = Pool::open(state.storage.clone(), P, config).unwrap();
         let backend = Arc::new(StarkBackend::new(state.clone(), None).unwrap().with_pool(Arc::clone(&pool)).unwrap());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let bind = listener.local_addr().unwrap();
-        tokio::spawn(serve_listener(listener, backend));
+        let (bind, hub) = serve_with(backend, Limits::default()).await;
+        // The job behind a connection's job id ("<job>-<n>").
+        let job_of = |wire: &Value| hub.find_job(wire.as_str().unwrap().split('-').next().unwrap()).unwrap();
 
         let (mut aw, mut al) = connect(bind).await;
         let mut alatest = None;
@@ -1599,40 +1620,47 @@ mod aud_disponibilidad {
         let tip = state.storage.get_chain_height().unwrap();
         let before = pool.miner(&key, tip).unwrap().unwrap();
         let dup = call(&mut aw, &mut al, submit.clone(), &mut alatest).await;
-        eprintln!("AUD ZQ09 la misma share otra vez: {}", dup["error"]["message"]);
+        assert_eq!(dup["error"]["message"], "duplicate share", "{dup}");
+        let ajob = job_of(&job["job_id"]);
+        assert_eq!(ajob.accepted().unwrap().len(), 1, "Alice's one share");
 
-        // Mallory, no work at all: a wrong result is refused, but its nonce
-        // entered `seen` (the same nonce again is a "duplicate").
+        // Mallory, no work at all: her wrong result is refused each time and
+        // her nonce is not recorded.
         let (mut mw, mut ml) = connect(bind).await;
         let mut mlatest = None;
         let login = call(&mut mw, &mut ml, json!({"id":1,"method":"login","params":{"login":mallory.address().encode().unwrap(),"pass":"x"}}), &mut mlatest).await;
+        assert!(login["error"].is_null(), "{login}");
         let msession = login["result"]["id"].as_str().unwrap().to_string();
+        let extranonce = u64::from_str_radix(&msession, 16).unwrap();
         let mjob = login["result"]["job"].clone();
-        let junk = |n: u32| json!({"id":3,"method":"submit","params":{"id":msession,"job_id":mjob["job_id"],"nonce":hex::encode(n.to_le_bytes()),"result":"00".repeat(32)}});
-        let r1 = call(&mut mw, &mut ml, junk(7), &mut mlatest).await;
-        let r2 = call(&mut mw, &mut ml, junk(7), &mut mlatest).await;
-        eprintln!("AUD ZQ09 basura de Mallory: {} / la misma otra vez: {}", r1["error"]["message"], r2["error"]["message"]);
-        let hub = HUB.get().unwrap();
+        let junk = json!({"id":3,"method":"submit","params":{"id":msession,"job_id":mjob["job_id"],"nonce":hex::encode(7u32.to_le_bytes()),"result":"00".repeat(32)}});
+        for _ in 0..2 {
+            let refused = call(&mut mw, &mut ml, junk.clone(), &mut mlatest).await;
+            assert!(refused["error"]["message"].as_str().unwrap().contains("does not match"), "{refused}");
+        }
+        assert!(!job_of(&mjob["job_id"]).accepted().unwrap().contains(&((extranonce << 32) | 7)), "junk is not recorded");
+
+        // Alice's job full: her share is still a duplicate and weighs nothing
+        // again...
         {
-            let mut seen = hub.seen.lock().unwrap();
-            let mut i = 0u64;
-            while seen.len() < 100_000 {
-                seen.insert((format!("aud-{i}"), i));
-                i += 1;
+            let mut seen = ajob.accepted().unwrap();
+            let mut n = 0;
+            while seen.len() < MAX_JOB_SHARES {
+                seen.insert(u64::MAX - n);
+                n += 1;
             }
         }
-        let r3 = call(&mut mw, &mut ml, junk(8), &mut mlatest).await;
-        eprintln!("AUD ZQ09 una basura más: {}; entradas en seen ahora: {}", r3["error"]["message"], hub.seen.lock().unwrap().len());
         let replay = call(&mut aw, &mut al, submit, &mut alatest).await;
+        assert_eq!(replay["error"]["message"], "duplicate share", "{replay}");
         let after = pool.miner(&key, tip).unwrap().unwrap();
-        eprintln!("AUD ZQ09 la share vieja de Alice de nuevo: {}", replay);
-        eprintln!("AUD ZQ09 Alice antes: {}", before["workers"]);
-        eprintln!("AUD ZQ09 Alice después: {}", after["workers"]);
-        eprintln!(
-            "AUD ZQ09 peso de Alice en la ventana: antes {} / después del reenvío {}",
-            before["window_difficulty"], after["window_difficulty"]
-        );
-        assert_eq!(replay["result"]["status"], "OK");
+        assert_eq!(after["window_difficulty"], before["window_difficulty"]);
+        // ...and a new share on it is stale, as if the job were gone.
+        let first = u32::from_le_bytes(hex::decode(&nonce).unwrap().try_into().unwrap());
+        let (late, late_result) = solve_from(&job, first + 1);
+        let full = call(&mut aw, &mut al, json!({"id":4,"method":"submit","params":{"id":session,"job_id":job["job_id"],"nonce":late,"result":late_result}}), &mut alatest).await;
+        assert_eq!(full["error"]["message"], STALE, "{full}");
+        assert_eq!(ajob.accepted().unwrap().len(), MAX_JOB_SHARES);
+        assert_eq!(pool.miner(&key, tip).unwrap().unwrap()["window_difficulty"], before["window_difficulty"]);
     }
 
     /// Share accounting: an accepted share weighs the difficulty its job was

@@ -900,8 +900,8 @@ mod tests {
             .is_err());
 
         let (nonce, result) = solve(&job);
-        // A nonce is hashed once per job, even when its result was wrong (so a
-        // miner cannot make the node recompute it); try the bad result on another.
+        // A wrong result is refused, and its nonce is not recorded: only an
+        // accepted share's is (ZQ-09C).
         let mut other: [u8; 4] = hex::decode(&nonce).unwrap().try_into().unwrap();
         other[0] ^= 1;
         let rejected = call(&mut writer, &mut lines, json!({"id":3,"method":"submit",
