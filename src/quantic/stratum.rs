@@ -1317,6 +1317,16 @@ fn release_payout(miners: &mut HashMap<String, usize>, hub: &Hub, key: &str) {
     }
 }
 
+/// Drops a template cached for `key` if no miner owns `key` under `miners`.
+/// Keeps lock order `miners` -> `current`, matching [`release_payout`].
+fn drop_unowned_job(miners: &HashMap<String, usize>, hub: &Hub, key: &str) {
+    if !miners.contains_key(key) {
+        if let Ok(mut jobs) = hub.current.lock() {
+            jobs.remove(key);
+        }
+    }
+}
+
 /// Un login: el trabajo de la conexión, o el error para el minero (el `Err`
 /// de afuera es un error de la conexión).
 async fn login(
@@ -1380,6 +1390,8 @@ async fn login(
     if payout.as_deref() != Some(key.as_str()) {
         let mut miners = hub.miners.lock().map_err(|_| "miners lock poisoned".to_string())?;
         if too_many_payouts(&miners, &key, payout.as_deref(), hub.backend.max_payout_addresses()) {
+            // `job_for` may have cached a template before this lock; clear it if unowned.
+            drop_unowned_job(&miners, hub, &key);
             drop(miners);
             if let Some(miner) = &miner {
                 hub.backend.pool_connection(miner, false);
@@ -1697,6 +1709,20 @@ mod aud_disponibilidad {
         let moved = call(writer, lines, login(201, &addresses[16]), &mut latest).await;
         assert!(moved["error"].is_null(), "{moved}");
         assert_eq!((count(&hub), jobs(&hub)), ((MAX_PAYOUT_ADDRESSES, 0), MAX_PAYOUT_ADDRESSES));
+
+        // A rejected login after `job_for` cached a template must drop the unowned job,
+        // without touching a job that an active miner owns.
+        let orphan = "orphan-payout-key";
+        let owner = &addresses[16];
+        let template = hub.current.lock().unwrap().get(owner).cloned().unwrap();
+        hub.current.lock().unwrap().insert(orphan.to_string(), Arc::clone(&template));
+        {
+            let miners = hub.miners.lock().unwrap();
+            drop_unowned_job(&miners, &hub, orphan);
+            drop_unowned_job(&miners, &hub, owner);
+        }
+        assert!(!hub.current.lock().unwrap().contains_key(orphan));
+        assert!(hub.current.lock().unwrap().contains_key(owner));
     }
 
     /// ZQ-09C (bug bounty 26/12/2026): before, every submission, wrong ones
