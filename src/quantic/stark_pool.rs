@@ -475,11 +475,14 @@ pub(crate) struct PoolBlock {
     /// What it pays each miner.
     payments: Vec<(String, u64)>,
     /// What it credits: its reward less the fee, over the window it was
-    /// found with. Emptied once settled.
+    /// found with. Kept while the block remains in [`Book::blocks`] so a
+    /// deep reorganization still reverses or reapplies it. Legacy ledgers
+    /// cleared this field when settling.
     credits: Vec<(String, u64)>,
     /// Whether its credits and payments are in the account (it is canonical).
     applied: bool,
-    /// So deep that no reorganization reaches it: no longer reviewed.
+    /// Past `settle_depth` under the tip: eligible for eviction once the
+    /// book reaches [`MAX_BLOCKS`], though still reviewed while retained.
     settled: bool,
 }
 
@@ -725,12 +728,14 @@ impl Book {
 
     /// Follows the canonical chain (`canonical` gives the hash at a height):
     /// a block that joined it goes into the account, one that left it goes
-    /// out. Blocks `settle_depth` under the tip are settled. Returns whether
-    /// anything changed.
+    /// out. Blocks `settle_depth` under the tip are marked settled (eviction
+    /// eligible) while keeping their credits for review as long as they stay
+    /// in [`Self::blocks`]. Legacy settled blocks with cleared credits are
+    /// skipped so upgraded ledgers cannot corrupt balances.
     fn review(&mut self, canonical: &dyn Fn(u64) -> Option<String>, tip: u64, settle_depth: u64) -> bool {
         let mut changed = false;
         for index in 0..self.blocks.len() {
-            if self.blocks[index].settled {
+            if self.blocks[index].settled && self.blocks[index].credits.is_empty() {
                 continue;
             }
             let block = &self.blocks[index];
@@ -741,9 +746,8 @@ impl Book {
                 changed = true;
             }
             let block = &mut self.blocks[index];
-            if tip >= block.height + settle_depth {
+            if !block.settled && tip >= block.height + settle_depth {
                 block.settled = true;
-                block.credits.clear();
                 changed = true;
             }
         }
@@ -2111,11 +2115,20 @@ mod tests {
         assert_eq!(book.credits.values().sum::<i64>(), 0);
         assert_eq!(book.credits.get("b"), Some(&(6 * ATOMS as i64)));
         assert_eq!(book.blocks[0].confirmations(12), 3);
-        // Deep enough, it is settled: its credits are dropped, the account stays.
+        // Deep enough, it is marked settled (eviction-eligible) while keeping its
+        // credits so a deep reorganization still reverses and reapplies them.
         assert!(book.review(&canonical, 26, 16));
-        assert!(book.blocks[0].settled && book.blocks[0].credits.is_empty());
+        assert!(book.blocks[0].settled && !book.blocks[0].credits.is_empty());
         chain.borrow_mut().insert(10, "late".into());
-        assert!(!book.review(&canonical, 27, 16));
+        assert!(book.review(&canonical, 27, 16));
+        assert!(book.credits.is_empty() && book.paid.is_empty());
+        chain.borrow_mut().insert(10, "h10".into());
+        assert!(book.review(&canonical, 28, 16));
+        assert_eq!(book.credits.get("b"), Some(&(6 * ATOMS as i64)));
+        // Legacy settled blocks whose credits were cleared stay skipped safely.
+        book.blocks[0].credits.clear();
+        chain.borrow_mut().insert(10, "late-legacy".into());
+        assert!(!book.review(&canonical, 29, 16));
         assert_eq!(book.credits.get("b"), Some(&(6 * ATOMS as i64)));
         // The same block found twice is one block.
         found_plan(&mut book, &plan, 10, "h10");
