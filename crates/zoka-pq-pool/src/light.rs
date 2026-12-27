@@ -11,7 +11,7 @@ use crate::{
     commitment::{accumulate, block_hash, state_root, Committed},
     crypto::Digest,
     ledger::{conventional_fee, replay_effects, Ledger, LedgerState, MAX_BLOCK_TRANSACTIONS},
-    model::{Input, MerklePath, Note, MAX_INPUTS},
+    model::{Input, MerklePath, Note, MAX_INPUTS, TRANSFER_INPUTS},
     scan::{memo_text, ScanBlock2, ScanPage2, ScanTransaction2},
     transaction::{self, Payment, Transaction},
     wallet::{Account, Address, MEMO_BYTES},
@@ -897,27 +897,48 @@ impl LightWallet {
     /// payment holds, smallest first, into one note worth their total less
     /// the fee; the second output carries nothing. A payment spends eight
     /// notes at most, the largest first, so a wallet fed by many small
-    /// deposits pays more at once after merging them. `None` with fewer than
-    /// two notes to merge.
+    /// deposits pays more at once after merging them. Notes worth no more
+    /// than the fee of their input are left out. `None` with fewer than two
+    /// notes to merge.
     pub fn plan_merge(&self, accounts: &[Account], at_most: usize) -> Result<Option<Plan>, Error> {
         let main = accounts.first().ok_or(Error::Ledger("no account"))?.address();
         self.check_plan(accounts, &main, &[])?;
         // Notes worth nothing (the empty second output of a merge) are left
-        // where they are: merging them would only cost a fee.
+        // where they are: merging them would only cost a fee. Bug bounty #19
+        // (26/12/2026): so are notes worth no more than the fee one input
+        // adds (100 atoms). Taken first, as the smallest, eight such notes
+        // (dust anyone can send to a deposit address) made every merge fail
+        // for want of the fee, and the wallet could never merge again.
+        let per_input = conventional_fee(MAX_INPUTS, 2) / MAX_INPUTS as u64;
         let mut notes: Vec<&OwnedNote> = self
             .spendable()
             .into_iter()
-            .filter(|owned| owned.note.value > 0)
+            .filter(|owned| owned.note.value > per_input)
             .collect();
         notes.sort_by_key(|owned| owned.note.value);
         notes.truncate(at_most.min(MAX_INPUTS));
         if notes.len() < 2 {
             return Ok(None);
         }
-        let total = notes
-            .iter()
-            .try_fold(0u64, |sum, owned| sum.checked_add(owned.note.value))
-            .ok_or(Error::Shape)?;
+        let sum = |notes: &[&OwnedNote]| {
+            notes
+                .iter()
+                .try_fold(0u64, |sum, owned| sum.checked_add(owned.note.value))
+                .ok_or(Error::Shape)
+        };
+        // Each note left pays more than its own input, so two, four or eight
+        // of them (the shapes of a payment) always cover the fee. Another
+        // count is padded (three notes pay for four inputs) and may not:
+        // then the largest shape under it is merged.
+        if sum(&notes)? <= conventional_fee(notes.len(), 2) {
+            let shape = TRANSFER_INPUTS
+                .into_iter()
+                .filter(|&inputs| inputs <= notes.len())
+                .max()
+                .unwrap_or(2);
+            notes.truncate(shape);
+        }
+        let total = sum(&notes)?;
         let fee = conventional_fee(notes.len(), 2);
         let amount = total
             .checked_sub(fee)
@@ -2293,48 +2314,67 @@ mod tests {
         assert!(LightWallet::decode(&other).is_err());
     }
 
-    /// AUDIT triage #19: `plan_merge` takes the smallest notes first and
-    /// fails if they do not cover the fee (100 atoms per input). Eight notes
-    /// of one atom, which anyone can send to a deposit address, make every
-    /// merge fail the same way, though the wallet has notes worth merging.
+    /// Bug bounty #19 (26/12/2026): `plan_merge` took the smallest notes
+    /// first and failed if they did not cover the fee (100 atoms per input),
+    /// so eight notes of one atom, which anyone can send to a deposit
+    /// address, made every merge fail though the wallet had notes worth
+    /// merging. Notes worth no more than their input's fee are now left out,
+    /// and a count the proof pads falls back to a shape the notes pay for.
     #[test]
-    fn audit_19_dust_blocks_every_merge() {
+    fn dust_does_not_block_a_merge() {
         let alice = Account::from_seed(&[81; 32], NET, 0).unwrap();
         let hot = Account::from_seed(&[82; 32], NET, 0).unwrap();
         let clean = Account::from_seed(&[83; 32], NET, 0).unwrap();
+        let thin = Account::from_seed(&[84; 32], NET, 0).unwrap();
+        let dusty = Account::from_seed(&[85; 32], NET, 0).unwrap();
         let mut chain = Chain::new();
         let upgrade = crate::ledger::REGTEST_COINBASE_OUTPUTS_HEIGHT;
         while chain.ledger.height < upgrade - 1 {
             chain.mine(&alice, vec![], 0);
         }
         // One shared reward: for `hot` eight dust notes and four of 1 ZKA,
-        // for `clean` only the four of 1 ZKA, the rest to alice.
+        // for `clean` only the four of 1 ZKA, for `thin` three notes just
+        // over an input's fee and one at it, for `dusty` two at it; the
+        // rest to alice.
         let mut payments: Vec<Payment> = (0..8).map(|_| Payment::new(hot.address(), 1)).collect();
         payments.extend((0..4).map(|_| Payment::new(hot.address(), ATOMS)));
         payments.extend((0..4).map(|_| Payment::new(clean.address(), ATOMS)));
+        payments.extend((0..3).map(|_| Payment::new(thin.address(), 120)));
+        payments.push(Payment::new(thin.address(), 100));
+        payments.extend((0..2).map(|_| Payment::new(dusty.address(), 100)));
         let given: u64 = payments.iter().map(|p| p.value).sum();
         payments.push(Payment::new(alice.address(), subsidy(upgrade) - given));
         let cb = transaction::coinbase_paying(&payments, upgrade).unwrap();
         chain.mine_with(cb, vec![], 0);
         chain.mine(&alice, vec![], 0);
         chain.mine(&alice, vec![], 0);
-        let mut hots = LightWallet::new(NET, 1).unwrap();
-        chain.sync(&mut hots, &hot);
-        let mut cleans = LightWallet::new(NET, 1).unwrap();
-        chain.sync(&mut cleans, &clean);
+        let synced = |account: &Account| {
+            let mut wallet = LightWallet::new(NET, 1).unwrap();
+            chain.sync(&mut wallet, account);
+            wallet
+        };
+        let (hots, cleans, thins, dusties) = (synced(&hot), synced(&clean), synced(&thin), synced(&dusty));
         assert_eq!(hots.balance().spendable_atoms, 4 * ATOMS + 8);
-        let attempts: Vec<String> = [8usize, 4, 2]
-            .iter()
-            .map(|&n| match hots.plan_merge(std::slice::from_ref(&hot), n) {
-                Ok(Some(plan)) => format!("{n}: merges {} inputs", plan.inputs.len()),
-                Ok(None) => format!("{n}: nothing to merge"),
-                Err(e) => format!("{n}: {e}"),
-            })
-            .collect();
-        let control = cleans.plan_merge(std::slice::from_ref(&clean), 8).unwrap().map(|p| p.inputs.len());
-        eprintln!("AUDIT #19: with dust {attempts:?}; control without dust merges {control:?} inputs");
-        assert!([8usize, 4, 2].iter().all(|&n| hots.plan_merge(std::slice::from_ref(&hot), n).is_err()));
-        assert_eq!(control, Some(4));
+        // With the dust: the notes worth merging are merged, the dust stays.
+        for (at_most, merged) in [(8usize, 4usize), (4, 4), (2, 2)] {
+            let plan = hots.plan_merge(std::slice::from_ref(&hot), at_most).unwrap().unwrap();
+            assert_eq!(plan.inputs.len(), merged, "{at_most}");
+            assert!(plan.inputs.iter().all(|(note, _)| note.value == ATOMS));
+            assert_eq!(plan.fee, conventional_fee(merged, 2));
+            assert_eq!(plan.amount(), merged as u64 * ATOMS - plan.fee);
+        }
+        // Control: without the dust the merge is the same as before.
+        let control = cleans.plan_merge(std::slice::from_ref(&clean), 8).unwrap().unwrap();
+        assert_eq!(control.inputs.len(), 4);
+        assert_eq!(control.amount(), 4 * ATOMS - conventional_fee(4, 2));
+        // Three notes of 120 atoms pay for four inputs (400) with 360: two of
+        // them are merged instead (240 for 200). The note of 100 is left out.
+        let plan = thins.plan_merge(std::slice::from_ref(&thin), 8).unwrap().unwrap();
+        assert_eq!(plan.inputs.len(), 2);
+        assert!(plan.inputs.iter().all(|(note, _)| note.value == 120));
+        assert_eq!((plan.fee, plan.amount()), (200, 40));
+        // Only notes at the fee of their input: nothing to merge, not an error.
+        assert!(dusties.plan_merge(std::slice::from_ref(&dusty), 8).unwrap().is_none());
     }
 
     /// AUDIT (watch-only and hot servers disagree): a payment of the wallet
