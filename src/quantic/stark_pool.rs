@@ -15,6 +15,9 @@
 //!   first, up to `--pool-max-outputs` outputs (the fee is one of them). A
 //!   coinbase pays its whole reward, so what the credits do not cover goes to
 //!   the window as an advance: a negative credit, paid back by the next blocks.
+//!   Only a miner with a share in the window gets an advance; the first
+//!   template of a new pool, before any share, is the one exception (see
+//!   [`plan`]).
 //! - **Orphans and reorganizations.** At every new tip the pool reviews its
 //!   recent blocks: one that left the canonical chain undoes its credit and
 //!   its debit, and does them again if it comes back.
@@ -27,7 +30,9 @@
 //! (`quantic:pool:*`), not in a column family of its own: a node that goes
 //! back to a release without the pool still opens the database. The ledger
 //! (credits, payments, blocks) is written at every change; the window at most
-//! every [`SAVE_EVERY`], so a crash loses at most those seconds of shares.
+//! every [`SAVE_EVERY`], so a crash loses at most those seconds of shares. An
+//! address joins the ledger with its first accepted share, not at its login,
+//! and the ledger that lists it is written within [`SAVE_EVERY`] too.
 //!
 //! What the web shows besides the account is measured, never per share
 //! beyond counters: the work since the pool's last block (its effort), the
@@ -87,7 +92,9 @@ const FORMAT: u32 = 1;
 const MAX_BLOCKS: usize = 1_000;
 /// Shares the window keeps at most, whatever the network's difficulty.
 const MAX_WINDOW_SHARES: usize = 500_000;
-/// Addresses the pool knows at most (a login past it is refused).
+/// Addresses the pool knows at most. When it is full, those that left
+/// nothing in the account make room (at most every [`SWEEP_EVERY`]); a
+/// login of a new address that still finds no room is refused.
 const MAX_MINERS: usize = 100_000;
 /// Worker names kept per address; more share the last one's line.
 const MAX_WORKERS: usize = 64;
@@ -237,6 +244,11 @@ pub struct Plan {
     pub reward: u64,
     pub fee: u64,
     pub payments: Vec<(String, u64)>,
+    /// Made before anyone had a share: it pays the connected miners for
+    /// want of anyone else, and the Stratum replaces it as soon as the window
+    /// has a share ([`Pool::bootstrap_outdated`]). Never stored.
+    #[serde(default)]
+    pub bootstrap: bool,
 }
 
 impl Plan {
@@ -257,7 +269,7 @@ pub(crate) struct PlanInput<'a> {
     pub min_payout: u64,
     pub credits: &'a BTreeMap<String, i64>,
     pub window: &'a BTreeMap<String, u128>,
-    /// The miners connected now, for a pool with nobody in its window yet.
+    /// The miners connected now, for a pool where nobody has a share yet.
     pub connected: &'a [String],
 }
 
@@ -268,7 +280,17 @@ pub(crate) struct PlanInput<'a> {
 ///    owed, until the outputs or the reward run out;
 /// 3. what is left, as an advance over the window, by weight: to the miners
 ///    already paid that are in it, and the heaviest others while there are
-///    outputs. With nobody in the window, the connected miners in equal parts.
+///    outputs. With nobody in the window, to the miners paid, by what they get.
+/// 4. With nobody in the window and no credit to pay (a new pool), the
+///    connected miners in equal parts, as a `bootstrap` plan: a template is
+///    needed before the first share can exist.
+///
+/// Bug bounty 26/12/2026 (#22): before, the connected miners took the advance
+/// whenever the window was empty, and the pool's template lived its 30 s, so
+/// the first blocks of a new pool paid idle connections as much as the miner
+/// that found them, and left them a debt they never worked off. Now a
+/// bootstrap plan is replaced at the first share, and only a block found by
+/// the pool's very first shares can pay them.
 pub(crate) fn plan(input: &PlanInput) -> Result<Plan, String> {
     let outputs = input.outputs.clamp(1, MAX_COINBASE_OUTPUTS);
     let fee = if input.fee_enabled && outputs >= 2 {
@@ -279,6 +301,7 @@ pub(crate) fn plan(input: &PlanInput) -> Result<Plan, String> {
     let slots = outputs - usize::from(fee > 0);
     let mut left = input.reward - fee;
     let mut payments: Vec<(String, u64)> = Vec::new();
+    let mut bootstrap = false;
     let mut creditors: Vec<(&String, u64)> = input
         .credits
         .iter()
@@ -312,25 +335,24 @@ pub(crate) fn plan(input: &PlanInput) -> Result<Plan, String> {
             }
         }
         if takers.is_empty() {
-            let mut connected: Vec<&String> = input.connected.iter().collect();
-            connected.sort();
-            connected.dedup();
-            for key in connected {
-                if paid(key.as_str(), &payments) {
-                    takers.push((key.clone(), 1));
-                } else if added < free {
-                    takers.push((key.clone(), 1));
-                    added += 1;
-                }
-            }
-        }
-        if takers.is_empty() {
             // Every output already pays a credit and none of them is in the
-            // window: in proportion to what they get.
+            // window (or the window is empty): in proportion to what they get.
             takers = payments
                 .iter()
                 .map(|(key, amount)| (key.clone(), u128::from(*amount)))
                 .collect();
+        }
+        if takers.is_empty() {
+            // Nobody has worked yet: a new pool's first template.
+            let mut connected: Vec<&String> = input.connected.iter().collect();
+            connected.sort();
+            connected.dedup();
+            takers = connected
+                .into_iter()
+                .take(free)
+                .map(|key| (key.clone(), 1))
+                .collect();
+            bootstrap = !takers.is_empty();
         }
         if takers.is_empty() {
             return Err("the pool has no miner to pay yet".into());
@@ -347,6 +369,7 @@ pub(crate) fn plan(input: &PlanInput) -> Result<Plan, String> {
         reward: input.reward,
         fee,
         payments,
+        bootstrap,
     })
 }
 
@@ -492,7 +515,9 @@ pub(crate) struct Book {
     paid: BTreeMap<String, u64>,
     blocks: VecDeque<PoolBlock>,
     found: u64,
-    /// Every address that ever logged in (its full form is stored apart).
+    /// Every address with an accepted share (its full form is stored apart),
+    /// but those forgotten to make room. A ledger written before 26/12/2026
+    /// also lists those that only logged in.
     known: BTreeSet<String>,
     /// The work of the accepted shares since the pool's last block.
     round_work: u128,
@@ -505,6 +530,12 @@ pub(crate) struct Book {
     efforts: HashMap<String, f64>,
     window_dirty: bool,
     window_saved: Instant,
+    /// `known` changed since the ledger was last written: the next tick
+    /// past [`SAVE_EVERY`] writes it.
+    ledger_dirty: bool,
+    ledger_saved: Instant,
+    /// When the book last forgot addresses to make room.
+    room_made: Option<Instant>,
 }
 
 impl Default for Book {
@@ -521,6 +552,9 @@ impl Default for Book {
             efforts: HashMap::new(),
             window_dirty: false,
             window_saved: Instant::now(),
+            ledger_dirty: false,
+            ledger_saved: Instant::now(),
+            room_made: None,
         }
     }
 }
@@ -716,6 +750,39 @@ impl Book {
         changed
     }
 
+    /// Forgets the addresses that left nothing in the account: no share in
+    /// the window, no credit, nothing paid and in no block kept. `keep`: those
+    /// the pool still needs (logged in now). Returns the forgotten ones.
+    fn forget_idle(&mut self, keep: &dyn Fn(&str) -> bool) -> Vec<String> {
+        let in_blocks: HashSet<&str> = self
+            .blocks
+            .iter()
+            .flat_map(|block| block.payments.iter().chain(&block.credits))
+            .map(|(key, _)| key.as_str())
+            .collect();
+        let idle: Vec<String> = self
+            .known
+            .iter()
+            .filter(|key| {
+                !self.window.by_miner.contains_key(*key)
+                    && !self.credits.contains_key(*key)
+                    && !self.paid.contains_key(*key)
+                    && !in_blocks.contains(key.as_str())
+                    && !keep(key)
+            })
+            .cloned()
+            .collect();
+        for key in &idle {
+            self.known.remove(key);
+        }
+        idle
+    }
+
+    fn ledger_written(&mut self) {
+        self.ledger_dirty = false;
+        self.ledger_saved = Instant::now();
+    }
+
     fn window_file(&self) -> WindowFile {
         let mut index: HashMap<&str, u32> = HashMap::new();
         let mut miners = Vec::new();
@@ -785,6 +852,24 @@ impl Book {
                     difficulty,
                     time,
                 });
+            }
+        }
+        // A miner's first share writes its full address before the share
+        // enters the window, and the ledger that lists it follows within
+        // SAVE_EVERY: after a crash in between, the window still names it.
+        let unlisted: Vec<String> = book
+            .window
+            .by_miner
+            .keys()
+            .filter(|key| !book.known.contains(*key))
+            .cloned()
+            .collect();
+        for key in unlisted {
+            let stored = storage
+                .get_raw(&format!("{ADDRESS_PREFIX}{key}"))
+                .map_err(|e| e.to_string())?;
+            if stored.is_some() {
+                book.known.insert(key);
             }
         }
         // The round and the efforts are measures, not the account: one that
@@ -1196,11 +1281,26 @@ impl Pool {
         self.history.lock().map_err(|_| "the pool's chart is poisoned".to_string())
     }
 
-    fn save_ledger(&self, book: &Book) -> Result<(), String> {
+    fn save_ledger(&self, book: &mut Book) -> Result<(), String> {
         let bytes = postcard::to_allocvec(&book.ledger_file()).map_err(|e| e.to_string())?;
         self.storage
             .write_durable_raw_batch(&[(LEDGER_KEY, bytes.as_slice())], &[])
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        book.ledger_written();
+        Ok(())
+    }
+
+    /// The ledger when only `known` changed (a tick): without waiting for
+    /// the disk. A crash may lose it whole, never half, and what it adds is
+    /// found again in the window ([`Book::load`]); the credits and payments
+    /// are always written durably when they change.
+    fn save_known(&self, book: &mut Book) -> Result<(), String> {
+        let bytes = postcard::to_allocvec(&book.ledger_file()).map_err(|e| e.to_string())?;
+        self.storage
+            .write_raw_batch(&[(LEDGER_KEY, bytes.as_slice())], &[])
+            .map_err(|e| e.to_string())?;
+        book.ledger_written();
+        Ok(())
     }
 
     /// The window and the round, together.
@@ -1216,19 +1316,21 @@ impl Pool {
     }
 
     /// The ledger and the blocks' efforts, together (when a block is found).
-    fn save_ledger_and_efforts(&self, book: &Book) -> Result<(), String> {
+    fn save_ledger_and_efforts(&self, book: &mut Book) -> Result<(), String> {
         let ledger = postcard::to_allocvec(&book.ledger_file()).map_err(|e| e.to_string())?;
         let efforts = postcard::to_allocvec(&book.efforts_file()).map_err(|e| e.to_string())?;
         self.storage
             .write_durable_raw_batch(&[(LEDGER_KEY, ledger.as_slice()), (EFFORTS_KEY, efforts.as_slice())], &[])
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        book.ledger_written();
+        Ok(())
     }
 
     /// Writes the window and the ledger now (at shutdown, or in tests).
     pub fn save(&self) -> Result<(), String> {
         let mut book = self.book()?;
         self.save_window(&mut book)?;
-        self.save_ledger(&book)
+        self.save_ledger(&mut book)
     }
 
     /// The account key of an address: its short form.
@@ -1243,28 +1345,80 @@ impl Pool {
             .map_err(|_| format!("not a {} address", self.profile.name))
     }
 
-    /// A miner's address joins the pool (once): its key, the short form.
+    /// A miner's address logs in: its key, the short form. It is kept in
+    /// memory while it is connected, and joins the ledger with its first
+    /// accepted share ([`Self::share_at`]).
+    ///
+    /// Bug bounty 26/12/2026: before, every login with a new address wrote
+    /// it at once and then the whole ledger, durably, under the lock every
+    /// share takes, and no address was ever forgotten: logins alone, without
+    /// a single share, stalled the pool and could fill [`MAX_MINERS`] for good.
+    ///
+    /// Locks: the book, then the state in memory (never the other way): here,
+    /// in [`Self::share_at`] and in [`Self::make_room`], so that no address is
+    /// forgotten between its login, or its share, and what follows.
     pub fn register(&self, address: &Address) -> Result<String, String> {
         let key = address.short().map_err(|e| e.to_string())?;
-        if self.live()?.addresses.contains_key(&key) {
-            return Ok(key);
-        }
-        {
-            let mut book = self.book()?;
-            if !book.known.contains(&key) {
-                if book.known.len() >= MAX_MINERS {
-                    return Err("this pool is full: it knows too many addresses".into());
-                }
-                let full = address.encode().map_err(|e| e.to_string())?;
-                self.storage
-                    .put_raw(&format!("{ADDRESS_PREFIX}{key}"), full.into_bytes())
-                    .map_err(|e| e.to_string())?;
-                book.known.insert(key.clone());
-                self.save_ledger(&book)?;
-            }
+        let mut book = self.book()?;
+        if !book.known.contains(&key) && !self.make_room(&mut book)? {
+            return Err("this pool is full: it knows too many addresses".into());
         }
         self.live()?.addresses.insert(key.clone(), address.clone());
         Ok(key)
+    }
+
+    /// With [`MAX_MINERS`] addresses known, forgets those that left nothing
+    /// in the account and are not logged in now (at most every
+    /// [`SWEEP_EVERY`]), with their stored full form. Returns whether there
+    /// is room for one more.
+    fn make_room(&self, book: &mut Book) -> Result<bool, String> {
+        if book.known.len() < MAX_MINERS {
+            return Ok(true);
+        }
+        if book
+            .room_made
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(SWEEP_EVERY))
+        {
+            return Ok(false);
+        }
+        book.room_made = Some(Instant::now());
+        let forgotten = {
+            let live = self.live()?;
+            book.forget_idle(&|key| live.addresses.contains_key(key))
+        };
+        if !forgotten.is_empty() {
+            let keys: Vec<String> = forgotten.iter().map(|key| format!("{ADDRESS_PREFIX}{key}")).collect();
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            self.storage.write_raw_batch(&[], &keys).map_err(|e| e.to_string())?;
+            book.ledger_dirty = true;
+            tracing::info!(
+                target: "zoka.pool",
+                "the pool forgot {} addresses that left nothing in its account",
+                forgotten.len()
+            );
+        }
+        Ok(book.known.len() < MAX_MINERS)
+    }
+
+    /// The first accepted share of `key`: its address joins the ledger. Its
+    /// full form is written first, so a window written with this share
+    /// always finds it; the ledger follows at a tick ([`SAVE_EVERY`]).
+    fn enroll(&self, book: &mut Book, key: &str) {
+        let Some(address) = self.live().ok().and_then(|live| live.addresses.get(key).cloned()) else {
+            return;
+        };
+        let written = address.encode().map_err(|e| e.to_string()).and_then(|full| {
+            self.storage
+                .put_raw(&format!("{ADDRESS_PREFIX}{key}"), full.into_bytes())
+                .map_err(|e| e.to_string())
+        });
+        match written {
+            Ok(()) => {
+                book.known.insert(key.to_string());
+                book.ledger_dirty = true;
+            }
+            Err(error) => tracing::warn!(target: "zoka.pool", "a miner's address was not written: {error}"),
+        }
     }
 
     /// The full address of an account.
@@ -1304,6 +1458,14 @@ impl Pool {
             }
             if workers.is_empty() {
                 live.connections.remove(key);
+                // Its full form waits in memory only while it is logged in (a
+                // known address is read again from the database if needed),
+                // or while a template not yet found pays it: the block's
+                // ledger has to list it ([`Self::found`]).
+                let planned = live.plans.iter().any(|(_, plan)| plan.payments.iter().any(|(payee, _)| payee == key));
+                if !planned {
+                    live.addresses.remove(key);
+                }
             }
         }
     }
@@ -1316,6 +1478,9 @@ impl Pool {
 
     pub(crate) fn share_at(&self, key: &str, worker: &str, difficulty: u64, network: u128, now: u64) {
         if let Ok(mut book) = self.book() {
+            if !book.known.contains(key) {
+                self.enroll(&mut book, key);
+            }
             let length = network.saturating_mul(u128::from(self.config.window));
             book.window.push(key, difficulty, now, length);
             book.window_dirty = true;
@@ -1375,6 +1540,16 @@ impl Pool {
         }
     }
 
+    /// Whether the latest template paid the connected miners for want of
+    /// shares ([`Plan::bootstrap`]) and the window has a share now: the
+    /// Stratum builds the next one at once, paying who works (#22).
+    pub fn bootstrap_outdated(&self) -> bool {
+        let bootstrap = self
+            .live()
+            .is_ok_and(|live| live.plans.back().is_some_and(|(_, plan)| plan.bootstrap));
+        bootstrap && self.book().is_ok_and(|book| book.window.sum > 0)
+    }
+
     /// A block found through the Stratum (and imported), on a job whose
     /// network difficulty was `network`. Returns whether it was one of the
     /// pool's templates.
@@ -1395,9 +1570,16 @@ impl Pool {
         if book.record(&plan, height, hash, time) {
             book.end_round(hash, network);
         }
+        // Whoever a block pays is in the ledger: a miner paid before its
+        // first share (the first template of a new pool) too.
+        for (key, _) in &plan.payments {
+            if !book.known.contains(key) {
+                self.enroll(&mut book, key);
+            }
+        }
         if let Err(error) = self
             .save_window(&mut book)
-            .and_then(|_| self.save_ledger_and_efforts(&book))
+            .and_then(|_| self.save_ledger_and_efforts(&mut book))
         {
             tracing::warn!(target: "zoka.pool", "the pool's account was not written: {error}");
         }
@@ -1409,19 +1591,25 @@ impl Pool {
         let depth = u64::from(maturity(self.profile.network)).max(16);
         let Ok(mut book) = self.book() else { return };
         if book.review(canonical, tip, depth) {
-            if let Err(error) = self.save_ledger(&book) {
+            if let Err(error) = self.save_ledger(&mut book) {
                 tracing::warn!(target: "zoka.pool", "the pool's account was not written: {error}");
             }
         }
     }
 
-    /// About once a second: writes the window if it is due, and once a
-    /// minute forgets the workers gone for a day (see [`Live::sweep`]).
+    /// About once a second: writes the window, and the ledger with the new
+    /// addresses, if they are due; once a minute forgets the workers gone for
+    /// a day (see [`Live::sweep`]).
     pub fn tick(&self) {
         if let Ok(mut book) = self.book() {
             if book.window_dirty && book.window_saved.elapsed() >= SAVE_EVERY {
                 if let Err(error) = self.save_window(&mut book) {
                     tracing::warn!(target: "zoka.pool", "the pool's window was not written: {error}");
+                }
+            }
+            if book.ledger_dirty && book.ledger_saved.elapsed() >= SAVE_EVERY {
+                if let Err(error) = self.save_known(&mut book) {
+                    tracing::warn!(target: "zoka.pool", "the pool's ledger was not written: {error}");
                 }
             }
         }
@@ -1608,7 +1796,7 @@ impl Pool {
 
     pub(crate) fn miner_at(&self, key: &str, tip: u64, now: u64) -> Result<Option<Value>, String> {
         let maturity = self.maturity();
-        let (workers, hashrate, hashrate_1h, history) = {
+        let (workers, hashrate, hashrate_1h, history, connected) = {
             let live = self.live()?;
             let lines = live.workers.get(key);
             let open = live.connections.get(key);
@@ -1642,10 +1830,11 @@ impl Pool {
                 .filter(|(time, _)| u64::from(*time) + DAY_SECS > now)
                 .map(|(time, hashrate)| json!({"time": u64::from(*time), "hashrate": hashes(*hashrate)}))
                 .collect();
-            (workers, hashrate, hashrate_1h, history)
+            (workers, hashrate, hashrate_1h, history, open.is_some())
         };
         let book = self.book()?;
-        if !book.known.contains(key) {
+        // A miner logged in now has its page before its first share.
+        if !book.known.contains(key) && !connected {
             return Ok(None);
         }
         let in_window = book.window.by_miner.get(key).copied().unwrap_or(0);
@@ -1899,7 +2088,7 @@ mod tests {
         book.window.push("a", 1, 1, 10);
         book.window.push("b", 1, 2, 10);
         // Block 10 pays a alone (an advance); its window is a and b.
-        let plan = Plan { reward: 12 * ATOMS, fee: 0, payments: vec![("a".into(), 12 * ATOMS)] };
+        let plan = Plan { reward: 12 * ATOMS, fee: 0, payments: vec![("a".into(), 12 * ATOMS)], bootstrap: false };
         found_plan(&mut book, &plan, 10, "h10");
         assert!(book.credits.is_empty(), "nothing before it is reviewed");
         let chain: std::cell::RefCell<BTreeMap<u64, String>> = std::cell::RefCell::new([(10, "h10".to_string())].into_iter().collect());
@@ -2051,8 +2240,11 @@ mod tests {
         let gone = pool.miner_at(&a, 0, T + 20 + DAY_SECS).unwrap().unwrap();
         assert!(gone["workers"].as_array().unwrap().is_empty());
         assert_eq!(pool.live().unwrap().tracked, 0);
-        // The counters live in memory: a restart starts them again.
+        // The counters live in memory: a restart starts them again. (The
+        // ledger that lists `a`, since its first share, is written at a tick
+        // or at the stop, as the node does.)
         pool.share_at(&a, "rig", 100, 1_000, T + 30 + DAY_SECS);
+        pool.save().unwrap();
         drop(pool);
         let pool = open(&storage);
         let miner = pool.miner_at(&a, 0, T + 31 + DAY_SECS).unwrap().unwrap();
@@ -2337,6 +2529,7 @@ mod tests {
         assert!(points.iter().all(|p| p["hashrate"] == 0.0));
 
         // A restart forgets the miners' charts, not the pool's.
+        pool.save().unwrap();
         drop(pool);
         let pool = open(&storage);
         assert_eq!(pool.miner_at(&a, 0, now).unwrap().unwrap()["history"], json!([]));
@@ -2357,5 +2550,258 @@ mod tests {
         }
         assert!(pool.sample_at(back + DAY_SECS + 600, 1_000, 8.0).unwrap());
         assert_eq!(pool.live().unwrap().histories.len(), MAX_MINER_HISTORIES);
+    }
+}
+
+#[cfg(test)]
+mod aud_disponibilidad {
+    use super::*;
+
+    struct Outcome {
+        credits: BTreeMap<String, i64>,
+        to_honest: u64,
+        to_idle: u64,
+        rewards: u64,
+        shown_credit: i64,
+    }
+
+    /// `blocks` pool blocks, every one found by `honest` (20 shares of a
+    /// tenth of the network each before it), with `idle` other miners
+    /// connected that never send a share, and templates made as the Stratum
+    /// makes them: one at every block, and another at once when a bootstrap
+    /// plan is outdated. `warm`: `honest` has a share in the window before the
+    /// first template; `late`: from block 4 on a second honest miner brings the
+    /// same work; `instant`: the pool's very first share finds the first block.
+    fn run(idle: usize, warm: bool, late: bool, instant: bool, blocks: u64) -> Outcome {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(RocksDbStorage::new(dir.path().join("db")).unwrap());
+        let pool = Pool::open(storage, Profile::REGTEST, PoolConfig::default()).unwrap();
+        let key = |seed: u8| {
+            let address = crate::quantic::stark::protocol::wallet::Account::from_seed(&[seed; 32], 3, 0)
+                .unwrap()
+                .address();
+            pool.register(&address).unwrap()
+        };
+        let honest = key(1);
+        let second = key(2);
+        let idles: Vec<String> = (0..idle as u8).map(|i| key(10 + i)).collect();
+        pool.connection(&honest, "w", true);
+        for key in &idles {
+            pool.connection(key, "w", true);
+        }
+        let network: u128 = 1_000_000;
+        let reward = 12 * ATOMS;
+        let mut now = 1_800_000_000u64;
+        if warm {
+            pool.share_at(&honest, "w", 100_000, network, now);
+        }
+        let mut made = 0u64;
+        let mut template = || {
+            made += 1;
+            let plan = pool.plan(reward, MAX_COINBASE_OUTPUTS, false).unwrap();
+            let root = format!("root{made}");
+            pool.remember(&root, plan.clone());
+            (root, plan)
+        };
+        let mut canonical: BTreeMap<u64, String> = BTreeMap::new();
+        let (mut to_honest, mut to_idle) = (0u64, 0u64);
+        for height in 1..=blocks {
+            if late && height == 4 {
+                pool.connection(&second, "w", true);
+            }
+            let (mut root, mut plan) = template();
+            let first = instant && height == 1;
+            let shares = if first { 1 } else { 20 };
+            for _ in 0..shares {
+                now += 1;
+                pool.share_at(&honest, "w", 100_000, network, now);
+                if late && height >= 4 {
+                    pool.share_at(&second, "w", 100_000, network, now);
+                }
+                // The Stratum looks every second; the share that finds a
+                // block delivers it before that.
+                if !first && pool.bootstrap_outdated() {
+                    (root, plan) = template();
+                }
+            }
+            for (key, amount) in &plan.payments {
+                if key == &honest || key == &second {
+                    to_honest += amount;
+                } else {
+                    to_idle += amount;
+                }
+            }
+            let hash = format!("hash{height}");
+            assert!(pool.found(&root, height, &hash, now, network));
+            canonical.insert(height, hash);
+            let view = canonical.clone();
+            pool.review(&move |h| view.get(&h).cloned(), height);
+        }
+        let shown_credit = pool
+            .miner_at(&honest, blocks, now)
+            .unwrap()
+            .map_or(0, |miner| miner["credit_atoms"].as_i64().unwrap_or(0));
+        Outcome { credits: pool.credits(), to_honest, to_idle, rewards: reward * blocks, shown_credit }
+    }
+
+    fn show(label: &str, outcome: &Outcome) {
+        let debts: i64 = outcome.credits.values().filter(|v| **v < 0).sum();
+        let debtors = outcome.credits.values().filter(|v| **v < 0).count();
+        let owed: i64 = outcome.credits.values().filter(|v| **v > 0).sum();
+        eprintln!(
+            "AUD 22 [{label}]: recompensas {} átomos; a mineros con trabajo {}, a conectados sin trabajo {}; deudas {} en {} cuentas, créditos a favor {} (suma {}); crédito del honesto que muestra /pool/miner: {}",
+            outcome.rewards,
+            outcome.to_honest,
+            outcome.to_idle,
+            debts,
+            debtors,
+            owed,
+            owed + debts,
+            outcome.shown_credit
+        );
+    }
+
+    /// The registry (bug bounty 26/12/2026): before, every login with a new
+    /// address wrote the whole ledger durably under the lock the shares take
+    /// (some 44 ms at 6 000 addresses, growing) and filled `MAX_MINERS` for
+    /// good. Now a login writes nothing; the first accepted share writes the
+    /// address, the ledger follows at a tick or a save, and a crash in
+    /// between loses nothing the window has. A full book forgets those that
+    /// left nothing in the account. Control: an address with work is never
+    /// forgotten, and logins past a book full of them are refused.
+    #[test]
+    fn pool_registry_logins_write_nothing_until_a_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(RocksDbStorage::new(dir.path().join("db")).unwrap());
+        let open = || Pool::open(Arc::clone(&storage), Profile::REGTEST, PoolConfig::default()).unwrap();
+        let pool = open();
+        let base = crate::quantic::stark::protocol::wallet::Account::from_seed(&[85; 32], 3, 0)
+            .unwrap()
+            .address();
+        let address = |i: u32| {
+            let mut address = base.clone();
+            address.owner.0[0] = i;
+            address
+        };
+        let stored = |key: &str| storage.get_raw(&format!("{ADDRESS_PREFIX}{key}")).unwrap().is_some();
+        let t = Instant::now();
+        let keys: Vec<String> = (0..1_000u32).map(|i| pool.register(&address(i)).unwrap()).collect();
+        eprintln!("1 000 logins with new addresses: {:?} each", t.elapsed() / 1_000);
+        assert!(storage.get_raw(LEDGER_KEY).unwrap().is_none(), "a login writes no ledger");
+        assert!(pool.book().unwrap().known.is_empty());
+        assert!(!stored(&keys[0]));
+
+        // Their first shares: the address is written at once, the ledger at
+        // the tick past SAVE_EVERY.
+        for key in &keys[..3] {
+            pool.connection(key, "rig", true);
+            pool.share_at(key, "rig", 100, 1_000, 1_800_000_000);
+        }
+        assert!(keys[..3].iter().all(|key| stored(key)));
+        assert_eq!(pool.book().unwrap().known.len(), 3);
+        pool.book().unwrap().ledger_saved = Instant::now();
+        pool.tick();
+        assert!(storage.get_raw(LEDGER_KEY).unwrap().is_none(), "not due yet");
+        pool.book().unwrap().ledger_saved = Instant::now().checked_sub(SAVE_EVERY).unwrap();
+        pool.tick();
+        let ledger: LedgerFile = postcard::from_bytes(&storage.get_raw(LEDGER_KEY).unwrap().unwrap()).unwrap();
+        assert_eq!((ledger.format, ledger.known.len()), (FORMAT, 3));
+
+        // A miner logged in has its page before its first share; once it
+        // leaves, its address is not kept anywhere.
+        pool.connection(&keys[3], "rig", true);
+        assert!(pool.miner_at(&keys[3], 0, 1_800_000_000).unwrap().is_some());
+        pool.connection(&keys[3], "rig", false);
+        assert!(pool.miner_at(&keys[3], 0, 1_800_000_000).unwrap().is_none());
+        assert!(!pool.live().unwrap().addresses.contains_key(&keys[3]));
+
+        // A crash after a first share, with the window written and the
+        // ledger not: the window brings the address back.
+        pool.share_at(&keys[4], "rig", 100, 1_000, 1_800_000_001);
+        {
+            let mut book = pool.book().unwrap();
+            pool.save_window(&mut book).unwrap();
+        }
+        drop(pool);
+        let pool = open();
+        assert!(pool.book().unwrap().known.contains(&keys[4]));
+        assert_eq!(pool.address(&keys[4]).unwrap(), address(4));
+        assert!(pool.miner_at(&keys[4], 0, 1_800_000_002).unwrap().is_some());
+
+        // A full book makes room by forgetting who left nothing (and their
+        // stored address), never who has work in the window or a credit.
+        let credited = keys[5].clone();
+        {
+            let mut book = pool.book().unwrap();
+            book.credits.insert(credited.clone(), 5);
+            book.known.insert(credited.clone());
+            let mut i = 0;
+            while book.known.len() < MAX_MINERS {
+                book.known.insert(format!("idle{i:06}"));
+                i += 1;
+            }
+        }
+        storage.put_raw(&format!("{ADDRESS_PREFIX}idle000000"), b"x".to_vec()).unwrap();
+        let newcomer = pool.register(&address(7_000)).unwrap();
+        let known = pool.book().unwrap().known.clone();
+        assert!(!known.iter().any(|key| key.starts_with("idle")));
+        assert!(!stored("idle000000"));
+        for key in [&keys[0], &keys[1], &keys[2], &keys[4], &credited] {
+            assert!(known.contains(key), "{key} has work or a credit");
+        }
+        assert!(!known.contains(&newcomer), "known from its first share on");
+
+        // Full of addresses with credits: a new login is refused, and the
+        // book is not swept again within a minute.
+        {
+            let mut book = pool.book().unwrap();
+            let mut i = 0;
+            while book.known.len() < MAX_MINERS {
+                let key = format!("owed{i:06}");
+                book.credits.insert(key.clone(), 1);
+                book.known.insert(key);
+                i += 1;
+            }
+            book.room_made = None;
+        }
+        let refused = pool.register(&address(7_001)).unwrap_err();
+        assert!(refused.contains("full"), "{refused}");
+        assert!(pool.book().unwrap().room_made.is_some());
+        // A known address still logs in.
+        assert_eq!(pool.register(&address(0)).unwrap(), keys[0]);
+    }
+
+    /// #22 (bug bounty 26/12/2026): before, a pool that started with an empty
+    /// window paid its first blocks in equal parts to whoever was connected,
+    /// work or not, and that advance stayed as a debt of the idle ones and as
+    /// a credit of the honest one that the later blocks never paid. Now a
+    /// template paid that way is replaced at the first share: the idle get
+    /// nothing and nobody owes. Controls: a share before the first template,
+    /// and nobody else connected.
+    #[test]
+    fn a_new_pool_pays_only_who_works() {
+        for (label, late, outcome) in [
+            ("cold, 15 idle, 1 block", false, run(15, false, false, false, 1)),
+            ("cold, 15 idle, 10 blocks", false, run(15, false, false, false, 10)),
+            ("cold, 15 idle, another honest miner from block 4, 10 blocks", true, run(15, false, true, false, 10)),
+            ("control: a share before the first template, 10 blocks", false, run(15, true, false, false, 10)),
+            ("control: cold, nobody else connected, 10 blocks", false, run(0, false, false, false, 10)),
+        ] {
+            show(label, &outcome);
+            assert_eq!((outcome.to_idle, outcome.to_honest), (0, outcome.rewards), "{label}");
+            assert_eq!(outcome.credits.values().sum::<i64>(), 0, "{label}");
+            if !late {
+                // The miner who found every block was paid every block.
+                assert!(outcome.credits.is_empty(), "{label}: {:?}", outcome.credits);
+                assert_eq!(outcome.shown_credit, 0, "{label}");
+            }
+        }
+        // What is left: a block found by the pool's very first share was made
+        // before anyone worked, so it pays the connected miners; its account
+        // still adds up to zero.
+        let instant = run(15, false, false, true, 1);
+        show("the very first share is a block", &instant);
+        assert_eq!(instant.to_idle, 15 * (12 * ATOMS / 16));
+        assert_eq!(instant.credits.values().sum::<i64>(), 0);
     }
 }
