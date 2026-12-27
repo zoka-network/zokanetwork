@@ -668,6 +668,11 @@ impl SignedCheckpoint {
         added
     }
 
+    /// Same chain, height and block. A checkpoint carries no block 1 of its
+    /// own (for the mainnet the genesis is only inside what was signed), so
+    /// two over different geneses look the same here: what merges them first
+    /// verifies each signature under the node's authority, bound to its
+    /// genesis (`held_partials`, bug bounty ZQ-06C).
     fn same_block(&self, other: &SignedCheckpoint) -> bool {
         self.chain_id == other.chain_id
             && self.height == other.height
@@ -1461,7 +1466,7 @@ fn accept_cosigned(
         return Ok(known);
     }
     let tip = chain_tip(storage)?;
-    let mut partials = partial_checkpoints(storage)?;
+    let mut partials = held_partials(storage, authority)?;
     let held = partials.iter().position(|partial| partial.same_block(checkpoint));
     let (merged, added) = match held {
         Some(index) => {
@@ -1472,6 +1477,9 @@ fn accept_cosigned(
         None => (checkpoint.clone(), true),
     };
     if merged.cosignatures.len() >= cosigners.at(merged.height).threshold {
+        // As a whole, once more, before it becomes the latest (bug bounty
+        // ZQ-06C bis): what is written here is what every check reads back.
+        merged.verify(authority)?;
         let previous = latest_signed_checkpoint(storage)?.map(|latest| latest.height);
         partials.retain(|partial| partial.height > merged.height);
         let bytes =
@@ -1518,6 +1526,41 @@ fn accept_cosigned(
     } else {
         Acceptance::AlreadyKnown
     })
+}
+
+/// [`partial_checkpoints`] with only the signatures that `authority`, the
+/// node's authority as it is now, still takes: each was verified as it came,
+/// under the authority of that moment, and until 5.5.1 never again. After a
+/// rotation below its height (a new binary), or kept over another block 1
+/// (a rehearsal's database on the real genesis), a signature the authority
+/// no longer takes still counted, and a checkpoint that does not verify
+/// became the latest (bug bounty ZQ-06C bis and ZQ-06C, 26/12/2026). A
+/// checkpoint carries no block 1 of its own, so [`SignedCheckpoint::same_block`]
+/// cannot tell two geneses apart: this verification, bound to the
+/// authority's genesis, does. A block left without signatures goes.
+#[cfg(feature = "pq-experimental")]
+fn held_partials(
+    storage: &RocksDbStorage,
+    authority: &AuthorityKeys,
+) -> Result<Vec<SignedCheckpoint>, CheckpointError> {
+    let mut partials = partial_checkpoints(storage)?;
+    for partial in &mut partials {
+        let held = std::mem::take(&mut partial.cosignatures);
+        let valid: Vec<Cosignature> = held
+            .into_iter()
+            .filter(|cosignature| {
+                SignedCheckpoint {
+                    cosignatures: vec![cosignature.clone()],
+                    ..partial.clone()
+                }
+                .verify_cosignatures(authority)
+                .is_ok()
+            })
+            .collect();
+        partial.cosignatures = valid;
+    }
+    partials.retain(|partial| !partial.cosignatures.is_empty());
+    Ok(partials)
 }
 
 /// The height of this node's canonical tip, which bounds the partial
@@ -3149,13 +3192,14 @@ mod tests {
         assert_eq!((lowest.height, lowest.signers().collect::<Vec<_>>()), (900, vec![1]));
     }
 
-    /// AUDITORIA ZQ-06b: una parcial guardada no se vuelve a verificar al
-    /// fusionarla. Si la autoridad cambia entre que se guardó y que se fusiona
-    /// (un binario nuevo con una rotación por debajo de esa altura), cuenta una
-    /// firma que la autoridad vigente ya no reconoce.
+    /// Bug bounty ZQ-06C bis: a held partial was not verified again as it
+    /// merged. When the authority changes between the two (a new binary with
+    /// a rotation below that height), the signature the current authority no
+    /// longer takes now drops out, and the two it takes make a checkpoint
+    /// that verifies under it.
     #[cfg(feature = "pq-experimental")]
     #[test]
-    fn aud_zq06b_la_parcial_guardada_no_se_reverifica_al_fusionar() {
+    fn zq06b_a_held_partial_is_verified_again_as_it_merges() {
         let old = two_of_three();
         let keys = |bytes: [u8; 3]| bytes.map(|b| hybrid(b).verifying_key()).to_vec();
         let rotated = AuthorityKeys::cosigned(
@@ -3165,33 +3209,45 @@ mod tests {
                 .unwrap(),
         );
         let (storage, _dir) = storage();
-        // Con el binario viejo: la clave 11 (lugar 0) firma el bloque 60.
+        // With the old binary key 11 (place 0) signs block 60.
         assert_eq!(accept_signed_checkpoint(&storage, CHAIN, &cosign(11, 0, 60, 'a'), &old), Ok(Acceptance::Partial));
-        // Bajo la autoridad nueva esa firma sola no vale.
+        // Under the new authority that signature does not count.
         assert_eq!(cosign(11, 0, 60, 'a').verify_cosignatures(&rotated), Err(CheckpointError::BadSignature));
-        // Con el binario nuevo llega una sola firma válida (la 12, lugar 1).
+        // With the new binary one valid signature (key 12, place 1) is
+        // still one: no checkpoint, and the stale one is gone.
         let accepted = accept_signed_checkpoint(&storage, CHAIN, &cosign(12, 1, 60, 'a'), &rotated);
-        let latest = latest_signed_checkpoint(&storage).unwrap();
-        let reverify = latest.as_ref().map(|cp| cp.verify(&rotated));
-        println!("AUD-ZQ06b accepted={accepted:?} reverify={reverify:?}");
-        assert_eq!(accepted, Ok(Acceptance::Accepted));
-        assert_eq!(reverify, Some(Err(CheckpointError::BadSignature)));
+        println!("ZQ06b one valid signature after the rotation: {accepted:?}");
+        assert_eq!(accepted, Ok(Acceptance::Partial));
+        assert_eq!(latest_signed_checkpoint(&storage).unwrap(), None);
+        let held = partial_checkpoints(&storage).unwrap();
+        assert_eq!(held.len(), 1);
+        assert!(held[0].signers().eq([1u8]), "{held:?}");
+        // Control: a second valid one under the new authority completes it,
+        // and the checkpoint verifies under it.
+        assert_eq!(
+            accept_signed_checkpoint(&storage, CHAIN, &cosign(13, 2, 60, 'a'), &rotated),
+            Ok(Acceptance::Accepted)
+        );
+        let latest = latest_signed_checkpoint(&storage).unwrap().unwrap();
+        assert_eq!(latest.verify(&rotated), Ok(()));
+        assert!(latest.signers().eq([1u8, 2]));
     }
 
-    /// AUDITORIA ZQ-06C: una parcial de la mainnet guardada sobre el génesis
-    /// de un ensayo (A) se junta, sin volver a verificarse, con una firma
-    /// sobre otro génesis (B): queda un vigente que bajo B no verifica.
+    /// Bug bounty ZQ-06C: a mainnet partial kept over a rehearsal's genesis
+    /// (A) merged, unverified, with a signature over another genesis (B),
+    /// and the latest checkpoint did not verify under B. Now the one over A
+    /// drops out as they merge, and two over B make one that verifies.
     #[cfg(feature = "pq-experimental")]
     #[test]
-    fn aud_zq06c_la_parcial_de_otro_genesis_se_fusiona() {
+    fn zq06c_a_partial_over_another_genesis_does_not_merge() {
         use crate::economics::QUANTIC_PQ_MAINNET_CHAIN_ID as MAINNET;
         let (a, b) = (hash('a'), hash('b'));
         let on = |genesis: &str| two_of_three().on_genesis(genesis).unwrap();
         let part = |byte: u8, signer: u8, genesis: &str| {
             SignedCheckpoint::cosign_on_genesis(&hybrid(byte), signer, MAINNET, Some(genesis), 40, &hash('c'))
         };
-        // Control negativo: en una base limpia una firma sobre A no entra
-        // bajo B, y dos sobre B hacen un checkpoint que verifica.
+        // Control: on a clean database a signature over A does not come in
+        // under B, and two over B make a checkpoint that verifies.
         let (clean, _d0) = storage();
         assert_eq!(
             accept_signed_checkpoint(&clean, MAINNET, &part(11, 0, &a), &on(&b)),
@@ -3200,15 +3256,17 @@ mod tests {
         assert_eq!(accept_signed_checkpoint(&clean, MAINNET, &part(12, 1, &b), &on(&b)), Ok(Acceptance::Partial));
         assert_eq!(accept_signed_checkpoint(&clean, MAINNET, &part(13, 2, &b), &on(&b)), Ok(Acceptance::Accepted));
         assert!(latest_signed_checkpoint(&clean).unwrap().unwrap().verify(&on(&b)).is_ok());
-        // El caso: la base guardó una parcial sobre A y el nodo pasa a B.
+        // The case: the database kept a partial over A and the node moves to B.
         let (storage, _dir) = storage();
         assert_eq!(accept_signed_checkpoint(&storage, MAINNET, &part(11, 0, &a), &on(&a)), Ok(Acceptance::Partial));
         let accepted = accept_signed_checkpoint(&storage, MAINNET, &part(12, 1, &b), &on(&b));
-        let latest = latest_signed_checkpoint(&storage).unwrap();
-        let reverify = latest.as_ref().map(|cp| cp.verify(&on(&b)));
-        println!("AUD-ZQ06C accepted={accepted:?} reverify={reverify:?}");
-        assert_eq!(accepted, Ok(Acceptance::Accepted));
-        assert_eq!(reverify, Some(Err(CheckpointError::BadSignature)));
+        println!("ZQ06C one signature over B after one over A: {accepted:?}");
+        assert_eq!(accepted, Ok(Acceptance::Partial));
+        assert_eq!(latest_signed_checkpoint(&storage).unwrap(), None);
+        assert_eq!(accept_signed_checkpoint(&storage, MAINNET, &part(13, 2, &b), &on(&b)), Ok(Acceptance::Accepted));
+        let latest = latest_signed_checkpoint(&storage).unwrap().unwrap();
+        assert_eq!(latest.verify(&on(&b)), Ok(()));
+        assert!(latest.signers().eq([1u8, 2]));
     }
 
     /// AUDITORIA #21: nada ata un checkpoint al anterior. Dos quórums de un
