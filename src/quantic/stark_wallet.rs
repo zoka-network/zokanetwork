@@ -357,11 +357,8 @@ impl Light {
     fn save(&self) -> Result<(), String> {
         let plain = Zeroizing::new(self.wallet.encode().map_err(error)?);
         let bytes = seal_light(&self.key, self.chain_id, &plain)?;
-        let mut temporary = self.path.as_os_str().to_os_string();
-        temporary.push(".new");
-        let temporary = PathBuf::from(temporary);
-        fs::write(&temporary, &bytes).map_err(error)?;
-        fs::rename(&temporary, &self.path).map_err(error)?;
+        // ZQ-03: synced before it replaces the last one.
+        stark_cli::replace_file(&self.path, &bytes, ".new")?;
         if self.retire_pending {
             let old = stark_cli::pending_path(&self.wallet_path);
             let mut done = old.as_os_str().to_os_string();
@@ -1330,8 +1327,12 @@ fn change_password(path: &Path, profile: Profile, old: &str, new: &str) -> Resul
             stark_cli::write_new(&staged, &bytes).map(|_| (staged, target))
         })
         .collect::<Result<_, String>>()?;
-    for (staged, target) in staged {
-        fs::rename(&staged, &target).map_err(error)?;
+    for (staged, target) in &staged {
+        fs::rename(staged, target).map_err(error)?;
+    }
+    // ZQ-03: the moves on disk too (the files already are).
+    if let Some((_, target)) = staged.first() {
+        stark_cli::sync_folder(target);
     }
     Ok(())
 }

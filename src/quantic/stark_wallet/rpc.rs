@@ -304,11 +304,9 @@ impl Wallet {
 
     fn save_withdrawals(&self) -> Result<(), (i64, String)> {
         let bytes = serde_json::to_vec_pretty(&self.withdrawals).map_err(internal)?;
-        let mut temporary = self.withdrawals_path.as_os_str().to_os_string();
-        temporary.push(".new");
-        let temporary = PathBuf::from(temporary);
-        fs::write(&temporary, bytes).map_err(internal)?;
-        fs::rename(&temporary, &self.withdrawals_path).map_err(internal)
+        // ZQ-03: synced before it replaces the last list, which says what
+        // was paid already.
+        stark_cli::replace_file(&self.withdrawals_path, &bytes, ".new").map_err(internal)
     }
 
     fn ready(&self) -> Result<(), (i64, String)> {

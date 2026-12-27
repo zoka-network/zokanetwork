@@ -194,6 +194,45 @@ pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
     file.sync_all().map_err(error)
 }
 
+/// Write `bytes` over `path` so that a cut (a crash, a power loss) leaves
+/// the old file or the new one, whole: beside it first (`path` + `suffix`),
+/// on disk ([`write_new`] syncs it), then moved over it, and the move synced
+/// with its folder where the system allows it ([`sync_folder`]).
+///
+/// Bug bounty ZQ-03 (26/12/2026): the light wallet's state and the RPC's
+/// withdrawals were written beside and moved over without a sync: after a
+/// power loss the moved file could be empty or partial, and the wallet
+/// state holds the notes of the payments not mined yet.
+pub(crate) fn replace_file(path: &Path, bytes: &[u8], suffix: &str) -> Result<(), String> {
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(suffix);
+    let temporary = PathBuf::from(temporary);
+    // What a cut left of an earlier write.
+    let _ = fs::remove_file(&temporary);
+    write_new(&temporary, bytes)?;
+    fs::rename(&temporary, path).map_err(error)?;
+    sync_folder(path);
+    Ok(())
+}
+
+/// On Unix a rename is on disk once the folder that holds it is: the folder
+/// is synced, best effort (the file itself already is). Windows has no such
+/// call for a folder, and NTFS journals the rename.
+pub(crate) fn sync_folder(path: &Path) {
+    #[cfg(unix)]
+    {
+        let folder = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        if let Ok(folder) = File::open(folder) {
+            let _ = folder.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct WalletFile {
     pub(crate) schema: String,
@@ -298,12 +337,7 @@ pub(crate) fn add_address(path: &Path, password: &str) -> Result<(u32, Address),
     file.addresses += 1;
     let bytes = serde_json::to_vec_pretty(&file).map_err(error)?;
     // Written beside it and moved over: a cut leaves the old file whole.
-    let mut temporary = path.as_os_str().to_os_string();
-    temporary.push(".addresses");
-    let temporary = PathBuf::from(temporary);
-    let _ = fs::remove_file(&temporary);
-    write_new(&temporary, &bytes)?;
-    fs::rename(&temporary, path).map_err(error)?;
+    replace_file(path, &bytes, ".addresses")?;
     Ok((index, account.address()))
 }
 
@@ -962,6 +996,27 @@ mod tests {
 
     const P: Profile = Profile::REGTEST;
     const CHAIN: &str = P.chain_id;
+
+    /// ZQ-03: a file is replaced whole, over what a cut left beside it, and
+    /// nothing is left beside it afterwards.
+    #[test]
+    fn a_file_is_replaced_whole_over_what_a_cut_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state");
+        let beside = dir.path().join("state.new");
+        replace_file(&path, b"first", ".new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        // A cut while writing the next one left part of it beside.
+        fs::write(&beside, b"sec").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first", "the file stays whole");
+        replace_file(&path, b"second", ".new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second");
+        assert!(!beside.exists());
+        // In a folder that is not there: an error, and nothing written.
+        let nowhere = dir.path().join("file-not-folder");
+        fs::write(&nowhere, b"x").unwrap();
+        assert!(replace_file(&nowhere.join("state"), b"third", ".new").is_err());
+    }
 
     /// The phrase on stdin restores the same wallet on one line or on
     /// several, as pasted from a grid of words (docs/MAINNET-VECTORES.md),
