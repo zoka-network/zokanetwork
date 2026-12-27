@@ -15,6 +15,9 @@
 //!   first, up to `--pool-max-outputs` outputs (the fee is one of them). A
 //!   coinbase pays its whole reward, so what the credits do not cover goes to
 //!   the window as an advance: a negative credit, paid back by the next blocks.
+//!   Only a miner with a share in the window gets an advance; the first
+//!   template of a new pool, before any share, is the one exception (see
+//!   [`plan`]).
 //! - **Orphans and reorganizations.** At every new tip the pool reviews its
 //!   recent blocks: one that left the canonical chain undoes its credit and
 //!   its debit, and does them again if it comes back.
@@ -241,6 +244,11 @@ pub struct Plan {
     pub reward: u64,
     pub fee: u64,
     pub payments: Vec<(String, u64)>,
+    /// Made before anyone had a share: it pays the connected miners for
+    /// want of anyone else, and the Stratum replaces it as soon as the window
+    /// has a share ([`Pool::bootstrap_outdated`]). Never stored.
+    #[serde(default)]
+    pub bootstrap: bool,
 }
 
 impl Plan {
@@ -261,7 +269,7 @@ pub(crate) struct PlanInput<'a> {
     pub min_payout: u64,
     pub credits: &'a BTreeMap<String, i64>,
     pub window: &'a BTreeMap<String, u128>,
-    /// The miners connected now, for a pool with nobody in its window yet.
+    /// The miners connected now, for a pool where nobody has a share yet.
     pub connected: &'a [String],
 }
 
@@ -272,7 +280,17 @@ pub(crate) struct PlanInput<'a> {
 ///    owed, until the outputs or the reward run out;
 /// 3. what is left, as an advance over the window, by weight: to the miners
 ///    already paid that are in it, and the heaviest others while there are
-///    outputs. With nobody in the window, the connected miners in equal parts.
+///    outputs. With nobody in the window, to the miners paid, by what they get.
+/// 4. With nobody in the window and no credit to pay (a new pool), the
+///    connected miners in equal parts, as a `bootstrap` plan: a template is
+///    needed before the first share can exist.
+///
+/// Bug bounty 26/12/2026 (#22): before, the connected miners took the advance
+/// whenever the window was empty, and the pool's template lived its 30 s, so
+/// the first blocks of a new pool paid idle connections as much as the miner
+/// that found them, and left them a debt they never worked off. Now a
+/// bootstrap plan is replaced at the first share, and only a block found by
+/// the pool's very first shares can pay them.
 pub(crate) fn plan(input: &PlanInput) -> Result<Plan, String> {
     let outputs = input.outputs.clamp(1, MAX_COINBASE_OUTPUTS);
     let fee = if input.fee_enabled && outputs >= 2 {
@@ -283,6 +301,7 @@ pub(crate) fn plan(input: &PlanInput) -> Result<Plan, String> {
     let slots = outputs - usize::from(fee > 0);
     let mut left = input.reward - fee;
     let mut payments: Vec<(String, u64)> = Vec::new();
+    let mut bootstrap = false;
     let mut creditors: Vec<(&String, u64)> = input
         .credits
         .iter()
@@ -316,25 +335,24 @@ pub(crate) fn plan(input: &PlanInput) -> Result<Plan, String> {
             }
         }
         if takers.is_empty() {
-            let mut connected: Vec<&String> = input.connected.iter().collect();
-            connected.sort();
-            connected.dedup();
-            for key in connected {
-                if paid(key.as_str(), &payments) {
-                    takers.push((key.clone(), 1));
-                } else if added < free {
-                    takers.push((key.clone(), 1));
-                    added += 1;
-                }
-            }
-        }
-        if takers.is_empty() {
             // Every output already pays a credit and none of them is in the
-            // window: in proportion to what they get.
+            // window (or the window is empty): in proportion to what they get.
             takers = payments
                 .iter()
                 .map(|(key, amount)| (key.clone(), u128::from(*amount)))
                 .collect();
+        }
+        if takers.is_empty() {
+            // Nobody has worked yet: a new pool's first template.
+            let mut connected: Vec<&String> = input.connected.iter().collect();
+            connected.sort();
+            connected.dedup();
+            takers = connected
+                .into_iter()
+                .take(free)
+                .map(|key| (key.clone(), 1))
+                .collect();
+            bootstrap = !takers.is_empty();
         }
         if takers.is_empty() {
             return Err("the pool has no miner to pay yet".into());
@@ -351,6 +369,7 @@ pub(crate) fn plan(input: &PlanInput) -> Result<Plan, String> {
         reward: input.reward,
         fee,
         payments,
+        bootstrap,
     })
 }
 
@@ -1521,6 +1540,16 @@ impl Pool {
         }
     }
 
+    /// Whether the latest template paid the connected miners for want of
+    /// shares ([`Plan::bootstrap`]) and the window has a share now: the
+    /// Stratum builds the next one at once, paying who works (#22).
+    pub fn bootstrap_outdated(&self) -> bool {
+        let bootstrap = self
+            .live()
+            .is_ok_and(|live| live.plans.back().is_some_and(|(_, plan)| plan.bootstrap));
+        bootstrap && self.book().is_ok_and(|book| book.window.sum > 0)
+    }
+
     /// A block found through the Stratum (and imported), on a job whose
     /// network difficulty was `network`. Returns whether it was one of the
     /// pool's templates.
@@ -2059,7 +2088,7 @@ mod tests {
         book.window.push("a", 1, 1, 10);
         book.window.push("b", 1, 2, 10);
         // Block 10 pays a alone (an advance); its window is a and b.
-        let plan = Plan { reward: 12 * ATOMS, fee: 0, payments: vec![("a".into(), 12 * ATOMS)] };
+        let plan = Plan { reward: 12 * ATOMS, fee: 0, payments: vec![("a".into(), 12 * ATOMS)], bootstrap: false };
         found_plan(&mut book, &plan, 10, "h10");
         assert!(book.credits.is_empty(), "nothing before it is reviewed");
         let chain: std::cell::RefCell<BTreeMap<u64, String>> = std::cell::RefCell::new([(10, "h10".to_string())].into_iter().collect());
@@ -2538,10 +2567,12 @@ mod aud_disponibilidad {
 
     /// `blocks` pool blocks, every one found by `honest` (20 shares of a
     /// tenth of the network each before it), with `idle` other miners
-    /// connected that never send a share. `warm`: `honest` has a share in
-    /// the window before the first template; `late`: from block 4 on a
-    /// second honest miner brings the same work.
-    fn run(idle: usize, warm: bool, late: bool, blocks: u64) -> Outcome {
+    /// connected that never send a share, and templates made as the Stratum
+    /// makes them: one at every block, and another at once when a bootstrap
+    /// plan is outdated. `warm`: `honest` has a share in the window before the
+    /// first template; `late`: from block 4 on a second honest miner brings the
+    /// same work; `instant`: the pool's very first share finds the first block.
+    fn run(idle: usize, warm: bool, late: bool, instant: bool, blocks: u64) -> Outcome {
         let dir = tempfile::tempdir().unwrap();
         let storage = Arc::new(RocksDbStorage::new(dir.path().join("db")).unwrap());
         let pool = Pool::open(storage, Profile::REGTEST, PoolConfig::default()).unwrap();
@@ -2564,13 +2595,35 @@ mod aud_disponibilidad {
         if warm {
             pool.share_at(&honest, "w", 100_000, network, now);
         }
+        let mut made = 0u64;
+        let mut template = || {
+            made += 1;
+            let plan = pool.plan(reward, MAX_COINBASE_OUTPUTS, false).unwrap();
+            let root = format!("root{made}");
+            pool.remember(&root, plan.clone());
+            (root, plan)
+        };
         let mut canonical: BTreeMap<u64, String> = BTreeMap::new();
         let (mut to_honest, mut to_idle) = (0u64, 0u64);
         for height in 1..=blocks {
             if late && height == 4 {
                 pool.connection(&second, "w", true);
             }
-            let plan = pool.plan(reward, MAX_COINBASE_OUTPUTS, false).unwrap();
+            let (mut root, mut plan) = template();
+            let first = instant && height == 1;
+            let shares = if first { 1 } else { 20 };
+            for _ in 0..shares {
+                now += 1;
+                pool.share_at(&honest, "w", 100_000, network, now);
+                if late && height >= 4 {
+                    pool.share_at(&second, "w", 100_000, network, now);
+                }
+                // The Stratum looks every second; the share that finds a
+                // block delivers it before that.
+                if !first && pool.bootstrap_outdated() {
+                    (root, plan) = template();
+                }
+            }
             for (key, amount) in &plan.payments {
                 if key == &honest || key == &second {
                     to_honest += amount;
@@ -2578,16 +2631,7 @@ mod aud_disponibilidad {
                     to_idle += amount;
                 }
             }
-            for _ in 0..20 {
-                now += 1;
-                pool.share_at(&honest, "w", 100_000, network, now);
-                if late && height >= 4 {
-                    pool.share_at(&second, "w", 100_000, network, now);
-                }
-            }
-            let root = format!("root{height}");
             let hash = format!("hash{height}");
-            pool.remember(&root, plan);
             assert!(pool.found(&root, height, &hash, now, network));
             canonical.insert(height, hash);
             let view = canonical.clone();
@@ -2727,17 +2771,37 @@ mod aud_disponibilidad {
         assert_eq!(pool.register(&address(0)).unwrap(), keys[0]);
     }
 
-    /// #22: a pool that starts with an empty window pays its first block in
-    /// equal parts to whoever is connected, work or not; that advance stays
-    /// as a debt of the idle ones and as a credit of the honest one that the
-    /// later blocks never pay. Control: the same with a share in the window
-    /// before the first template.
+    /// #22 (bug bounty 26/12/2026): before, a pool that started with an empty
+    /// window paid its first blocks in equal parts to whoever was connected,
+    /// work or not, and that advance stayed as a debt of the idle ones and as
+    /// a credit of the honest one that the later blocks never paid. Now a
+    /// template paid that way is replaced at the first share: the idle get
+    /// nothing and nobody owes. Controls: a share before the first template,
+    /// and nobody else connected.
     #[test]
-    fn aud_22_the_first_advance_of_a_new_pool() {
-        show("frío, 15 conectados sin trabajo, 1 bloque", &run(15, false, false, 1));
-        show("frío, 15 conectados sin trabajo, 10 bloques", &run(15, false, false, 10));
-        show("frío, 15 sin trabajo, llega otro honesto en el bloque 4, 10 bloques", &run(15, false, true, 10));
-        show("control: con un acierto antes de la primera plantilla, 10 bloques", &run(15, true, false, 10));
-        show("control: frío sin nadie más conectado, 10 bloques", &run(0, false, false, 10));
+    fn a_new_pool_pays_only_who_works() {
+        for (label, late, outcome) in [
+            ("cold, 15 idle, 1 block", false, run(15, false, false, false, 1)),
+            ("cold, 15 idle, 10 blocks", false, run(15, false, false, false, 10)),
+            ("cold, 15 idle, another honest miner from block 4, 10 blocks", true, run(15, false, true, false, 10)),
+            ("control: a share before the first template, 10 blocks", false, run(15, true, false, false, 10)),
+            ("control: cold, nobody else connected, 10 blocks", false, run(0, false, false, false, 10)),
+        ] {
+            show(label, &outcome);
+            assert_eq!((outcome.to_idle, outcome.to_honest), (0, outcome.rewards), "{label}");
+            assert_eq!(outcome.credits.values().sum::<i64>(), 0, "{label}");
+            if !late {
+                // The miner who found every block was paid every block.
+                assert!(outcome.credits.is_empty(), "{label}: {:?}", outcome.credits);
+                assert_eq!(outcome.shown_credit, 0, "{label}");
+            }
+        }
+        // What is left: a block found by the pool's very first share was made
+        // before anyone worked, so it pays the connected miners; its account
+        // still adds up to zero.
+        let instant = run(15, false, false, true, 1);
+        show("the very first share is a block", &instant);
+        assert_eq!(instant.to_idle, 15 * (12 * ATOMS / 16));
+        assert_eq!(instant.credits.values().sum::<i64>(), 0);
     }
 }

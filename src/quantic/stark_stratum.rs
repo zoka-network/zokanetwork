@@ -438,6 +438,12 @@ impl Backend for StarkBackend {
             pool.tick();
         }
     }
+
+    /// The pool's first template pays the connected miners for want of
+    /// shares; once the window has one, the next pays who works (#22).
+    fn template_outdated(&self, payout: &str) -> bool {
+        payout == POOL && self.pool.as_ref().is_some_and(|pool| pool.bootstrap_outdated())
+    }
 }
 
 #[cfg(test)]

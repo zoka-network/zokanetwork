@@ -284,6 +284,12 @@ pub trait Backend: Send + Sync + 'static {
     fn tip_changed(&self) {}
     /// Modo pool: cerca de una vez por segundo (guarda lo que cambió).
     fn tick(&self) {}
+    /// Whether the job of `payout` has to be rebuilt now although the tip did
+    /// not change: in pool mode, a template made before anyone had a share
+    /// (bug bounty 26/12/2026, #22).
+    fn template_outdated(&self, _payout: &str) -> bool {
+        false
+    }
 }
 
 /// La cadena de Ironwood: el mempool y el runtime del nodo de siempre.
@@ -868,7 +874,16 @@ async fn refresh_templates(hub: Arc<Hub>) {
                 .ok()
                 .and_then(|jobs| jobs.get(&key).cloned())
                 .is_none_or(|job| job.tip != tip || job.created.elapsed() >= refresh);
-            if !stale {
+            // Pool mode: the first template of a new pool pays the connected
+            // miners; it gives way as soon as somebody has a share (#22).
+            let outdated = hub.pool && !stale && {
+                let backend = Arc::clone(&hub.backend);
+                let payout = key.clone();
+                tokio::task::spawn_blocking(move || backend.template_outdated(&payout))
+                    .await
+                    .unwrap_or(false)
+            };
+            if !stale && !outdated {
                 continue;
             }
             let builder = Arc::clone(&hub);
