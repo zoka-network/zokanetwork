@@ -335,6 +335,15 @@ impl LightWallet {
         }
         Ok(wallet)
     }
+    /// Whether `state`, which [`Self::decode`] refused, is one an older
+    /// version wrote in a format this one no longer reads: format 3 (12/11),
+    /// or from before the format byte, when a state began with its network
+    /// (1 to 3). Such a state is read again from the chain; any other state
+    /// that does not decode (damaged, or a newer version's) must not be
+    /// taken for an empty one: it may hold payments not mined yet.
+    pub fn older_format(state: &[u8]) -> bool {
+        matches!(state.first(), Some(1..=3))
+    }
     pub fn network(&self) -> u8 {
         self.network
     }

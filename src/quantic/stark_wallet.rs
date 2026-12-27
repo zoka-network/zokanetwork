@@ -254,8 +254,16 @@ struct Light {
 
 impl Light {
     /// Open the wallet with its password and its state, or a new state that
-    /// reads the chain from block 1 if there is none or it cannot be read
-    /// (another chain, another format, damaged): it is only a cache.
+    /// reads the chain from block 1 if there is none yet, or if an older
+    /// version wrote it in a format this one no longer reads.
+    ///
+    /// Bug bounty ZQ-04B (26/12/2026): any state that did not open (another
+    /// key, one damaged byte, a file cut short, a read error) was taken for a
+    /// cache and replaced by a new one in silence. It is not only a cache: it
+    /// holds the notes of the payments not mined yet. Starting over freed
+    /// them, the next save wrote over the file, and an order paid again took
+    /// another note: paid twice. Such a state now stops the wallet with an
+    /// error that says what to do, as ZKAPriv does.
     fn open(wallet: &Path, password: &str, profile: Profile) -> Result<Self, String> {
         let (_, _, seed) = stark_cli::open_wallet_seed(wallet, password)?;
         let (file, found) = stark_cli::read_wallet(wallet)?;
@@ -266,11 +274,7 @@ impl Light {
         }
         let key = light_key(&seed, profile);
         let path = light_path(wallet);
-        let mut light = match read_light(&path, &key, profile)
-            .ok()
-            .flatten()
-            .filter(|state| state.network() == profile.network)
-        {
+        let mut light = match read_light(&path, &key, profile)? {
             Some(state) => state,
             None => LightWallet::new(profile.network, 1).map_err(error)?,
         };
@@ -352,22 +356,7 @@ impl Light {
     /// one is whole.
     fn save(&self) -> Result<(), String> {
         let plain = Zeroizing::new(self.wallet.encode().map_err(error)?);
-        let cipher = Aes256Gcm::new_from_slice(self.key.as_ref()).map_err(error)?;
-        let mut nonce = [0u8; 12];
-        rand::rngs::OsRng.try_fill_bytes(&mut nonce).map_err(error)?;
-        let sealed = cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                Payload {
-                    msg: plain.as_slice(),
-                    aad: &light_aad(self.chain_id),
-                },
-            )
-            .map_err(|_| "the wallet state could not be sealed".to_string())?;
-        let mut bytes = Vec::with_capacity(LIGHT_MAGIC.len() + nonce.len() + sealed.len());
-        bytes.extend_from_slice(LIGHT_MAGIC);
-        bytes.extend_from_slice(&nonce);
-        bytes.extend_from_slice(&sealed);
+        let bytes = seal_light(&self.key, self.chain_id, &plain)?;
         let mut temporary = self.path.as_os_str().to_os_string();
         temporary.push(".new");
         let temporary = PathBuf::from(temporary);
@@ -403,17 +392,45 @@ fn light_aad(chain_id: &str) -> Vec<u8> {
     [LIGHT_MAGIC.as_slice(), chain_id.as_bytes()].concat()
 }
 
-/// The state at `path`: `None` if there is none, an error if it cannot be
-/// opened with `key`.
+/// `plain` sealed with `key` as a state file holds it: the magic, a fresh
+/// nonce and the ciphertext, bound to the chain.
+fn seal_light(key: &[u8; 32], chain_id: &str, plain: &[u8]) -> Result<Vec<u8>, String> {
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(error)?;
+    let mut nonce = [0u8; 12];
+    rand::rngs::OsRng.try_fill_bytes(&mut nonce).map_err(error)?;
+    let sealed = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce),
+            Payload {
+                msg: plain,
+                aad: &light_aad(chain_id),
+            },
+        )
+        .map_err(|_| "the wallet state could not be sealed".to_string())?;
+    let mut bytes = Vec::with_capacity(LIGHT_MAGIC.len() + nonce.len() + sealed.len());
+    bytes.extend_from_slice(LIGHT_MAGIC);
+    bytes.extend_from_slice(&nonce);
+    bytes.extend_from_slice(&sealed);
+    Ok(bytes)
+}
+
+/// The state at `path`: `None` if there is none, or if an older version
+/// wrote it in a format this one no longer reads (it is read again from the
+/// chain). An error if it is there and cannot be read, opened with `key`
+/// (damaged, or another wallet's) or decoded (damaged, or a newer
+/// version's): see [`Light::open`].
 fn read_light(path: &Path, key: &[u8; 32], profile: Profile) -> Result<Option<LightWallet>, String> {
-    if !path.exists() {
-        return Ok(None);
+    match fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(unreadable_state(path, &e.to_string())),
+        Ok(_) => {}
     }
-    let bytes = stark_cli::read_bounded(path, MAX_LIGHT_STATE_BYTES)?;
+    let bytes = stark_cli::read_bounded(path, MAX_LIGHT_STATE_BYTES)
+        .map_err(|reason| unreadable_state(path, &reason))?;
     let body = bytes
         .strip_prefix(LIGHT_MAGIC.as_slice())
         .filter(|body| body.len() > 12)
-        .ok_or("not a sealed wallet state")?;
+        .ok_or_else(|| unreadable_state(path, "it is not a sealed wallet state, or it was cut short"))?;
     let (nonce, sealed) = body.split_at(12);
     let cipher = Aes256Gcm::new_from_slice(key).map_err(error)?;
     let plain = Zeroizing::new(
@@ -425,9 +442,41 @@ fn read_light(path: &Path, key: &[u8; 32], profile: Profile) -> Result<Option<Li
                     aad: &light_aad(profile.chain_id),
                 },
             )
-            .map_err(|_| "the wallet state does not open with this wallet".to_string())?,
+            .map_err(|_| {
+                unreadable_state(path, "it does not open with this wallet's key: it is damaged, or it is another wallet's")
+            })?,
     );
-    LightWallet::decode(&plain).map(Some).map_err(error)
+    match LightWallet::decode(&plain) {
+        Ok(state) if state.network() == profile.network => Ok(Some(state)),
+        Ok(_) => Err(unreadable_state(path, "it is a state of another network")),
+        Err(_) if LightWallet::older_format(&plain) => Ok(None),
+        Err(_) => Err(unreadable_state(path, "a newer version of the wallet wrote it, or it is damaged")),
+    }
+}
+
+/// Why the state at `path` stops the wallet, and what to do.
+fn unreadable_state(path: &Path, why: &str) -> String {
+    format!(
+        "the wallet state {} cannot be used: {why}. It holds the notes of the payments not mined yet, so the wallet does not start over by itself: put back a copy of that file (from a backup of the wallet folder), or, once no payment of this wallet is waiting to be mined, move the file away and the wallet reads the chain again",
+        path.display()
+    )
+}
+
+/// The state left beside a wallet file about to be created, if any: an
+/// earlier wallet of that name whose file was deleted or moved. One of the
+/// same seed is kept (it holds that seed's payments not mined yet). Any
+/// other stops the creation (ZQ-04B: the wallet would not open with it).
+fn leftover_state(wallet: &Path, seed: &[u8; 32], profile: Profile) -> Result<Option<LightWallet>, String> {
+    let path = light_path(wallet);
+    if fs::symlink_metadata(&path).is_err() {
+        return Ok(None);
+    }
+    read_light(&path, &light_key(seed, profile), profile).map_err(|_| {
+        format!(
+            "a wallet state of another wallet is left at {}: move it away (or put back that wallet's own file) before creating a wallet with this name",
+            path.display()
+        )
+    })
 }
 
 /// One request to the node's API, which listens on loopback only.
@@ -794,7 +843,10 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
             };
             let address = blocking({
                 let seed = seed.clone();
-                move || stark_cli::create_wallet(&path, profile, &seed, &password)
+                move || {
+                    leftover_state(&path, &seed, profile)?;
+                    stark_cli::create_wallet(&path, profile, &seed, &password)
+                }
             })
             .await?;
             let mut reply =
@@ -946,7 +998,8 @@ async fn act(action: &str, args: &[String]) -> Result<Value, String> {
                 if found != profile {
                     return Err(format!("that wallet belongs to {}", found.chain_id));
                 }
-                stark_cli::open_wallet(&file, &password)?;
+                let (_, _, seed) = stark_cli::open_wallet_seed(&file, &password)?;
+                leftover_state(&path, &seed, profile)?;
                 let bytes = stark_cli::read_bounded(&file, stark_cli::MAX_WALLET_BYTES)?;
                 stark_cli::write_new(&path, &bytes)?;
                 Ok(json!({"name":name,"address":wallet.address}))
@@ -1748,22 +1801,27 @@ mod tests {
         assert_eq!(history["transactions"][0]["kind"], "sent", "{history}");
         assert_eq!(history["transactions"][0]["txid"], sent["txid"]);
 
-        // A state that does not open (another key, damaged) is only a cache:
-        // the wallet reads the chain again and answers the same.
+        // A state that does not open (damaged, another wallet's) stops the
+        // wallet (ZQ-04B); moved away, the wallet reads the chain again and
+        // answers the same.
         fs::write(&sealed, b"ZQLIGHT1 not a state").unwrap();
+        let refused = act("balance", &synced).await.unwrap_err();
+        assert!(refused.contains("cannot be used") && refused.contains("move the file away"), "{refused}");
+        fs::rename(&sealed, dir.path().join("moved-away.light")).unwrap();
         let again = act("balance", &synced).await.unwrap();
         assert_eq!(again["spendable_atoms"], mine["spendable_atoms"], "{again}");
         server.abort();
     }
 
-    /// AUDIT ZQ-04B: the same "only a cache" while a payment is held. One
-    /// damaged byte in `.light` (no power cut) and the next call starts a
-    /// fresh state without the reservation: the held note is spendable
-    /// again while the payment waits in the node's pool. If a bigger note
-    /// comes before it is mined, the retried order takes that one, and both
-    /// payments are mined.
+    /// Bug bounty ZQ-04B (26/12/2026): one damaged byte in `.light` (no
+    /// power cut needed) and the next call started a fresh state without
+    /// the reservation: the held note was spendable again while the payment
+    /// waited in the node's pool, a retried order took another note and
+    /// both payments were mined. A state that is there and does not open now
+    /// stops the wallet (balance, fees, payments) until the file is put back
+    /// or moved away; put back, the payment is held as before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn audit_zq04b_a_damaged_state_forgets_the_held_payment() {
+    async fn a_damaged_state_stops_the_wallet_instead_of_freeing_the_held_payment() {
         let dir = tempfile::tempdir().unwrap();
         let wallet = |name: &str| with(dir.path(), &["--name", name]);
         let miner = act("new", &wallet("miner")).await.unwrap();
@@ -1785,9 +1843,6 @@ mod tests {
         let on = |name: &str, more: &[&str]| {
             [with(dir.path(), &["--name", name, "--api", &api]), args(more)].concat()
         };
-        let txid = |reply: &Value| -> [u8; 32] {
-            hex::decode(reply["txid"].as_str().unwrap()).unwrap().try_into().unwrap()
-        };
 
         // The friend gets one note of 100 and pays an order of 30 with it.
         let to_friend = friend["address"].as_str().unwrap();
@@ -1795,57 +1850,62 @@ mod tests {
         stark_node::mine_once(&node, miner_address.clone()).await.unwrap();
         let to_shop = shop["address"].as_str().unwrap();
         let order = ["--to", to_shop, "--amount", "30", "--memo", "order 7"];
-        let first = act("send", &on("friend", &order)).await.unwrap();
-        let p1 = node.mempool.lock().unwrap().get(&txid(&first)).unwrap().clone();
-        // Control: while the state is whole, the note stays held.
+        act("send", &on("friend", &order)).await.unwrap();
         let held = act("balance", &on("friend", &[])).await.unwrap();
         assert_eq!(held["reserved_atoms"], 100 * ATOMS, "{held}");
-        let blocked = act("estimate-fee", &on("friend", &["--amount", "30"])).await.unwrap();
-        assert_eq!(blocked["enough"], false, "{blocked}");
 
-        // One byte of the sealed state damaged.
+        // One byte of the sealed state damaged: nothing answers, nothing pays.
         let sealed = dir.path().join("wallets").join("friend.json.light");
-        let mut bytes = fs::read(&sealed).unwrap();
+        let whole = fs::read(&sealed).unwrap();
+        let mut bytes = whole.clone();
         let middle = bytes.len() / 2;
         bytes[middle] ^= 0x01;
         fs::write(&sealed, &bytes).unwrap();
-        let reset = act("balance", &on("friend", &[])).await.unwrap();
-        let in_pool = node.mempool.lock().unwrap().contains(&txid(&first));
-        eprintln!(
-            "AUDIT ZQ-04B after one damaged byte: pending_payment={} reserved_atoms={} spendable_atoms={} payment still in the node's pool={in_pool}",
-            reset["pending_payment"], reset["reserved_atoms"], reset["spendable_atoms"]
-        );
-        assert_eq!(reset["pending_payment"], false, "{reset}");
-        assert_eq!(reset["reserved_atoms"], 0, "{reset}");
-        assert_eq!(reset["spendable_atoms"], 100 * ATOMS, "{reset}");
-        assert!(in_pool);
+        for (action, more) in [
+            ("balance", &[][..]),
+            ("estimate-fee", &["--amount", "30"][..]),
+            ("send", &order[..]),
+        ] {
+            let refused = act(action, &on("friend", more)).await.unwrap_err();
+            assert!(refused.contains("cannot be used") && refused.contains("friend.json.light"), "{action}: {refused}");
+        }
+        assert_eq!(fs::read(&sealed).unwrap(), bytes, "the damaged file is left as it was");
+        // Cut short, or not a state at all: the same.
+        fs::write(&sealed, &whole[..whole.len() - 1]).unwrap();
+        assert!(act("balance", &on("friend", &[])).await.is_err());
+        fs::write(&sealed, &whole[..10]).unwrap();
+        assert!(act("balance", &on("friend", &[])).await.is_err());
+        // Put back, the payment is held as before.
+        fs::write(&sealed, &whole).unwrap();
+        let back = act("balance", &on("friend", &[])).await.unwrap();
+        assert_eq!(back["reserved_atoms"], 100 * ATOMS, "{back}");
+        assert_eq!(back["pending_payment"], true, "{back}");
 
-        // The next block's miner has not seen the first payment yet; a
-        // deposit of 500 reaches the friend in it.
-        let aside = std::mem::take(&mut *node.mempool.lock().unwrap());
-        assert!(aside.contains(&txid(&first)));
-        act("send", &on("miner", &["--to", to_friend, "--amount", "500"])).await.unwrap();
-        stark_node::mine_once(&node, miner_address.clone()).await.unwrap();
-        // The order is paid again (an "expired" withdrawal is retried).
-        let second = act("send", &on("friend", &order)).await.unwrap();
-        let p2 = node.mempool.lock().unwrap().get(&txid(&second)).unwrap().clone();
-        let disjoint = p1
-            .statement
-            .nullifiers
-            .iter()
-            .all(|n| !p2.statement.nullifiers.contains(n));
-        // The first one reaches the pool again, and both are mined.
-        let resend = api.clone();
-        let back = blocking(move || submit_payment(&resend, &p1)).await;
-        stark_node::mine_once(&node, miner_address.clone()).await.unwrap();
-        let paid = act("balance", &on("shop", &[])).await.unwrap();
-        eprintln!(
-            "AUDIT ZQ-04B: second payment disjoint from the first = {disjoint}; first resubmitted = {}; shop received {} atoms for one order of 30",
-            back.is_ok(),
-            paid["spendable_atoms"]
-        );
-        assert!(disjoint);
-        assert_eq!(paid["spendable_atoms"], 60 * ATOMS, "{paid}");
+        // A state an older version wrote, in a format this one no longer
+        // reads, is read again from the chain, as before.
+        let path = dir.path().join("wallets").join("shop.json");
+        let (_, profile, seed) = stark_cli::open_wallet_seed(&path, "a test password").unwrap();
+        let older = seal_light(&light_key(&seed, profile), profile.chain_id, &[3, 0, 0, 0]).unwrap();
+        fs::write(light_path(&path), older).unwrap();
+        let fresh = act("balance", &on("shop", &[])).await.unwrap();
+        assert_eq!(fresh["spendable_atoms"], 0, "{fresh}");
+
+        // A state left by a wallet whose file went away: kept for its own
+        // seed (its payment still held), refused for any other.
+        let friend_path = dir.path().join("wallets").join("friend.json");
+        let phrase = {
+            let (_, _, seed) = stark_cli::open_wallet_seed(&friend_path, "a test password").unwrap();
+            phrase_of(&seed).unwrap()
+        };
+        fs::rename(&friend_path, dir.path().join("friend-file-aside.json")).unwrap();
+        let other = act("new", &wallet("friend")).await.unwrap_err();
+        assert!(other.contains("another wallet is left"), "{other}");
+        assert!(!friend_path.exists(), "no wallet file was written");
+        act("restore", &[wallet("friend"), args(&["--phrase", phrase.as_str()])].concat())
+            .await
+            .unwrap();
+        let restored = act("balance", &on("friend", &[])).await.unwrap();
+        assert_eq!(restored["reserved_atoms"], 100 * ATOMS, "{restored}");
         server.abort();
     }
 
