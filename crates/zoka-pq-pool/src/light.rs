@@ -76,7 +76,9 @@ pub struct OwnedNote {
     /// The customer tag of a payment to an integrated address
     /// ([`crate::integrated`]), read from its memo.
     pub tag: Option<u64>,
-    /// The change of a payment the wallet made: not a deposit.
+    /// The change of a payment the wallet made, as the mark the wallet
+    /// writes in its memo says (the same rule as
+    /// [`crate::wallet::IncomingViewKey::is_change`]): not a deposit.
     pub change: bool,
 }
 
@@ -653,7 +655,6 @@ impl LightWallet {
                 let mut received = 0u64;
                 let mut memo = None;
                 let mut theirs = Vec::new();
-                let first_new = state.notes.len();
                 for output in &tx.outputs {
                     match opened.next().ok_or(Error::Shape)? {
                         Some((at, (note, text))) => {
@@ -668,6 +669,15 @@ impl LightWallet {
                             if memo.is_none() && text.iter().any(|&b| b != 0) {
                                 memo = Some(text);
                             }
+                            // Change is what carries the mark the wallet
+                            // writes on it, the one rule its incoming view
+                            // key can apply too (`IncomingViewKey::is_change`).
+                            // Bug bounty (26/12/2026): every output of the
+                            // wallet's own payment used to count as change,
+                            // so a payment to its own tagged address was a
+                            // deposit for the watch-only server and none for
+                            // the hot one. A reward has no sender: no change.
+                            let change = !tx.coinbase() && account.change_memo(note.rho) == text;
                             state.notes.push(OwnedNote {
                                 account: account.index,
                                 note,
@@ -678,7 +688,7 @@ impl LightWallet {
                                 coinbase: tx.coinbase(),
                                 txid: tx.txid,
                                 tag,
-                                change: false,
+                                change,
                             });
                         }
                         None => theirs.push(output),
@@ -691,11 +701,6 @@ impl LightWallet {
                     .try_fold(0u64, |sum, value| sum.checked_add(*value))
                     .ok_or(Error::Shape)?;
                 if spent > 0 {
-                    // What comes back from the wallet's own payment is its
-                    // change, never a deposit.
-                    for owned in &mut state.notes[first_new..] {
-                        owned.change = true;
-                    }
                     // What the wallet paid: the memo it wrote.
                     memo = theirs
                         .iter()
@@ -2472,13 +2477,15 @@ mod tests {
         assert!(dusties.plan_merge(std::slice::from_ref(&dusty), 8).unwrap().is_none());
     }
 
-    /// AUDIT (watch-only and hot servers disagree): a payment of the wallet
-    /// to one of its own integrated addresses. The light wallet (the hot
-    /// RPC) marks every output to itself in its own payment as change, so
-    /// `get_deposits` leaves it out; the incoming view key (the watch-only
-    /// RPC) marks change only by its memo, so it lists a deposit with the tag.
+    /// Bug bounty (26/12/2026, watch-only and hot servers disagreed): a
+    /// payment of the wallet to one of its own integrated addresses. The
+    /// light wallet (the hot RPC) marked every output to itself in its own
+    /// payment as change, so `get_deposits` left it out; the incoming view
+    /// key (the watch-only RPC) marks change only by its memo, so it listed
+    /// a deposit with the tag. Both now go by the mark: a deposit on both,
+    /// and the change of the same payment is change on both.
     #[test]
-    fn audit_a_tagged_payment_to_itself_splits_the_two_servers() {
+    fn a_tagged_payment_to_itself_is_a_deposit_on_both_servers() {
         let hot = Account::from_seed(&[102; 32], NET, 0).unwrap();
         let mut chain = Chain::new();
         chain.mine(&hot, vec![], 0); // the premine, to the exchange
@@ -2494,7 +2501,7 @@ mod tests {
         chain.ledger.check_transfer(&tx).unwrap();
         chain.mine(&hot, vec![tx.clone()], 0);
         chain.sync(&mut hots, &hot);
-        let hot_view: Vec<(u64, Option<u64>, bool)> = hots
+        let mut hot_view: Vec<(u64, Option<u64>, bool)> = hots
             .notes()
             .iter()
             .filter(|n| n.txid == tx.txid())
@@ -2502,17 +2509,22 @@ mod tests {
             .collect();
         let mut watcher = crate::scan::IncomingViewer::new(hot.incoming_view_key().unwrap());
         watcher.add_page(&chain.page(1).view()).unwrap();
-        let watch_view: Vec<(u64, Option<u64>, bool)> = watcher
+        let mut watch_view: Vec<(u64, Option<u64>, bool)> = watcher
             .receipts()
             .received
             .iter()
             .filter(|r| r.txid == tx.txid())
             .map(|r| (r.value, crate::integrated::memo_tag(&r.memo), r.change))
             .collect();
-        eprintln!("AUDIT self-payment: hot RPC notes (value, tag, change) {hot_view:?}; watch-only {watch_view:?}");
-        let hot_deposit = hot_view.iter().any(|&(v, t, c)| v == 10 * ATOMS && t == Some(4242) && !c);
-        let watch_deposit = watch_view.iter().any(|&(v, t, c)| v == 10 * ATOMS && t == Some(4242) && !c);
-        assert!(!hot_deposit && watch_deposit);
+        hot_view.sort_unstable();
+        watch_view.sort_unstable();
+        assert_eq!(hot_view, watch_view, "one rule on both servers");
+        assert_eq!(hot_view.len(), 2);
+        assert!(hot_view.contains(&(10 * ATOMS, Some(4242), false)), "the deposit");
+        assert!(hot_view.iter().any(|&(v, t, c)| v != 10 * ATOMS && t.is_none() && c), "its change");
+        // A reward is never change, on either server.
+        let reward = |n: &&OwnedNote| n.coinbase;
+        assert!(hots.notes().iter().filter(reward).all(|n| !n.change));
     }
 
     /// AUDIT (scan-page regrouping, repeated nullifier, txid and fee): the
@@ -2521,7 +2533,9 @@ mod tests {
     /// nullifier belongs to, nor txids, fees or envelopes. A page that moves
     /// a customer's deposit into the exchange's own withdrawal, copies the
     /// withdrawal's nullifier into another transaction and relabels its txid
-    /// and fee passes, even under a signed checkpoint.
+    /// and fee passes, even under a signed checkpoint. Since change goes by
+    /// its mark (bug bounty, 26/12/2026) the moved deposit is still listed
+    /// as a deposit; its txid and the withdrawal's are still the page's word.
     #[test]
     fn audit_a_regrouped_page_of_a_real_block_passes() {
         let alice = Account::from_seed(&[111; 32], NET, 0).unwrap();
@@ -2585,7 +2599,7 @@ mod tests {
         );
         assert!(read.is_ok());
         assert_eq!(under_checkpoint.unwrap(), true);
-        assert_eq!((deposits(&genuine), deposits(&fooled)), (1, 0));
+        assert_eq!((deposits(&genuine), deposits(&fooled)), (1, 1), "no longer hidden");
         assert_eq!(genuine.balance().spendable_atoms, fooled.balance().spendable_atoms);
         assert_eq!(audit_rpc_status(&fooled, [0xee; 32]), "confirmed");
     }
