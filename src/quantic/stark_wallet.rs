@@ -809,6 +809,9 @@ fn validate_args(action: &str, args: &[String]) -> Result<(), String> {
         "--network",
         "--dir",
         "--api",
+        // Accepted and ignored for compatibility: ZSilent and the CLI miner
+        // guides pass --peer <node.json> on every wallet invocation.
+        "--peer",
         "--name",
         "--address",
         "--addresses",
@@ -1648,6 +1651,8 @@ mod tests {
         // Bug bounty ZB-ZDTY6M: a typo in --incoming must fail, never return the full key.
         let typo = act("show-view-key", &with(dir.path(), &["--name", "alice", "--incomng"])).await.unwrap_err();
         assert!(typo.contains("unknown option --incomng"), "{typo}");
+        // ZSilent passes --peer on every call; keep it accepted.
+        assert!(act("show-view-key", &with(dir.path(), &["--name", "alice", "--peer", "node.json"])).await.is_ok());
         assert!(act("show-view-key", &with(dir.path(), &["--name", "alice", "--index", "2"])).await.is_err());
         assert!(act("show-view-key", &with(dir.path(), &["--name", "alice", "--index", "one"])).await.is_err());
     }
