@@ -1348,20 +1348,24 @@ fn summary_of(state: &NodeState, block: &Block) -> ApiResult<serde_json::Value> 
     }))
 }
 
-/// A summary that a public front can cache: for ever once the block sits under
-/// the latest checkpoint (nodes never reorganize below it), briefly before.
+/// A summary that a public front can cache: briefly while the block may still
+/// be replaced, longer once it sits under a checkpoint this node actually
+/// follows. Never `immutable`: the body carries a mutable `confirmations`
+/// count (bug bounty, 25/12/2026 & 27/12/2026).
 fn summary_response(state: &NodeState, block: &Block) -> ApiResult<Response> {
     let summary = summary_of(state, block)?;
     let settled = summary["canonical"] == true
-        && state
-            .latest_checkpoint()
-            .map_err(ApiError::internal)?
-            .is_some_and(|cp| block.header.block_height <= cp.height);
+        && match state.latest_checkpoint().map_err(ApiError::internal)? {
+            Some(cp) if block.header.block_height <= cp.height => {
+                state.follows(&cp).map_err(ApiError::internal)?
+            }
+            _ => false,
+        };
     let mut response = json_response(StatusCode::OK, &summary)?;
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(if settled {
-            "public, max-age=31536000, immutable"
+            "public, max-age=60"
         } else {
             "public, max-age=10"
         }),
@@ -1840,9 +1844,14 @@ fn scan_entries(
     let blocks = (u64::from(from)..=last)
         .map(|height| scan_entry(state, height))
         .collect::<ApiResult<Vec<_>>>()?;
-    let checkpoint = state.latest_checkpoint().map_err(ApiError::internal)?.map(|cp| cp.height);
+    let checkpoint = state.latest_checkpoint().map_err(ApiError::internal)?;
     let settled = blocks.len() == count as usize
-        && checkpoint.is_some_and(|cp| u64::from(from) + u64::from(count) - 1 <= cp);
+        && match checkpoint {
+            Some(cp) if u64::from(from) + u64::from(count) - 1 <= cp.height => {
+                state.follows(&cp).map_err(ApiError::internal)?
+            }
+            _ => false,
+        };
     Ok((u32::try_from(tip).map_err(ApiError::internal)?, from, blocks, settled))
 }
 
