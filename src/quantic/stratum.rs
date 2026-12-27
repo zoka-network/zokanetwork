@@ -36,7 +36,7 @@ use std::time::{Duration, Instant};
 
 use num_bigint::BigUint;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
 use zoka_quantic::address::Recipient;
@@ -927,6 +927,62 @@ async fn refresh_templates(hub: Arc<Hub>) {
     }
 }
 
+/// How much a [`LineReader`] asks the socket for at a time.
+const READ_CHUNK: usize = 4 * 1024;
+
+/// A miner's lines, none longer than [`MAX_LINE_BYTES`]. Bug bounty
+/// 26/12/2026 (ZQ-09A): `BufReader::lines` keeps a line without a newline
+/// whole until its newline comes, and the limit was checked only then: one
+/// connection could fill the node's memory with a single endless line. This
+/// one gives up as soon as the line passes the limit, holding at most the
+/// limit and one chunk.
+struct LineReader<R> {
+    reader: R,
+    buffer: Vec<u8>,
+}
+
+impl<R: AsyncRead + Unpin> LineReader<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buffer: Vec::new(),
+        }
+    }
+
+    /// The next line without its `\n` or `\r\n`, or `None` once the miner
+    /// closed (a last line without a newline still counts). Cancel safe, as
+    /// `Lines::next_line` is: what a cancelled call read stays in the buffer.
+    async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        loop {
+            if let Some(end) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                let mut line: Vec<u8> = self.buffer.drain(..=end).collect();
+                line.pop();
+                if line.last() == Some(&b'\r') {
+                    line.pop();
+                }
+                return text(line).map(Some);
+            }
+            if self.buffer.len() > MAX_LINE_BYTES {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "line too long"));
+            }
+            let mut chunk = [0u8; READ_CHUNK];
+            let read = self.reader.read(&mut chunk).await?;
+            if read == 0 {
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                }
+                return text(std::mem::take(&mut self.buffer)).map(Some);
+            }
+            self.buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
+}
+
+fn text(line: Vec<u8>) -> std::io::Result<String> {
+    String::from_utf8(line)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "stream did not contain valid UTF-8"))
+}
+
 async fn send(writer: &mut tokio::net::tcp::OwnedWriteHalf, message: &Value) -> Result<(), String> {
     let mut line = message.to_string();
     line.push('\n');
@@ -1037,7 +1093,7 @@ async fn session_loop(
     admission: &mut Option<Admission>,
 ) -> Result<(), String> {
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
+    let mut lines = LineReader::new(reader);
     let mut jobs = hub.jobs.subscribe();
     let session_id = format!("{extranonce:08x}");
     // Bug bounty 26/12/2026 (ZQ-09D): the login comes within LOGIN_TIMEOUT
@@ -1390,6 +1446,31 @@ mod tests {
         assert_eq!(worker_name(&"a".repeat(80)).len(), 32);
     }
 
+    // ZQ-09A: lines come without their `\n` or `\r\n`, the last one even
+    // without a newline; a line past MAX_LINE_BYTES is an error as soon as it
+    // passes the limit, with no wait for its newline, and the reader never
+    // holds much more than the limit.
+    #[tokio::test]
+    async fn lines_are_read_up_to_the_limit() {
+        let input = b"{\"id\":1}\r\n{\"id\":2}\n\nlast".to_vec();
+        let mut lines = LineReader::new(input.as_slice());
+        for expected in ["{\"id\":1}", "{\"id\":2}", "", "last"] {
+            assert_eq!(lines.next_line().await.unwrap().as_deref(), Some(expected));
+        }
+        assert_eq!(lines.next_line().await.unwrap(), None);
+        let mut fits = vec![b'a'; MAX_LINE_BYTES];
+        fits.push(b'\n');
+        let line = LineReader::new(fits.as_slice()).next_line().await.unwrap();
+        assert_eq!(line.map(|line| line.len()), Some(MAX_LINE_BYTES));
+        let endless = vec![b'a'; 64 * MAX_LINE_BYTES];
+        let mut lines = LineReader::new(endless.as_slice());
+        let error = lines.next_line().await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(lines.buffer.len() <= MAX_LINE_BYTES + READ_CHUNK, "{}", lines.buffer.len());
+        assert!(lines.buffer.capacity() <= 2 * (MAX_LINE_BYTES + READ_CHUNK), "{}", lines.buffer.capacity());
+        assert!(LineReader::new(&[0xff, b'\n'][..]).next_line().await.is_err(), "not UTF-8");
+    }
+
     // Las conexiones de una IPv6 cuentan por su /64; las IPv4, cada una.
     #[test]
     fn connections_count_by_ip_or_by_ipv6_prefix() {
@@ -1436,6 +1517,7 @@ mod aud_disponibilidad {
         stark_pool::{Pool, PoolConfig},
         stark_stratum::StarkBackend,
     };
+    use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 
     const P: Profile = Profile::REGTEST;
@@ -1499,40 +1581,44 @@ mod aud_disponibilidad {
         sys.process(pid).unwrap().memory()
     }
 
-    /// ZQ-09: `next_line` buffers a line without a newline whole; the
-    /// MAX_LINE_BYTES check only runs once a newline arrives.
+    /// ZQ-09A (bug bounty 26/12/2026): before, a line without a newline was
+    /// kept whole, because MAX_LINE_BYTES was checked only at its newline
+    /// (256 MiB took 256 MiB of the node's memory). Now the connection is cut
+    /// as soon as its line passes the limit. Control: 9000 bytes with a
+    /// newline close it as before. The login timeout is long here, so it is
+    /// not what closes them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn aud_zq09_line_without_newline_grows_memory() {
+    async fn zq09a_a_line_without_newline_is_cut_at_the_limit() {
         let dir = tempfile::tempdir().unwrap();
         let state = state(&dir);
         let backend = Arc::new(StarkBackend::new(state, None).unwrap());
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let bind = listener.local_addr().unwrap();
-        tokio::spawn(serve_listener(listener, backend));
-        // Control: 9000 bytes WITH a newline close the connection.
+        let limits = Limits { login_timeout: Duration::from_secs(600), ..Limits::default() };
+        let (bind, _hub) = serve_with(backend, limits).await;
+        let gone = |read: &Result<std::io::Result<Option<String>>, tokio::time::error::Elapsed>| matches!(read, Ok(Ok(None)) | Ok(Err(_)));
         let (mut writer, mut lines) = connect(bind).await;
         writer.write_all(&vec![b'a'; 9000]).await.unwrap();
         writer.write_all(b"\n").await.unwrap();
         let closed = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
-        eprintln!("AUD ZQ09 control, línea de 9000 bytes con salto: {closed:?}");
+        assert!(gone(&closed), "{closed:?}");
         let before = rss();
-        let (mut writer, _lines) = connect(bind).await;
+        let (mut writer, mut lines) = connect(bind).await;
         let chunk = vec![b'a'; 1 << 20];
-        let t = Instant::now();
+        let mut sent = 0usize;
         for _ in 0..256 {
-            writer.write_all(&chunk).await.unwrap();
+            match tokio::time::timeout(Duration::from_secs(5), writer.write_all(&chunk)).await {
+                Ok(Ok(())) => sent += chunk.len(),
+                _ => break,
+            }
         }
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let after = rss();
+        let closed = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
         eprintln!(
-            "AUD ZQ09 256 MiB sin salto de línea en {:?}: memoria del proceso {} MiB -> {} MiB (+{} MiB); la conexión sigue abierta: {}",
-            t.elapsed(),
+            "ZQ-09A 256 MiB without a newline: {} MiB went in before the cut; process memory {} MiB -> {} MiB",
+            sent >> 20,
             before >> 20,
-            after >> 20,
-            after.saturating_sub(before) >> 20,
-            writer.write_all(b"aaaa").await.is_ok()
+            rss() >> 20
         );
-        assert!(after > before + (200 << 20));
+        assert!(sent < 64 << 20, "{sent} bytes went in");
+        assert!(gone(&closed), "{closed:?}");
     }
 
     /// ZQ-09 (slots de pago, Stratum sin --pool): a login with another
@@ -1866,7 +1952,6 @@ mod aud_disponibilidad {
     /// connection from one IP is still refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn zq09d_idle_connections_cannot_hold_the_pool_stratum() {
-        use tokio::io::AsyncReadExt;
         let dir = tempfile::tempdir().unwrap();
         let state = state(&dir);
         mined_to_pool_start(&state);
