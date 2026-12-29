@@ -15,7 +15,9 @@
 //!   dial it. A dialer whose stream breaks (a Tor circuit dies) dials again
 //!   with the same token and the listener's QUIC keeps its path, instead of
 //!   answering into a stream that no longer exists. Guessing another dialer's
-//!   token, to take its replies, means guessing 128 random bits.
+//!   token, to take its replies, means guessing 128 random bits. Each listener
+//!   gets a token of its own ([`Shared::token_for`]): one that knows ours
+//!   cannot say hello with it at another listener.
 //!
 //! A full queue drops the frame, as a full socket drops a UDP datagram: QUIC
 //! sends it again. A stream that stays silent for [`LINK_IDLE`] is closed: QUIC
@@ -174,12 +176,31 @@ impl Dialer for SocksDialer {
 struct Shared {
     /// What this transport publishes: its dialable address, if it listens.
     published: Option<CustomAddr>,
-    /// Sent in every hello, the same for the life of the transport.
-    token: [u8; TOKEN_BYTES],
+    /// Drawn once for the life of the transport and never sent: every hello
+    /// token comes out of it.
+    secret: [u8; 32],
     dialer: Arc<dyn Dialer>,
     /// Open streams by the remote address frames for it are sent to.
     links: Mutex<HashMap<CustomAddr, mpsc::Sender<Bytes>>>,
     incoming: mpsc::Sender<(CustomAddr, Bytes)>,
+}
+
+impl Shared {
+    /// The token of every hello to `dst`: the same on each redial, and another
+    /// one for each destination. With a single token for all of them, any
+    /// listener this node dialed could replay it at another one, take over the
+    /// replies meant for this node there, and tell that both sessions were the
+    /// same node's (bug bounty, 26/12/2026).
+    fn token_for(&self, dst: &CustomAddr) -> [u8; TOKEN_BYTES] {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(b"zoka/stream-transport/hello-token/v1");
+        hasher.update(self.secret);
+        hasher.update(dst.data());
+        let mut token = [0u8; TOKEN_BYTES];
+        token.copy_from_slice(&hasher.finalize()[..TOKEN_BYTES]);
+        token
+    }
 }
 
 impl fmt::Debug for Shared {
@@ -203,12 +224,12 @@ impl StreamTransport {
     /// onion service, its `.onion:port`); `None` for a node that only dials.
     pub fn new(published: Option<&str>, dialer: Arc<dyn Dialer>) -> io::Result<Self> {
         let (incoming, receiver) = mpsc::channel(INCOMING_QUEUE);
-        let mut token = [0u8; TOKEN_BYTES];
-        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut token);
+        let mut secret = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut secret);
         Ok(Self {
             shared: Arc::new(Shared {
                 published: published.map(dial_addr).transpose()?,
-                token,
+                secret,
                 dialer,
                 links: Mutex::new(HashMap::new()),
                 incoming,
@@ -439,7 +460,7 @@ impl StreamSender {
         tokio::spawn(async move {
             if let Ok(stream) = shared.dialer.dial(target).await {
                 let (reader, mut writer) = tokio::io::split(stream);
-                if write_frame(&mut writer, &hello(&shared.token))
+                if write_frame(&mut writer, &hello(&shared.token_for(&peer)))
                     .await
                     .is_ok()
                 {
@@ -569,6 +590,21 @@ mod tests {
         assert_eq!(hello_token(HELLO), None);
         assert_eq!(hello_token(b"ZQSTREAM2xxxxxxxxxxxxxxxx"), None);
         assert_eq!(dial_target(&CustomAddr::from_parts(7, b"\x01x:1")), None);
+    }
+
+    #[test]
+    fn every_destination_gets_its_own_token() {
+        let transport = StreamTransport::new(None, Arc::new(TcpDialer)).unwrap();
+        let other = StreamTransport::new(None, Arc::new(TcpDialer)).unwrap();
+        let one = dial_addr("one.onion:9444").unwrap();
+        let two = dial_addr("two.onion:9444").unwrap();
+        // The same on a redial, which is what keeps the connection's path.
+        let token = transport.shared.token_for(&one);
+        assert_eq!(token, transport.shared.token_for(&one));
+        // Useless at another listener, and it does not give the secret away.
+        assert_ne!(token, transport.shared.token_for(&two));
+        assert_ne!(token, other.shared.token_for(&one));
+        assert_ne!(token, transport.shared.secret[..TOKEN_BYTES]);
     }
 
     #[tokio::test]
