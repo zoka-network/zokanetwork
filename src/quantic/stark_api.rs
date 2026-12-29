@@ -872,8 +872,9 @@ async fn admit_public(State(gate): State<PublicGate>, mut request: Request, next
         return response;
     }
     let write = method == axum::http::Method::POST;
+    let mut limit = 0;
     if write {
-        let Some(limit) = public_write(request.uri().path()) else {
+        let Some(allowed) = public_write(request.uri().path()) else {
             return with_cors(
                 ApiError::new(
                     StatusCode::METHOD_NOT_ALLOWED,
@@ -882,6 +883,7 @@ async fn admit_public(State(gate): State<PublicGate>, mut request: Request, next
                 .into_response(),
             );
         };
+        limit = allowed;
         if request
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -904,6 +906,31 @@ async fn admit_public(State(gate): State<PublicGate>, mut request: Request, next
         );
     } else if !gate.take(request.uri().path(), client_of(request.headers())) {
         return too_many(1);
+    }
+    if write {
+        // Bug bounty (29/12/2026): the body is read before the permit is
+        // taken, as the peer protocol does since ZQ-07. Two uploads that
+        // trickled held both writers for a minute each, and no web wallet
+        // could pay. What is read at once is bounded by the buckets above.
+        let (parts, body) = request.into_parts();
+        let read = tokio::time::timeout(PUBLIC_WRITE_TIMEOUT, axum::body::to_bytes(body, limit)).await;
+        request = match read {
+            Ok(Ok(bytes)) => Request::from_parts(parts, axum::body::Body::from(bytes)),
+            Ok(Err(_)) => {
+                return with_cors(
+                    ApiError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "request body cut short, or over the endpoint limit",
+                    )
+                    .into_response(),
+                )
+            }
+            Err(_) => {
+                return with_cors(
+                    ApiError::new(StatusCode::REQUEST_TIMEOUT, "request body deadline exceeded").into_response(),
+                )
+            }
+        };
     }
     let (permits, deadline) = if write {
         (gate.writes.clone(), PUBLIC_WRITE_TIMEOUT)
@@ -1132,8 +1159,12 @@ pub const TX_LOOKUP_BLOCKS: usize = 720;
 
 /// The canonical block that holds `id` and its height: the one the
 /// transaction index names, once read and checked, or one of the last
-/// `recent` canonical blocks. None if neither has it.
+/// `recent` canonical blocks above what the index covers. None if neither
+/// has it.
 fn locate(state: &NodeState, id: &[u8; 32], recent: usize) -> ApiResult<Option<(u64, Block)>> {
+    // Read before the entry: the index may advance meanwhile, and then the
+    // blocks it just covered are searched too.
+    let covered = super::stark_txindex::covered_height(&state.storage).map_err(ApiError::internal)?;
     let holds = |block: &Block| -> ApiResult<bool> {
         Ok(stark::decode(block).map_err(ApiError::internal)?.iter().any(|tx| tx.txid() == *id))
     };
@@ -1155,8 +1186,11 @@ fn locate(state: &NodeState, id: &[u8; 32], recent: usize) -> ApiResult<Option<(
         state.storage.get_chain_height().map_err(ApiError::internal)?
     };
     // Block by block, without holding the gate for the whole search: a
-    // reorganization meanwhile can only make this answer stale.
-    for height in (super::GENESIS_HEIGHT..=tip).rev().take(recent) {
+    // reorganization meanwhile can only make this answer stale. Not the
+    // blocks the index covers (bug bounty, 29/12/2026): an unknown id cost
+    // reading and decoding the last 720 whole blocks.
+    let first = covered.map_or(super::GENESIS_HEIGHT, |height| u64::from(height) + 1);
+    for height in (first..=tip).rev().take(recent) {
         let block = {
             let _gate = state.gate.lock().map_err(|_| ApiError::internal("node gate poisoned"))?;
             state
@@ -3865,15 +3899,78 @@ mod tests {
         let reason = String::from_utf8(to_bytes(missing.into_body(), 4096).await.unwrap().to_vec()).unwrap();
         assert!(reason.contains("transaction index (to block 6)"), "{reason}");
 
-        // The block it stopped at is no longer canonical: it reads back and on.
+        // An id the index does not have costs no block it covers (bug bounty,
+        // 29/12/2026): with this entry gone, block 2 is not read for it.
+        let entry = format!("quantic:stark:txindex:tx:{}", hex::encode(txid));
+        let kept = state.storage.get_raw(&entry).unwrap().unwrap();
+        state.storage.write_raw_batch(&[], &[entry.as_str()]).unwrap();
+        assert!(locate(&state, &txid, 720).unwrap().is_none());
+        // A block above it is searched.
+        super::super::stark_node::mine_once(&state, miner.address()).await.unwrap();
+        let seventh = state.storage.get_canonical_block_by_height(7).unwrap().unwrap();
+        let newest = stark::decode(&seventh).unwrap()[0].txid();
+        assert_eq!(locate(&state, &newest, 720).unwrap().unwrap().0, 7);
+
+        // The block it stopped at is no longer canonical: every recent block
+        // is searched again, and it reads back and on.
         state
             .storage
             .put_raw(stark_txindex::CURSOR_KEY, br#"{"height":6,"hash":"another branch"}"#.to_vec())
             .unwrap();
+        assert_eq!(locate(&state, &txid, 720).unwrap().unwrap().0, 2);
+        state.storage.put_raw(&entry, kept).unwrap();
         super::super::stark_node::mine_once(&state, miner.address()).await.unwrap();
         while !catch_up(&state).unwrap() {}
-        assert_eq!(indexed_height(&state.storage).unwrap(), Some(7));
+        assert_eq!(indexed_height(&state.storage).unwrap(), Some(8));
         assert!(locate(&state, &txid, 1).unwrap().is_some());
+    }
+
+    /// Bug bounty (29/12/2026): the write permit was taken before the body
+    /// was read, so two uploads that trickled kept every web wallet out.
+    #[tokio::test]
+    async fn uploads_that_never_end_do_not_hold_the_writers() {
+        let (_dir, state) = test_state();
+        let gate = PublicGate::new();
+        let public = public_router_with(state.clone(), gate.clone());
+        let mut stuck = Vec::new();
+        for (uri, client) in [("/transactions", 1), ("/transactions", 2), ("/transactions", 3), ("/address", 4)] {
+            let body = Body::from_stream(futures::stream::pending::<Result<Bytes, std::io::Error>>());
+            let request = Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("cf-connecting-ip", format!("198.51.100.{client}"))
+                .header(header::CONTENT_TYPE, "application/octet-stream")
+                .body(body)
+                .unwrap();
+            stuck.push(tokio::spawn(public.clone().oneshot(request)));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(stuck.iter().all(|upload| !upload.is_finished()));
+        assert_eq!(gate.writes.available_permits(), PUBLIC_WRITERS);
+        let bob = Account::from_seed(&[69; 32], 3, 0).unwrap().address();
+        let record = serde_json::to_vec(&AddressRecord::new(&bob).unwrap()).unwrap();
+        let started = std::time::Instant::now();
+        let response = post_from(&public, "/address", "application/json", record, "203.0.113.7").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(started.elapsed() < PUBLIC_QUEUE);
+        for upload in stuck {
+            upload.abort();
+        }
+
+        // One with no declared length is cut at the endpoint's limit.
+        let endless = Body::from_stream(futures::stream::repeat_with(|| {
+            Ok::<_, std::io::Error>(Bytes::from_static(&[0u8; 1024]))
+        }));
+        let request = Request::builder()
+            .method("POST")
+            .uri("/address")
+            .header("cf-connecting-ip", "203.0.113.8")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(endless)
+            .unwrap();
+        let response = public.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(response.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
     }
 
     #[tokio::test]

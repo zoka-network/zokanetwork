@@ -96,6 +96,20 @@ pub fn indexed_height(storage: &RocksDbStorage) -> Result<Option<u32>, String> {
     Ok(cursor(storage)?.map(|cursor| cursor.height))
 }
 
+/// The height up to which the index has every payment of the canonical
+/// chain: where it stopped, if that block is still canonical. None if this
+/// node never indexed, or a reorganization took that block and the index did
+/// not read the new branch yet.
+pub fn covered_height(storage: &RocksDbStorage) -> Result<Option<u32>, String> {
+    let Some(cursor) = cursor(storage)? else {
+        return Ok(None);
+    };
+    let canonical = storage
+        .get_canonical_block_hash_at_height(u64::from(cursor.height))
+        .map_err(|e| e.to_string())?;
+    Ok((canonical.as_deref() == Some(cursor.hash.as_str())).then_some(cursor.height))
+}
+
 /// The height the index has for `txid`, unchecked: the caller reads that
 /// block and looks for the id.
 pub fn height_of(storage: &RocksDbStorage, txid: &[u8; 32]) -> Result<Option<u32>, String> {
