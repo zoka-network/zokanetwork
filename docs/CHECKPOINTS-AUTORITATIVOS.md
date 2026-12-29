@@ -348,6 +348,11 @@ nada mientras queden k.
 - **Firmar a mano:** `checkpoint-sign` con una autoridad de k de n da la firma
   de esa clave (versión 3, parcial). Cada uno firma la misma altura y el
   mismo hash y la entrega con `POST /checkpoint`; el nodo las junta.
+  **Antes, parar el nodo que firma solo con esa clave.** El comando no anota
+  la altura en `checkpoint:signed:own` (trabaja sin abrir la base), y el
+  firmante automático podría firmar después otro bloque a esa misma altura
+  con la misma clave. Se vuelve a prender cuando la red ya aceptó el
+  checkpoint corregido.
 - **Claves del firmante:** `--authority DIR` acepta cualquiera de las claves
   del conjunto. El nodo sabe con eso qué número de clave es. El respaldo y la
   restauración (`authority-backup` / `authority-restore`) aceptan también
