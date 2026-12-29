@@ -635,8 +635,10 @@ impl IncomingViewKey {
 /// count it as money collected. The mark is a tag of the output's `rho`
 /// under the view seed: the wallet and its view keys compute it and nobody
 /// else can, so a payer cannot dress a payment up as change (nor does the
-/// tag of one output fit another). Its first byte is zero: read as text, as
-/// every wallet reads memos, it is an empty memo.
+/// tag of one output fit another), unless the payer was given one of those
+/// view keys: the seed travels inside, and with it a payer can mark a payment
+/// of its own, and only its own, as change. Its first byte is zero: read as
+/// text, as every wallet reads memos, it is an empty memo.
 pub fn change_memo(view_seed: &[u8; 32], rho: Digest) -> [u8; MEMO_BYTES] {
     let mut words = [0u8; 64];
     for (bytes, word) in words.chunks_exact_mut(4).zip(rho.0) {

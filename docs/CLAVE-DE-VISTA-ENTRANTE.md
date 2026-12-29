@@ -42,7 +42,10 @@ emisor sin memo lleva una etiqueta de 32 bytes: el hash del `rho` de esa
 salida bajo la semilla de vista (`change_memo`).
 
 - La calculan la billetera y sus claves de vista, y nadie más. Quien paga no
-  puede disfrazar un pago de vuelto.
+  puede disfrazar un pago de vuelto, salvo que tenga una de esas claves: la
+  semilla va adentro. Quien recibió la clave para mirar los cobros y además
+  paga puede hacer que su propio pago figure como vuelto. No toca los demás
+  pagos ni el saldo, pero conviene no darle la clave a quien va a pagar.
 - La de una salida no sirve en otra.
 - Su primer byte es cero: como texto es un memo vacío, así que las billeteras
   que ya existen no muestran nada raro.
