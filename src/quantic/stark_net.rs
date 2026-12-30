@@ -91,10 +91,15 @@ const MAX_SESSIONS_PER_IP: usize = 16;
 /// so handshakes, sync, mining and the local API all waited on them
 /// (bug bounty ZQ-07, 26/12/2026).
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);
-/// The slowest upload a body may take on average, in bytes a second (256
-/// kbit/s, a poor Tor circuit): a payment of 2 MB is given 70 s, a full block
-/// the whole [`REQUEST_TIMEOUT`], as before.
-const MIN_BODY_RATE: usize = 32 * 1024;
+/// The slowest upload a body may take on average, in bytes a second (64
+/// kbit/s: a phone with a weak signal, or a poor Tor circuit): a payment of
+/// 0.8 MB is given 110 s, a full block the whole [`REQUEST_TIMEOUT`]. From
+/// 5.6.0 to 5.6.3 it was four times this and a payment had 33 s; on 29/12/2026
+/// a phone in South America, 340 ms from the seeds, took 13, 30 and over 33 s
+/// to send three, and the last one was cut off. A longer wait gives an
+/// attacker nothing: a body holds no permit and pays for its memory as it
+/// arrives, and one announced as a block already had the 120 s.
+const MIN_BODY_RATE: usize = 8 * 1024;
 /// Bodies up to this size are read on the spot: every session together holds
 /// at most [`MAX_CONNECTIONS`] of them.
 const SMALL_BODY_BYTES: usize = 64 * 1024;
@@ -1672,19 +1677,6 @@ mod tests {
         server.close().await;
     }
 
-    fn localhost(server: &Server) -> NodeDescriptor {
-        let mut descriptor = server.descriptor.clone();
-        let socket = server
-            .endpoint
-            .bound_sockets()
-            .into_iter()
-            .find(|a| a.is_ipv4())
-            .unwrap();
-        descriptor.endpoint_addr = EndpointAddr::new(server.endpoint.id()).with_ip_addr(
-            std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), socket.port()),
-        );
-        descriptor
-    }
     async fn mine_on(
         state: &NodeState,
         parent: Block,
@@ -2338,6 +2330,69 @@ mod tests {
     }
 }
 
+/// The descriptor of a server of this process, by its local address alone.
+#[cfg(test)]
+pub(super) fn localhost(server: &Server) -> NodeDescriptor {
+    let mut descriptor = server.descriptor.clone();
+    let socket = server
+        .endpoint
+        .bound_sockets()
+        .into_iter()
+        .find(|a| a.is_ipv4())
+        .unwrap();
+    descriptor.endpoint_addr = EndpointAddr::new(server.endpoint.id()).with_ip_addr(
+        std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), socket.port()),
+    );
+    descriptor
+}
+
+/// For the phone's tests: a peer that authenticates like any other and loses
+/// the connection once it read `keep` bytes of a request's body, which it hands
+/// to `read`.
+#[cfg(test)]
+pub(super) async fn serve_losing_uploads(
+    state: NodeState,
+    identity: ServerIdentity,
+    preset: impl Preset,
+    keep: usize,
+    read: impl Fn(Vec<u8>) + Send + Sync + 'static,
+) -> Server {
+    let endpoint = Endpoint::builder(RequiredPostQuantumTls(preset))
+        .secret_key(identity.transport.clone())
+        .transport_config(transport_config())
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let descriptor = NodeDescriptor {
+        version: DESCRIPTOR_VERSION,
+        chain_id: state.profile.chain_id.into(),
+        endpoint_addr: endpoint.addr(),
+        ml_dsa_key_id: identity.key_id(),
+    };
+    let listener = endpoint.clone();
+    let signers = Arc::new(Semaphore::new(HANDSHAKE_SIGNERS));
+    let task = tokio::spawn(async move {
+        while let Some(incoming) = listener.accept().await {
+            let connection = incoming.await.unwrap();
+            let (_send, mut recv) =
+                authenticate_server(&connection, listener.id(), &identity, &state, &signers)
+                    .await
+                    .unwrap();
+            let (_, len) = read_request_header(&mut recv).await.unwrap();
+            let mut body = vec![0; keep.min(len)];
+            recv.read_exact(&mut body).await.unwrap();
+            read(body);
+            connection.close(0u32.into(), b"lost on the way");
+        }
+    });
+    Server {
+        endpoint,
+        descriptor,
+        task,
+    }
+}
+
 /// Pruebas de la auditoría de disponibilidad (26/12/2026). Solo locales.
 #[cfg(test)]
 mod aud_disponibilidad {
@@ -2354,20 +2409,6 @@ mod aud_disponibilidad {
             )
             .unwrap();
         (NodeState::new(storage).unwrap(), dir)
-    }
-
-    fn localhost(server: &Server) -> NodeDescriptor {
-        let mut descriptor = server.descriptor.clone();
-        let socket = server
-            .endpoint
-            .bound_sockets()
-            .into_iter()
-            .find(|a| a.is_ipv4())
-            .unwrap();
-        descriptor.endpoint_addr = EndpointAddr::new(server.endpoint.id()).with_ip_addr(
-            std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), socket.port()),
-        );
-        descriptor
     }
 
     async fn attacker_endpoint() -> Endpoint {
@@ -2402,6 +2443,36 @@ mod aud_disponibilidad {
         let mut body = vec![0; len];
         recv.read_exact(&mut body).await.unwrap();
         (header[0], body)
+    }
+
+    /// A payment sent slowly, at 10 KB a second, is read to its end and
+    /// answered. Until 5.6.3 a body this size had 16 s and this one takes 20:
+    /// the server dropped the connection, and the phone kept the payment's
+    /// notes reserved for an hour without knowing whether it had arrived.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_payment_sent_slowly_is_not_cut_off() {
+        let (state, _dir) = state();
+        let server = serve(state, ServerIdentity::from_seed(&[95; 32]).unwrap(), presets::Minimal)
+            .await
+            .unwrap();
+        let descriptor = localhost(&server);
+        let endpoint = attacker_endpoint().await;
+        let (connection, mut send, mut recv) = raw_session(&endpoint, &descriptor).await;
+        let chunk = vec![7u8; 10 * 1024];
+        send.write_all(&[SUBMIT_TX]).await.unwrap();
+        send.write_all(&(20 * chunk.len() as u32).to_be_bytes()).await.unwrap();
+        let start = Instant::now();
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            send.write_all(&chunk).await.expect("the server cut the upload off");
+        }
+        let (status, _) = tokio::time::timeout(Duration::from_secs(10), read_resp(&mut recv))
+            .await
+            .expect("no answer to a slow payment");
+        // Not a real payment, so it is refused; what matters is that it was read.
+        assert_eq!(status, 1);
+        assert!(start.elapsed() >= Duration::from_secs(20));
+        assert!(connection.close_reason().is_none(), "a slow payment lost its connection");
     }
 
     /// ZQ-07: two connections that announce an 8-byte GET_BLOCK and send 7

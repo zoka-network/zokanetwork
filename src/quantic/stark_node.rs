@@ -1226,7 +1226,8 @@ struct Network {
     own: Option<NodeDescriptor>,
 }
 
-fn rejected(reason: &str) -> bool {
+/// Whether a request failed because the peer said no, not on the way.
+pub(super) fn rejected(reason: &str) -> bool {
     reason.starts_with("STARK peer rejected request:")
 }
 

@@ -14,7 +14,11 @@
 //! The seeds are only the first door: the phone keeps the peers the nodes it
 //! talks to share ([`PhonePeers`]) and dials those too, so any node can serve
 //! it and the seeds being down does not cut it off.
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use iroh::{EndpointAddr, EndpointId, TransportAddr};
 use rand::seq::SliceRandom;
@@ -31,6 +35,7 @@ use super::{
     },
     stark_directory::AddressRecord,
     stark_net::{self, Client, NodeDescriptor},
+    stark_node::rejected,
     stark_peers::Manifest,
 };
 use crate::checkpoint_authority::SignedCheckpoint;
@@ -96,13 +101,24 @@ pub async fn connect_peer(
     route: Route,
 ) -> Result<(Client, EndpointId), String> {
     let candidates = peers.candidates(seeds, route, super::now_secs());
+    let by_route = async |peer: &NodeDescriptor| dial(peer, route).await;
+    first_to_answer(peers, &candidates, route, &by_route).await
+}
+
+/// The first of `candidates` that `dial` reaches, with its id.
+async fn first_to_answer(
+    peers: &mut PhonePeers,
+    candidates: &[NodeDescriptor],
+    route: Route,
+    dial: &impl AsyncFn(&NodeDescriptor) -> Result<Client, String>,
+) -> Result<(Client, EndpointId), String> {
     let mut last = match route {
         Route::Direct => "no seed to dial".to_string(),
         Route::Tor(_) => "no seed with an onion address".to_string(),
     };
-    for peer in &candidates {
+    for peer in candidates {
         let id = peer.endpoint_addr.id;
-        match dial(peer, route).await {
+        match dial(peer).await {
             Ok(client) => return Ok((client, id)),
             Err(reason) => {
                 peers.failed(id, super::now_secs());
@@ -434,6 +450,107 @@ pub async fn submit(client: &mut Client, tx: &Transaction) -> Result<[u8; 32], S
     client.submit_tx(tx).await
 }
 
+/// Times [`deliver`] uploads a payment at most, each to another peer if there
+/// is one.
+const UPLOADS: usize = 3;
+/// Between one upload and the next: a phone that changes from Wi-Fi to mobile
+/// data needs a moment.
+const UPLOAD_PAUSE: Duration = Duration::from_secs(3);
+/// No upload starts after this long: someone is looking at the screen.
+const KEEP_UPLOADING: Duration = Duration::from_secs(4 * 60);
+
+/// Why [`deliver`] gave up on a payment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Undelivered {
+    /// No peer was reached, so not a byte of it left the phone: its notes may
+    /// be freed.
+    NotSent(String),
+    /// It may be out there: a connection was lost on the way, or a peer
+    /// refused it, which proves nothing, since a hostile one can pass the
+    /// payment on and refuse it all the same (bug bounty ZB-HXWB19,
+    /// 26/12/2026). Its notes stay reserved until it is mined or expires.
+    Unconfirmed(String),
+}
+
+/// Hand a payment to the network without stopping at the first peer that
+/// loses the connection or refuses it: the same transaction goes to another
+/// one, up to [`UPLOADS`] times. Sending it again is harmless, since it has
+/// one id and its notes are spent once. On 29/12/2026 a phone with a poor
+/// connection lost the third transaction of a payment on the way, and its
+/// notes stayed reserved for an hour.
+pub async fn deliver(
+    peers: &mut PhonePeers,
+    seeds: &[NodeDescriptor],
+    route: Route,
+    tx: &Transaction,
+) -> Result<[u8; 32], Undelivered> {
+    let by_route = async |peer: &NodeDescriptor| dial(peer, route).await;
+    deliver_by(peers, seeds, route, tx, &by_route).await
+}
+
+async fn deliver_by(
+    peers: &mut PhonePeers,
+    seeds: &[NodeDescriptor],
+    route: Route,
+    tx: &Transaction,
+    dial: &impl AsyncFn(&NodeDescriptor) -> Result<Client, String>,
+) -> Result<[u8; 32], Undelivered> {
+    let start = Instant::now();
+    let (mut lost, mut refused) = (Vec::new(), Vec::new());
+    let mut unconfirmed = None;
+    let mut unreached = String::new();
+    for upload in 0..UPLOADS {
+        let mut candidates = peers.candidates(seeds, route, super::now_secs());
+        if upload > 0 {
+            candidates.retain(|peer| !refused.contains(&peer.endpoint_addr.id));
+            if candidates.is_empty() || start.elapsed() >= KEEP_UPLOADING {
+                break;
+            }
+            // From here on the seeds first, and whoever lost it last.
+            candidates.sort_by_key(|peer| {
+                let id = peer.endpoint_addr.id;
+                let seed = seeds.iter().any(|seed| seed.endpoint_addr.id == id);
+                (lost.contains(&id), !seed)
+            });
+            tokio::time::sleep(UPLOAD_PAUSE).await;
+        }
+        let (mut client, id) = match first_to_answer(peers, &candidates, route, dial).await {
+            Ok(connected) => connected,
+            Err(reason) => {
+                unreached = reason;
+                continue;
+            }
+        };
+        let answer = submit(&mut client, tx).await;
+        client.close().await;
+        let taken = match &answer {
+            Ok(_) => true,
+            // An earlier upload did arrive.
+            Err(reason) => unconfirmed.is_some() && reason.contains("already in mempool"),
+        };
+        if taken {
+            peers.mark_answered(id);
+            // Good for this one, so whoever refused it goes after the seeds.
+            for id in refused {
+                peers.mark_failed(id);
+            }
+            return Ok(tx.txid());
+        }
+        let reason = answer.expect_err("not taken");
+        if rejected(&reason) {
+            refused.push(id);
+        } else {
+            peers.mark_failed(id);
+            lost.push(id);
+        }
+        unconfirmed = Some(reason);
+    }
+    Err(match unconfirmed {
+        Some(reason) => Undelivered::Unconfirmed(reason),
+        None => Undelivered::NotSent(unreached),
+    })
+}
+
 /// The full address a short one names, if the directory knows it. The
 /// answer is checked against the short address: the directory cannot lie.
 pub async fn resolve(
@@ -477,8 +594,11 @@ mod tests {
     use crate::network::stream_transport::{dial_addr, TcpDialer};
     use crate::quantic::{
         stark::protocol::{light::LightWallet, wallet::Account},
-        stark_net::{serve, ServerIdentity},
+        stark_api::{NodeState, DB_MARKER},
+        stark_net::{localhost, serve, serve_losing_uploads, Server, ServerIdentity},
+        stark_node::mine_once,
     };
+    use iroh::endpoint::presets;
     const ONION: &str = "u2soz3q63237afuccfxf3jzytpljpbxpvyzt3jumrr45ukzowdakayqd.onion:9444";
 
     /// A testnet descriptor with an IP, an onion and a clear-net stream address.
@@ -673,6 +793,148 @@ mod tests {
             .iter()
             .all(|a| matches!(a, TransportAddr::Custom(_)))));
         assert!(builtin_seeds(Profile::REGTEST).unwrap().is_empty());
+    }
+
+    fn regtest_node() -> (NodeState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Arc::new(crate::storage::RocksDbStorage::new(dir.path()).unwrap());
+        storage
+            .put_raw(DB_MARKER, Profile::REGTEST.chain_id.as_bytes().to_vec())
+            .unwrap();
+        (NodeState::new(storage).unwrap(), dir)
+    }
+
+    /// Dials the peers of a test by their local address, which a learned peer
+    /// does not keep, and counts the uploads each one was to get.
+    async fn dial_local(
+        peer: &NodeDescriptor,
+        servers: &[&Server],
+        dialed: &std::sync::Mutex<Vec<EndpointId>>,
+    ) -> Result<Client, String> {
+        let id = peer.endpoint_addr.id;
+        let server = servers
+            .iter()
+            .find(|server| server.endpoint.id() == id)
+            .ok_or("nobody there")?;
+        dialed.lock().unwrap().push(id);
+        Client::connect(&localhost(server), presets::Minimal).await
+    }
+
+    /// 29/12/2026: the third transaction of a payment was lost on the way, and
+    /// the phone left its notes reserved for an hour. Now it goes again, to
+    /// another peer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_payment_lost_on_the_way_goes_again_to_another_peer() {
+        let (state, _dir) = regtest_node();
+        let alice = Arc::new(Account::from_seed(&[81; 32], 3, 0).unwrap());
+        let bob = Account::from_seed(&[82; 32], 3, 0).unwrap();
+        for _ in 0..3 {
+            mine_once(&state, alice.address()).await.unwrap();
+        }
+        let node = |seed: u8, state: &NodeState| {
+            serve(
+                state.clone(),
+                ServerIdentity::from_seed(&[seed; 32]).unwrap(),
+                presets::Minimal,
+            )
+        };
+        let good = node(101, &state).await.unwrap();
+        // A node with no blocks yet: it does not know the payment's anchor.
+        let (empty, _empty_dir) = regtest_node();
+        let behind = node(102, &empty).await.unwrap();
+        let mut light = LightWallet::new(3, 1).unwrap();
+        let mut client = Client::connect(&localhost(&good), presets::Minimal)
+            .await
+            .unwrap();
+        light
+            .add_page(&alice, &page(&mut client, light.next()).await.unwrap())
+            .unwrap();
+        client.close().await;
+        let plan = light.plan(&alice, bob.address(), 3_000_000, b"twice").unwrap();
+        let prover = alice.clone();
+        let tx = tokio::task::spawn_blocking(move || plan.prove(&prover).unwrap())
+            .await
+            .unwrap();
+        let size = tx.encode().unwrap().len();
+
+        // The losing peers: one reads half of the payment, the other all of it
+        // and passes it on to the good node, but its answer never arrives.
+        let losing = |seed: u8, keep: usize, pass_on: Option<NodeState>| {
+            serve_losing_uploads(
+                state.clone(),
+                ServerIdentity::from_seed(&[seed; 32]).unwrap(),
+                presets::Minimal,
+                keep,
+                move |body| {
+                    if let Some(state) = &pass_on {
+                        state.admit(Transaction::decode(&body).unwrap()).unwrap();
+                    }
+                },
+            )
+        };
+        let half = losing(103, size / 2, None).await;
+        let silent = losing(104, size, Some(state.clone())).await;
+        let servers = [&good, &behind, &half, &silent];
+        let regtest = |server: &Server| localhost(server);
+        let fresh = |server: &Server| {
+            let mut book = PhonePeers::new(Profile::REGTEST);
+            book.learn(vec![localhost(server)], &[]);
+            book.mark_answered(server.endpoint.id());
+            assert_eq!(book.fresh(super::super::now_secs()), 1);
+            book
+        };
+        let inside = || state.mempool.lock().unwrap().contains(&tx.txid());
+        let now = super::super::now_secs;
+
+        // Only the peer that loses it: three uploads, and it may be out there.
+        let dialed = std::sync::Mutex::new(Vec::new());
+        let dial = async |peer: &NodeDescriptor| dial_local(peer, &servers, &dialed).await;
+        let mut none = PhonePeers::new(Profile::REGTEST);
+        let given_up = deliver_by(&mut none, &[regtest(&half)], Route::Direct, &tx, &dial).await;
+        assert!(matches!(given_up, Err(Undelivered::Unconfirmed(_))), "{given_up:?}");
+        assert_eq!(dialed.lock().unwrap().len(), UPLOADS);
+        assert!(!inside());
+
+        // A node that refuses it, and nobody else: asked once, not three times.
+        dialed.lock().unwrap().clear();
+        let refused = deliver_by(&mut none, &[regtest(&behind)], Route::Direct, &tx, &dial).await;
+        let Err(Undelivered::Unconfirmed(reason)) = refused else {
+            panic!("{refused:?}");
+        };
+        assert!(rejected(&reason), "{reason}");
+        assert_eq!(*dialed.lock().unwrap(), [behind.endpoint.id()]);
+
+        // Nobody answers: not a byte left, so its notes may be freed.
+        let nobody = deliver_by(&mut none, &[descriptor(9)], Route::Direct, &tx, &dial).await;
+        assert!(matches!(nobody, Err(Undelivered::NotSent(_))), "{nobody:?}");
+
+        // A learned peer that answered lately goes first. It loses the
+        // payment, or refuses it: the seed gets it next, and from then on that
+        // peer is no longer tried before the seeds.
+        for wrong in [&half, &behind] {
+            dialed.lock().unwrap().clear();
+            let mut book = fresh(wrong);
+            let sent = deliver_by(&mut book, &[regtest(&good)], Route::Direct, &tx, &dial).await;
+            assert_eq!(sent, Ok(tx.txid()));
+            assert_eq!(
+                *dialed.lock().unwrap(),
+                [wrong.endpoint.id(), good.endpoint.id()]
+            );
+            assert_eq!(book.fresh(now()), 0);
+            assert!(inside());
+            *state.mempool.lock().unwrap() = Default::default();
+        }
+
+        // It did arrive and the answer was lost: the seed knows it already,
+        // which is good news, not a refusal.
+        let mut book = fresh(&silent);
+        let sent = deliver_by(&mut book, &[regtest(&good)], Route::Direct, &tx, &dial).await;
+        assert_eq!(sent, Ok(tx.txid()));
+        assert!(inside());
+        assert_eq!(state.mempool.lock().unwrap().len(), 1);
+        for server in servers {
+            server.close().await;
+        }
     }
 
     /// The phone's whole path over the stream transport (Tor mode without
