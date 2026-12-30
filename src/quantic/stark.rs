@@ -1,8 +1,9 @@
 //! STARK pool wired into the node's block validator, PoW, fork choice and DB.
 //! Its chains have their own ids (see [`Profile`]). Public v1 chains cannot
 //! accept this format.
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
@@ -260,7 +261,7 @@ impl LedgerState for Branch<'_> {
         let canonical = self
             .storage
             .spent_nullifier_height(&digest_hex(nullifier))
-            .map_err(|_| protocol::Error::Ledger("nullifier index unavailable"))?;
+            .map_err(|_| protocol::Error::Ledger(INDEX_UNAVAILABLE))?;
         Ok(canonical.is_some_and(|height| height <= self.fork_height))
     }
     fn matured_count(&self, height: u32) -> usize {
@@ -493,6 +494,79 @@ pub fn validate_header(profile: Profile, block: &Block) -> Result<(), String> {
     Ok(())
 }
 
+/// The database did not answer: the one error of [`rules::apply`] that says
+/// nothing about the block.
+const INDEX_UNAVAILABLE: &str = "nullifier index unavailable";
+
+/// What [`validate`] answers to a block it refused lately.
+pub const REFUSED_LATELY: &str = "STARK block body refused lately";
+/// How long a refused body is remembered, and how many at most. Each one cost
+/// its sender a proof of work, and in this time the checkpoints pass its height.
+const REFUSED_FOR: Duration = Duration::from_secs(600);
+const MAX_REFUSED: usize = 64;
+
+/// The blocks whose proof of work was good and whose body the rules refused,
+/// by [`body_id`], with the time.
+///
+/// Bug bounty 26/12/2026 (021): a refused block is not stored, so before, each
+/// time a peer sent it again the node verified its proofs again (up to 16, some
+/// 2 s) with the state lock taken, and one block with a valid proof of work
+/// could hold back the imports, the templates and the checkpoints of a node.
+static REFUSED: Mutex<VecDeque<([u8; 32], Instant)>> = Mutex::new(VecDeque::new());
+
+/// Everything the verdict of the rules on `block` depends on: its chain, its
+/// parent, the state it commits to and every byte of its transactions, not
+/// only the header's hash. So a refused block never stands for another one.
+fn body_id(profile: Profile, block: &Block) -> [u8; 32] {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    let mut part = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    part(profile.chain_id.as_bytes());
+    part(block.header.hash.as_bytes());
+    part(block.header.prev_hash.as_bytes());
+    part(block.header.state_root.as_bytes());
+    part(&block.header.block_height.to_le_bytes());
+    part(&(block.private_nullifiers.len() as u64).to_le_bytes());
+    for nullifier in &block.private_nullifiers {
+        part(nullifier.as_bytes());
+    }
+    for tx in &block.quantic_transactions {
+        part(tx);
+    }
+    hasher.finalize().into()
+}
+
+/// Whether the rules refused this very block in the last [`REFUSED_FOR`].
+/// Free while no block was refused; otherwise it hashes the body, so it is
+/// worth asking before the state lock is taken.
+pub fn refused_lately(profile: Profile, block: &Block) -> bool {
+    refused_at(profile, block, Instant::now())
+}
+
+fn refused_at(profile: Profile, block: &Block, now: Instant) -> bool {
+    let recent = |at: &Instant| now.saturating_duration_since(*at) < REFUSED_FOR;
+    if !REFUSED.lock().is_ok_and(|refused| refused.iter().any(|(_, at)| recent(at))) {
+        return false;
+    }
+    let id = body_id(profile, block);
+    REFUSED
+        .lock()
+        .is_ok_and(|refused| refused.iter().any(|(known, at)| *known == id && recent(at)))
+}
+
+fn remember_refused(profile: Profile, block: &Block) {
+    let id = body_id(profile, block);
+    if let Ok(mut refused) = REFUSED.lock() {
+        while refused.len() >= MAX_REFUSED {
+            refused.pop_front();
+        }
+        refused.push_back((id, Instant::now()));
+    }
+}
+
 pub fn validate(
     storage: &RocksDbStorage,
     profile: Profile,
@@ -534,10 +608,19 @@ pub fn validate(
     if nullifiers(&txs) != block.private_nullifiers {
         return Err("STARK nullifier commitment".into());
     }
+    if refused_lately(profile, block) {
+        return Err(REFUSED_LATELY.into());
+    }
     let mut state = branch(storage, profile, parent)?;
-    rules::apply(&mut state, &txs[0], &txs[1..]).map_err(err)?;
+    if let Err(error) = rules::apply(&mut state, &txs[0], &txs[1..]) {
+        if !matches!(error, protocol::Error::Ledger(INDEX_UNAVAILABLE)) {
+            remember_refused(profile, block);
+        }
+        return Err(err(error));
+    }
     let record = state.into_record();
     if state_root(&record.state)? != block.header.state_root {
+        remember_refused(profile, block);
         return Err("STARK state commitment".into());
     }
     Ok(Validated { record })
@@ -1004,6 +1087,62 @@ mod tests {
         assert_eq!(restored, Restored { kept: 0, dropped: 2 });
         assert!(pool.is_empty());
         assert!(db.raw_with_prefix(MEMPOOL_KEY, None, 10).unwrap().is_empty());
+    }
+
+    /// Bug bounty 021 (26/12/2026): a block with a good proof of work and an
+    /// invalid state is verified once, not every time it is sent. The honest
+    /// block with the very same transactions is another block.
+    #[test]
+    fn a_refused_body_is_verified_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = RocksDbStorage::new(dir.path()).unwrap();
+        let alice = Account::from_seed(&[21; 32], 3, 0).unwrap();
+        let genesis = mine(&db, P, &P.genesis_parent(), &alice.address(), vec![], 1_700_000_000).unwrap();
+        apply_block(&db, CHAIN, &genesis).unwrap();
+        let ledger = full_ledger(&db, P, &genesis).unwrap();
+        let cb = decode(&genesis).unwrap().remove(0);
+        let (note, _) = alice.receive(cb.statement.commitments[0], &cb.envelopes[0]).unwrap();
+        let payment = transfer(
+            &alice,
+            ledger.tree.root(),
+            vec![Input {
+                key: alice.spend.clone(),
+                note,
+                path: ledger.tree.path(0).unwrap(),
+            }],
+            vec![
+                Payment::new(alice.address(), ATOMS),
+                Payment::new(alice.address(), PREMINE - ATOMS - 200),
+            ],
+            200,
+            zoka_pq_pool::ledger::proof_version_for(3, ledger.height + 1),
+        )
+        .unwrap();
+        let good = mine(&db, P, &genesis, &alice.address(), vec![payment], 1_700_000_120).unwrap();
+        let mut bad = good.clone();
+        let last = if bad.header.state_root.ends_with('0') { '1' } else { '0' };
+        bad.header.state_root.pop();
+        bad.header.state_root.push(last);
+        let target = super::super::compact_target_for_child(&db, CHAIN, &genesis).unwrap();
+        super::super::solve_pow(CHAIN, &mut bad, target).unwrap();
+
+        assert!(!refused_lately(P, &bad));
+        let start = Instant::now();
+        let first = apply_block(&db, CHAIN, &bad).unwrap_err().to_string();
+        let verified = start.elapsed();
+        assert!(first.contains("STARK state commitment"), "{first}");
+        assert!(refused_lately(P, &bad));
+        let start = Instant::now();
+        let again = apply_block(&db, CHAIN, &bad).unwrap_err().to_string();
+        eprintln!("021: the refused block took {verified:?}, and sent again {:?}", start.elapsed());
+        assert!(again.contains(REFUSED_LATELY), "{again}");
+
+        // Neither the same transactions in the honest block nor any other
+        // block is taken for it, and it is forgotten after a while.
+        assert!(!refused_lately(P, &good));
+        apply_block(&db, CHAIN, &good).unwrap();
+        assert!(!refused_lately(Profile::TESTNET, &bad));
+        assert!(!refused_at(P, &bad, Instant::now() + REFUSED_FOR));
     }
 
     #[test]

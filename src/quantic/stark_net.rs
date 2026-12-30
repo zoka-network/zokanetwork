@@ -821,6 +821,11 @@ async fn serve_requests(
                 let response = tokio::task::spawn_blocking(move || {
                     let (_permit, body) = (permit, body);
                     let block: Block = serde_json::from_slice(&body.bytes).map_err(err)?;
+                    // A block whose body was refused is turned away before the
+                    // gate (bug bounty 021, 26/12/2026).
+                    if stark::refused_lately(shared.profile, &block) {
+                        return Err(stark::REFUSED_LATELY.into());
+                    }
                     let (reply, orphaned) = {
                         let _gate = shared.gate.lock().map_err(|_| "STARK state lock poisoned")?;
                         let (_, orphaned) = import_block_locked(&shared, &block)?;
