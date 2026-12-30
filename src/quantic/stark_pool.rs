@@ -11,13 +11,14 @@
 //! - **The credit.** When a pool block is canonical, its reward less the
 //!   pool's fee is credited to the miners of the window it was found with, in
 //!   proportion to their work, and what its coinbase paid them is debited.
-//! - **The plan of a template.** The largest credits over the minimum payout
-//!   first, up to `--pool-max-outputs` outputs (the fee is one of them). A
-//!   coinbase pays its whole reward, so what the credits do not cover goes to
-//!   the window as an advance: a negative credit, paid back by the next blocks.
-//!   Only a miner with a share in the window gets an advance; the first
-//!   template of a new pool, before any share, is the one exception (see
-//!   [`plan`]).
+//! - **The plan of a template.** What each miner is owed once this block is
+//!   credited (its credit plus its part of this block), the largest first, up
+//!   to `--pool-max-outputs` outputs (the fee is one of them). A coinbase pays
+//!   its whole reward, so when more miners are owed than the block has
+//!   outputs, the rest goes in equal parts to those it pays, as an advance: a
+//!   negative credit, worked off in the next blocks. Only a miner with a share
+//!   in the window gets an advance; the first template of a new pool, before
+//!   any share, is the one exception (see [`plan`]).
 //! - **Orphans and reorganizations.** At every new tip the pool reviews its
 //!   recent blocks: one that left the canonical chain undoes its credit and
 //!   its debit, and does them again if it comes back.
@@ -65,8 +66,10 @@ pub const DEFAULT_MAX_OUTPUTS: usize = 16;
 /// The window by default: twice the network's difficulty, about two blocks
 /// of work.
 pub const DEFAULT_WINDOW: u64 = 2;
-/// The minimum payout by default: 1 coin.
-pub const DEFAULT_MIN_PAYOUT: u64 = ATOMS;
+/// The minimum payout by default: 0.1 coins. It only holds back who left (see
+/// [`plan`]), so it is low: with 1 coin and more miners than outputs, whoever
+/// left with less was never paid.
+pub const DEFAULT_MIN_PAYOUT: u64 = ATOMS / 10;
 /// The largest fee a node takes: 10 % (in hundredths of a percent). A typo
 /// such as `--pool-fee 100` is refused instead of taking every block.
 pub const MAX_FEE_BASIS_POINTS: u32 = 1_000;
@@ -142,7 +145,9 @@ pub struct PoolConfig {
     pub fee_basis_points: u32,
     /// Where the fee goes: a full or short address of the chain.
     pub fee_to: Option<String>,
-    /// The smallest credit a block pays, in atoms.
+    /// What a miner with no share left in the window must be owed, in atoms,
+    /// to be paid ahead of those still working. A smaller balance waits until a
+    /// block has an output and reward to spare.
     pub min_payout: u64,
     /// Outputs of a pool block, the fee's included.
     pub max_outputs: usize,
@@ -273,17 +278,36 @@ pub(crate) struct PlanInput<'a> {
     pub connected: &'a [String],
 }
 
-/// The plan of a template (see the module's notes):
+/// The plan of a template (see the module's notes). What a miner is owed is
+/// its credit plus its part of this block, the same [`split`] that
+/// [`Book::record`] credits when the block is found.
 ///
-/// 1. the fee, if there is room for its output;
-/// 2. the largest credits over the minimum payout, each up to what it is
-///    owed, until the outputs or the reward run out;
-/// 3. what is left, as an advance over the window, by weight: to the miners
-///    already paid that are in it, and the heaviest others while there are
-///    outputs. With nobody in the window, to the miners paid, by what they get.
-/// 4. With nobody in the window and no credit to pay (a new pool), the
+/// 1. The fee, if there is room for its output.
+/// 2. The miners that left the window and are owed the minimum payout or
+///    more, the largest first, each in full: no later block credits them.
+/// 3. The working miners (those in the window), the largest first while there
+///    are outputs, each what it is owed. If the reward does not cover them
+///    all, each the same fraction of it.
+/// 4. The miners that left with less than the minimum payout, if there are
+///    outputs and reward to spare.
+/// 5. What is left when more miners are owed than there are outputs: an
+///    advance, in equal parts to the working miners just paid.
+/// 6. With nobody in the window and no credit to pay (a new pool), the
 ///    connected miners in equal parts, as a `bootstrap` plan: a template is
 ///    needed before the first share can exist.
+///
+/// The credits add up to zero, so what the miners are owed adds up to the
+/// reward or more: while there is an output for each, nobody is advanced
+/// anything, and one block settles whatever the account had.
+///
+/// Bug bounty 26/12/2026 (154): before, the credits over the minimum payout
+/// were paid first and the rest went to the heaviest miners of the window by
+/// weight, whatever they already owed. With more miners than outputs, the big
+/// ones got in every block the part of the small ones that did not fit, until
+/// each of these was owed a whole minimum payout, and could leave with it: with
+/// half of the work next to 100 small miners, 1.75 times its due after 17
+/// blocks. Now what a miner already owes counts, and an advance is a fraction
+/// of one block, shared by everyone the block pays.
 ///
 /// Bug bounty 26/12/2026 (#22): before, the connected miners took the advance
 /// whenever the window was empty, and the pool's template lived its 30 s, so
@@ -300,43 +324,60 @@ pub(crate) fn plan(input: &PlanInput) -> Result<Plan, String> {
     };
     let slots = outputs - usize::from(fee > 0);
     let mut left = input.reward - fee;
-    let mut payments: Vec<(String, u64)> = Vec::new();
-    let mut bootstrap = false;
-    let mut creditors: Vec<(&String, u64)> = input
+    let window: Vec<(String, u128)> = ranked(input.window)
+        .into_iter()
+        .map(|(key, weight)| (key.clone(), weight))
+        .collect();
+    let working: BTreeSet<&str> = window.iter().map(|(key, _)| key.as_str()).collect();
+
+    // Who is owed something, the largest first (then by key, so that every
+    // node reaches the same plan).
+    let parts = split(left, &window);
+    let mut account: BTreeMap<&str, i128> = input
         .credits
         .iter()
-        .filter_map(|(key, credit)| {
-            u64::try_from(*credit)
-                .ok()
-                .filter(|credit| *credit >= input.min_payout.max(1))
-                .map(|credit| (key, credit))
-        })
+        .map(|(key, credit)| (key.as_str(), i128::from(*credit)))
         .collect();
-    creditors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-    for (key, credit) in creditors.into_iter().take(slots) {
-        if left == 0 {
-            break;
-        }
-        let amount = credit.min(left);
-        payments.push((key.clone(), amount));
-        left -= amount;
+    for (key, part) in &parts {
+        *account.entry(key.as_str()).or_default() += i128::from(*part);
     }
+    let mut owed: Vec<(&str, u64)> = account
+        .into_iter()
+        .filter_map(|(key, amount)| Some((key, u64::try_from(amount).ok().filter(|amount| *amount > 0)?)))
+        .collect();
+    owed.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let (mut active, gone): (Vec<_>, Vec<_>) = owed.into_iter().partition(|(key, _)| working.contains(key));
+    let (gone, small): (Vec<_>, Vec<_>) =
+        gone.into_iter().partition(|(_, amount)| *amount >= input.min_payout);
+
+    let mut payments: Vec<(String, u64)> = Vec::new();
+    pay_gone(&mut payments, &mut left, &gone, slots, !window.is_empty());
+
+    active.truncate(if left > 0 { slots - payments.len() } else { 0 });
+    let total: u128 = active.iter().map(|(_, amount)| u128::from(*amount)).sum();
+    if total > u128::from(left) {
+        let weights: Vec<(String, u128)> = active
+            .iter()
+            .map(|(key, amount)| (key.to_string(), u128::from(*amount)))
+            .collect();
+        payments.extend(split(left, &weights));
+        left = 0;
+    } else {
+        payments.extend(active.iter().map(|(key, amount)| (key.to_string(), *amount)));
+        left -= total as u64;
+    }
+
+    pay_gone(&mut payments, &mut left, &small, slots, !window.is_empty() && active.is_empty());
+
+    let mut bootstrap = false;
     if left > 0 {
-        let free = slots - payments.len();
-        let paid = |key: &str, payments: &[(String, u64)]| payments.iter().any(|(k, _)| k == key);
-        let mut takers: Vec<(String, u128)> = Vec::new();
-        let mut added = 0;
-        for (key, weight) in ranked(input.window) {
-            if paid(key.as_str(), &payments) {
-                takers.push((key.clone(), weight));
-            } else if added < free {
-                takers.push((key.clone(), weight));
-                added += 1;
-            }
+        let mut takers: Vec<(String, u128)> = active.iter().map(|(key, _)| (key.to_string(), 1)).collect();
+        if takers.is_empty() {
+            // Everyone working owes more than its part of this block.
+            takers = window.iter().take(slots - payments.len()).cloned().collect();
         }
         if takers.is_empty() {
-            // Every output already pays a credit and none of them is in the
-            // window (or the window is empty): in proportion to what they get.
+            // Nobody in the window: in proportion to what those paid get.
             takers = payments
                 .iter()
                 .map(|(key, amount)| (key.clone(), u128::from(*amount)))
@@ -349,7 +390,7 @@ pub(crate) fn plan(input: &PlanInput) -> Result<Plan, String> {
             connected.dedup();
             takers = connected
                 .into_iter()
-                .take(free)
+                .take(slots)
                 .map(|key| (key.clone(), 1))
                 .collect();
             bootstrap = !takers.is_empty();
@@ -371,6 +412,24 @@ pub(crate) fn plan(input: &PlanInput) -> Result<Plan, String> {
         payments,
         bootstrap,
     })
+}
+
+/// Pays miners that left the window, each up to what it is owed, while there
+/// are outputs and reward. `keep_one`: a working miner still needs an output,
+/// so the last one goes to a miner that left only if it takes all that is
+/// left; an advance to it would never be worked off.
+fn pay_gone(payments: &mut Vec<(String, u64)>, left: &mut u64, gone: &[(&str, u64)], slots: usize, keep_one: bool) {
+    for (key, amount) in gone {
+        if *left == 0 || payments.len() == slots {
+            break;
+        }
+        if keep_one && payments.len() + 1 == slots && *amount < *left {
+            continue;
+        }
+        let amount = (*amount).min(*left);
+        payments.push((key.to_string(), amount));
+        *left -= amount;
+    }
 }
 
 /// The window's miners, heaviest first (then by key, so that every node
@@ -1958,52 +2017,102 @@ mod tests {
         assert!(config(0, None, 0).check().is_err());
     }
 
-    /// The largest credits first, each up to what it is owed, the fee one
-    /// of the outputs; with more creditors than outputs, the rest wait.
-    #[test]
-    fn a_plan_pays_the_largest_credits_first_up_to_its_outputs() {
-        let miners = keys(20);
-        let credits: BTreeMap<String, i64> = miners
-            .iter()
-            .enumerate()
-            .map(|(i, key)| (key.clone(), (i as i64 + 1) * ATOMS as i64))
-            .collect();
-        // Only m19 is in the window: it takes what the credits leave.
-        let window: BTreeMap<String, u128> = [("m19".to_string(), 1u128)].into_iter().collect();
-        let mut plan_input = input(400 * ATOMS, &credits, &window, &[]);
-        plan_input.fee_basis_points = 100;
-        plan_input.fee_enabled = true;
-        let plan = plan_with(&plan_input);
-        assert_eq!(plan.fee, 4 * ATOMS);
-        // 15 miners and the fee: m19 (20 coins) down to m05 (6 coins).
-        assert_eq!(plan.payments.len(), 15);
-        assert_eq!(plan.payments[0], ("m19".to_string(), 20 * ATOMS + (396 - 195) * ATOMS));
-        assert_eq!(plan.payments[14], ("m05".to_string(), 6 * ATOMS));
-        assert!(plan.payments.iter().all(|(key, _)| key.as_str() >= "m05"));
+    fn signed_coins(list: &[(&str, i64)]) -> BTreeMap<String, i64> {
+        list.iter().map(|(key, coins)| (key.to_string(), coins * ATOMS as i64)).collect()
+    }
 
-        // A reward smaller than the credits: the largest first, the last
-        // partly, nobody over what is owed.
-        let plan = plan_fn(12 * ATOMS, &credits, &window);
+    fn weights(list: &[(&str, u128)]) -> BTreeMap<String, u128> {
+        list.iter().map(|(key, weight)| (key.to_string(), *weight)).collect()
+    }
+
+    fn paid(plan: &Plan) -> Vec<(&str, u64)> {
+        plan.payments.iter().map(|(key, amount)| (key.as_str(), *amount)).collect()
+    }
+
+    /// What `plan` leaves in the account once its block is found with
+    /// `window`: the credits of [`Book::settle`].
+    fn after(plan: &Plan, credits: &BTreeMap<String, i64>, window: &BTreeMap<String, u128>) -> BTreeMap<String, i64> {
+        let mut credits = credits.clone();
+        let window: Vec<(String, u128)> = ranked(window).into_iter().map(|(k, w)| (k.clone(), w)).collect();
+        for (key, amount) in split(plan.distributed(), &window) {
+            add_signed(&mut credits, &key, signed(amount));
+        }
+        for (key, amount) in &plan.payments {
+            add_signed(&mut credits, key, -signed(*amount));
+        }
+        credits
+    }
+
+    /// With more miners owed than outputs, those owed the most, the fee one
+    /// of the outputs, and what is left in equal parts between them; whoever
+    /// did not fit goes before them in the next block.
+    #[test]
+    fn a_plan_pays_who_is_owed_the_most_up_to_its_outputs() {
+        let none = BTreeMap::new();
+        // m00 to m10 with weights 1 to 11 (66 in all): 6 coins each unit.
+        let window: BTreeMap<String, u128> = keys(11).into_iter().enumerate().map(|(i, k)| (k, i as u128 + 1)).collect();
+        let mut first = input(400 * ATOMS, &none, &window, &[]);
+        first.fee_basis_points = 100;
+        first.fee_enabled = true;
+        first.outputs = 7;
+        let plan = plan_with(&first);
+        assert_eq!(plan.fee, 4 * ATOMS);
+        // Owed 66 to 36; the 90 coins of m00 to m04 are 15 more for each.
+        let coins = |amount: u64| amount * ATOMS;
         assert_eq!(
-            plan.payments,
-            vec![("m19".to_string(), 12 * ATOMS)],
+            paid(&plan),
+            vec![("m10", coins(81)), ("m09", coins(75)), ("m08", coins(69)), ("m07", coins(63)), ("m06", coins(57)), ("m05", coins(51))],
         );
-        let plan = plan_fn(30 * ATOMS, &credits, &window);
+        let credits = after(&plan, &none, &window);
         assert_eq!(
-            plan.payments,
-            vec![("m19".to_string(), 20 * ATOMS), ("m18".to_string(), 10 * ATOMS)],
+            credits,
+            signed_coins(&[
+                ("m00", 6), ("m01", 12), ("m02", 18), ("m03", 24), ("m04", 30),
+                ("m05", -15), ("m06", -15), ("m07", -15), ("m08", -15), ("m09", -15), ("m10", -15),
+            ]),
         );
+        let mut second = input(400 * ATOMS, &credits, &window, &[]);
+        second.fee_basis_points = 100;
+        second.fee_enabled = true;
+        second.outputs = 7;
+        // Owed now: m04 60, m10 51, m03 48, m09 45, m08 39, m02 36; the other
+        // 117 coins are 19.5 more for each.
+        let half = ATOMS / 2;
+        assert_eq!(
+            paid(&plan_with(&second)),
+            vec![
+                ("m04", coins(79) + half), ("m10", coins(70) + half), ("m03", coins(67) + half),
+                ("m09", coins(64) + half), ("m08", coins(58) + half), ("m02", coins(55) + half),
+            ],
+        );
+        // With an output for each, everyone is paid what it is owed and the
+        // account is settled.
+        second.outputs = 12;
+        assert!(after(&plan_with(&second), &credits, &window).is_empty());
         // Without a fee address there is no fee output.
-        let mut no_address = input(12 * ATOMS, &credits, &window, &[]);
+        let mut no_address = input(12 * ATOMS, &none, &window, &[]);
         no_address.fee_basis_points = 100;
         assert_eq!(plan_with(&no_address).fee, 0);
         // A block with one output (before the coinbase upgrade) pays no fee.
-        let mut single = input(12 * ATOMS, &credits, &window, &[]);
+        let mut single = input(12 * ATOMS, &none, &window, &[]);
         single.fee_basis_points = 100;
         single.fee_enabled = true;
         single.outputs = 1;
         let plan = plan_with(&single);
-        assert_eq!((plan.fee, plan.payments.len()), (0, 1));
+        assert_eq!((plan.fee, paid(&plan)), (0, vec![("m10", 12 * ATOMS)]));
+    }
+
+    /// Somebody left with an advance: what the others are owed is more than
+    /// the reward, and each gets the same fraction of it.
+    #[test]
+    fn a_reward_that_does_not_cover_what_is_owed_is_shared_in_proportion() {
+        let credits = signed_coins(&[("gone", -9), ("a", 6), ("b", 3)]);
+        let window = weights(&[("a", 1), ("b", 1)]);
+        let plan = plan_fn(12 * ATOMS, &credits, &window);
+        // Owed 12 and 9 of 21: 4/7 and 3/7 of the reward.
+        assert_eq!(paid(&plan), vec![("a", 6_857_143), ("b", 5_142_857)]);
+        let left = after(&plan, &credits, &window);
+        assert_eq!((left["a"], left["b"], left["gone"]), (5_142_857, 3_857_143, -9_000_000));
     }
 
     fn plan_with(input: &PlanInput) -> Plan {
@@ -2018,51 +2127,124 @@ mod tests {
         plan_with(&input(reward, credits, window, &[]))
     }
 
-    /// A credit under the minimum payout waits for a later block.
+    /// A miner that left is paid first and in full. Owed less than the
+    /// minimum, it waits for a block with room, and it never takes the output
+    /// that a working miner needs.
     #[test]
-    fn a_credit_under_the_minimum_waits() {
-        let credits: BTreeMap<String, i64> = [("big".to_string(), 5 * ATOMS as i64), ("small".to_string(), (ATOMS / 2) as i64)]
-            .into_iter()
-            .collect();
-        let window: BTreeMap<String, u128> = [("big".to_string(), 1u128)].into_iter().collect();
-        let plan = plan_fn(12 * ATOMS, &credits, &window);
-        // big: 5 owed, the other 7 as an advance (big is the window).
-        assert_eq!(plan.payments, vec![("big".to_string(), 12 * ATOMS)]);
-        let mut lower = input(12 * ATOMS, &credits, &window, &[]);
-        lower.min_payout = ATOMS / 2;
-        let plan = plan_with(&lower);
-        assert_eq!(plan.payments, vec![("big".to_string(), 11 * ATOMS + ATOMS / 2), ("small".to_string(), ATOMS / 2)]);
+    fn who_left_is_paid_first_unless_it_is_too_little() {
+        let mut credits = signed_coins(&[("left", 5)]);
+        credits.insert("dust".into(), 50_000);
+        credits.insert("big".into(), -5_050_000);
+        let window = weights(&[("big", 1)]);
+        let with = |credits: &BTreeMap<String, i64>, outputs: usize, min_payout: u64| {
+            let mut input = input(12 * ATOMS, credits, &window, &[]);
+            (input.outputs, input.min_payout) = (outputs, min_payout);
+            plan_with(&input)
+        };
+        let plan = with(&credits, 3, ATOMS / 10);
+        assert_eq!(paid(&plan), vec![("left", 5 * ATOMS), ("big", 6_950_000), ("dust", 50_000)]);
+        assert!(after(&plan, &credits, &window).is_empty());
+        // No room for the small one: it waits, and big is advanced its part.
+        let plan = with(&credits, 2, ATOMS / 10);
+        assert_eq!(paid(&plan), vec![("left", 5 * ATOMS), ("big", 7 * ATOMS)]);
+        assert_eq!(after(&plan, &credits, &window)["dust"], 50_000);
+        // Under a lower minimum it goes before big, which keeps its output.
+        assert_eq!(paid(&with(&credits, 3, 50_000)), vec![("left", 5 * ATOMS), ("dust", 50_000), ("big", 6_950_000)]);
+        assert_eq!(paid(&with(&credits, 2, 50_000)), vec![("left", 5 * ATOMS), ("big", 7 * ATOMS)]);
+        // One output: only for who left if it takes the whole reward.
+        assert_eq!(paid(&with(&credits, 1, ATOMS)), vec![("big", 12 * ATOMS)]);
+        let more = signed_coins(&[("left", 20), ("big", -20)]);
+        assert_eq!(paid(&with(&more, 1, ATOMS)), vec![("left", 12 * ATOMS)]);
+        // The only working miner owes more than its part: it still takes what
+        // the small ones that left do not.
+        let mut debtor: BTreeMap<String, i64> = keys(30).into_iter().map(|key| (key, 500_000)).collect();
+        debtor.insert("big".into(), -15_000_000);
+        let plan = with(&debtor, 16, ATOMS);
+        assert_eq!(plan.payments.len(), 16);
+        assert_eq!(plan.payments[15], ("big".to_string(), 4_500_000));
     }
 
     /// Without credits, the reward goes to the window by weight; with nobody
-    /// in the window, to the connected miners; with nobody at all, an error.
+    /// in the window, to who has a credit, and without one to the connected
+    /// miners; with nobody at all, an error.
     #[test]
-    fn what_the_credits_do_not_cover_is_advanced_over_the_window() {
+    fn a_plan_without_credits_pays_the_window_and_without_a_window_who_is_there() {
         let none = BTreeMap::new();
-        let window: BTreeMap<String, u128> = [("a".to_string(), 3u128), ("b".to_string(), 1u128)].into_iter().collect();
+        let window = weights(&[("a", 3), ("b", 1)]);
         let plan = plan_fn(12 * ATOMS, &none, &window);
-        assert_eq!(plan.payments, vec![("a".to_string(), 9 * ATOMS), ("b".to_string(), 3 * ATOMS)]);
-        // A creditor in the window gets its credit and its part of the rest.
-        let credits: BTreeMap<String, i64> = [("b".to_string(), 4 * ATOMS as i64)].into_iter().collect();
+        assert_eq!(paid(&plan), vec![("a", 9 * ATOMS), ("b", 3 * ATOMS)]);
+        // What the account had is settled with the block's own work.
+        let credits = signed_coins(&[("a", -4), ("b", 4)]);
         let plan = plan_fn(12 * ATOMS, &credits, &window);
-        assert_eq!(plan.payments, vec![("b".to_string(), 6 * ATOMS), ("a".to_string(), 6 * ATOMS)]);
-        // The window has more miners than outputs: the heaviest.
-        let wide: BTreeMap<String, u128> = keys(30).into_iter().enumerate().map(|(i, k)| (k, i as u128 + 1)).collect();
-        let mut narrow = input(12 * ATOMS, &none, &wide, &[]);
-        narrow.outputs = 4;
-        let plan = plan_with(&narrow);
-        let paid: Vec<&str> = plan.payments.iter().map(|(k, _)| k.as_str()).collect();
-        assert_eq!(paid, vec!["m29", "m28", "m27", "m26"]);
-        // Nobody in the window yet: the connected miners, equally.
-        let connected = vec!["y".to_string(), "x".to_string(), "x".to_string()];
+        assert_eq!(paid(&plan), vec![("b", 7 * ATOMS), ("a", 5 * ATOMS)]);
+        assert!(after(&plan, &credits, &window).is_empty());
         let empty: BTreeMap<String, u128> = BTreeMap::new();
+        // Nobody in the window: the credits, and the rest in proportion.
+        assert_eq!(paid(&plan_fn(12 * ATOMS, &signed_coins(&[("a", -3), ("b", 2), ("c", 1)]), &empty)), vec![("b", 8 * ATOMS), ("c", 4 * ATOMS)]);
+        // Nobody with a credit either: the connected miners, equally.
+        let connected = vec!["y".to_string(), "x".to_string(), "x".to_string()];
         let plan = plan_with(&input(12 * ATOMS, &none, &empty, &connected));
-        assert_eq!(plan.payments, vec![("x".to_string(), 6 * ATOMS), ("y".to_string(), 6 * ATOMS)]);
+        assert_eq!(paid(&plan), vec![("x", 6 * ATOMS), ("y", 6 * ATOMS)]);
+        assert!(plan.bootstrap);
         assert!(super::plan(&input(12 * ATOMS, &none, &empty, &[])).is_err());
         // Rounding goes to the heaviest, and nothing is lost.
         let thirds: BTreeMap<String, u128> = keys(3).into_iter().map(|k| (k, 1u128)).collect();
         let plan = plan_fn(10, &none, &thirds);
         assert_eq!(plan.payments.iter().map(|(_, a)| *a).collect::<Vec<_>>(), vec![4, 3, 3]);
+    }
+
+    /// Bug bounty 154 (26/12/2026): a miner with half of the work next to 100
+    /// small ones. Before, it was paid 1.75 times its due in its first 17
+    /// blocks (77 coins too many) and could leave with it. Now an advance is
+    /// a fraction of a block, and the small ones are never owed much.
+    #[test]
+    fn a_big_miner_is_not_paid_the_part_of_the_small_ones() {
+        let reward = 12 * ATOMS;
+        let mut window: BTreeMap<String, u128> = (0..100).map(|i| (format!("s{i:02}"), 1u128)).collect();
+        window.insert("big".into(), 100);
+        let mut credits = BTreeMap::new();
+        let mut big = 0i64;
+        for block in 1..=200i64 {
+            let plan = plan_with(&PlanInput {
+                min_payout: DEFAULT_MIN_PAYOUT,
+                ..input(reward, &credits, &window, &[])
+            });
+            assert_eq!(plan.payments.len(), 16, "no output is wasted");
+            big += plan.payments.iter().find(|(key, _)| key == "big").map_or(0, |(_, amount)| signed(*amount));
+            credits = after(&plan, &credits, &window);
+            assert_eq!(credits.values().sum::<i64>(), 0);
+            let ahead = big - block * signed(reward) / 2;
+            assert!(ahead.unsigned_abs() < ATOMS, "block {block}: big is {ahead} atoms ahead");
+            assert!(credits.values().all(|credit| credit.unsigned_abs() < ATOMS), "block {block}: {credits:?}");
+        }
+        // The big one leaves and so do half of the others: whoever is owed
+        // the minimum is paid at once, and who stays carries on.
+        window.retain(|key, _| key.as_str() >= "s50");
+        for _ in 0..20 {
+            let plan = plan_with(&PlanInput {
+                min_payout: DEFAULT_MIN_PAYOUT,
+                ..input(reward, &credits, &window, &[])
+            });
+            credits = after(&plan, &credits, &window);
+        }
+        for (key, credit) in &credits {
+            assert!(window.contains_key(key) || *credit < signed(DEFAULT_MIN_PAYOUT), "{key} left and is owed {credit}");
+        }
+    }
+
+    /// With an output for each miner one block settles the account, whatever
+    /// it had (here, what the plan before 154 left).
+    #[test]
+    fn a_block_with_an_output_for_each_settles_the_account() {
+        let window: BTreeMap<String, u128> = keys(16).into_iter().enumerate().map(|(i, k)| (k, 1 + (i as u128 * 7) % 5)).collect();
+        let credits: BTreeMap<String, i64> = keys(16)
+            .into_iter()
+            .enumerate()
+            .map(|(i, k)| (k, (i as i64 - 7) * 10_000 - if i == 0 { 80_000 } else { 0 }))
+            .collect();
+        assert_eq!(credits.values().sum::<i64>(), 0);
+        let plan = plan_fn(12 * ATOMS, &credits, &window);
+        assert!(after(&plan, &credits, &window).is_empty());
     }
 
     #[test]

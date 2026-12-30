@@ -39,13 +39,21 @@ The pool uses **PPLNS with a credit account**:
 3. **The credit.** When a pool block is on the canonical chain, its reward
    (subsidy plus transaction fees, less the pool's fee) is credited to the
    miners of the window it was found with, in proportion to their work.
-4. **The payment.** Each block template pays first the miners with the largest
-   credit above `--pool-min-payout`, up to `--pool-max-outputs` outputs (the
-   fee is one of them).
-   - A coinbase must pay its whole reward. When the credits do not cover it,
-     as in the pool's first blocks, the rest goes to the window by weight and
-     stays in the account as an **advance** (a negative credit), which the
-     next blocks pay back.
+4. **The payment.** Each block template pays what every miner will be owed
+   once that block is credited (its credit plus its part of the block), the
+   largest first, up to `--pool-max-outputs` outputs (the fee is one of them).
+   - **While there is an output for each miner,** every block pays each one
+     exactly what it is owed. There is no minimum for a miner that is mining.
+   - **A miner that stopped** and is owed `--pool-min-payout` or more goes
+     first, in full, because no later block credits it. A smaller balance
+     waits until a block has an output and reward to spare.
+   - **With more miners than outputs,** the ones owed the most are paid, and
+     the others are ahead of them in the next blocks. A coinbase must pay its
+     whole reward, so what is left goes in equal parts to the miners that
+     block pays. It stays in the account as an **advance** (a negative
+     credit), which they work off in the next blocks.
+   - **If the reward does not cover them all** (someone left with an advance),
+     each gets the same fraction of what it is owed.
 5. **The debit.** When the block with those payments is canonical, what it
    paid is debited. If it is orphaned, nothing is: the pool reviews its recent
    blocks at every new tip, and a block that leaves the chain undoes its
@@ -55,7 +63,14 @@ The pool uses **PPLNS with a credit account**:
 
 A block credits exactly what it pays, so the credits of all miners add up to
 zero: what some are owed, others were advanced. Nobody is left out by the
-output limit: whoever does not fit in a block comes first in the next one.
+output limit: whoever does not fit in a block keeps adding up, and comes ahead
+of the others in one of the next.
+
+> Before node `5.6.3` the advance went to the heaviest miners of the window by
+> weight, whatever they already owed. With more miners than outputs, a big one
+> was paid the part of the small ones that did not fit, and could leave with
+> it. **Update the pool's node before it has more miners than outputs.** The
+> account carries over as it is: the next blocks settle what it had.
 
 ## 2. What you need
 
@@ -88,7 +103,7 @@ zoka quantic-pq-node serve --db /var/lib/zoka/mainnet --identity /var/lib/zoka/i
 | `--pool` | off | Pool mode. Needs `--stratum`; not with `--share-to` or `--mine-to`. `--pool yes`/`no` also work. |
 | `--pool-fee PERCENT` | `0` | The pool's fee, with up to two decimals, at most 10. Above 0 it needs `--pool-fee-to`. |
 | `--pool-fee-to ADDRESS` | none | Who the fee pays: a full or short address of the chain. |
-| `--pool-min-payout COINS` | `1` | The smallest credit a block pays, with up to six decimals (at most 1000). |
+| `--pool-min-payout COINS` | `0.1` | What a miner that stopped must be owed to be paid ahead of the others, with up to six decimals (at most 1000). It does not hold back a miner that is mining. It was `1` before node `5.6.3`. |
 | `--pool-max-outputs N` | `16` | Outputs of a pool block, the fee's included: 1 to 64 (at least 2 with a fee). Each output is about 2.6 KB that every light wallet proves when it scans. |
 | `--pool-window N` | `2` | The window, in network difficulties: 1 to 16. |
 | `--pool-stratum HOST:PORT` | the `--stratum` bind | What `/pool/stats` tells miners to point XMRig at. |

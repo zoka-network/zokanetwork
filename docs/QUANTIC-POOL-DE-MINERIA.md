@@ -53,18 +53,20 @@ operar un pool. Lo decide el usuario.
 3. **El bloque encontrado.** Cuando un bloque del pool queda canónico, su
    recompensa (subsidio más comisiones, menos la comisión del pool) se anota
    a los que están en la ventana, en proporción a lo que aportaron.
-4. **El pago.** Cada plantilla les paga primero a los que tienen más anotado
-   sin cobrar, hasta K salidas y con un pago mínimo.
+4. **El pago.** Cada plantilla le paga a cada uno lo que se le va a deber
+   cuando ese bloque quede anotado (lo que tenía más su parte del bloque), de
+   mayor a menor, hasta K salidas. Es así desde la `5.6.3`; ver «29/12/2026:
+   el reparto cuenta lo que cada uno ya debe», al final.
    - El coinbase tiene que repartir entera la recompensa del bloque que se
-     arma. Si lo anotado no alcanza, como pasa en los primeros bloques, el
-     resto se reparte por la ventana y queda en la cuenta como adelanto.
+     arma. Si hay más mineros que salidas, lo que sobra va en partes iguales a
+     los que cobran en ese bloque y queda en la cuenta como adelanto.
 5. **El descuento.** Cuando el bloque con esos pagos queda canónico, se
    descuenta lo pagado. Si queda huérfano, no se descuenta nada.
 6. **La maduración.** Los pagos maduran a los 60 bloques, como cualquier
    coinbase.
 
-Así el tope de salidas no deja a nadie afuera: el que no entra en un bloque,
-entra primero en el siguiente.
+Así el tope de salidas no deja a nadie afuera: el que no entra en un bloque
+sigue sumando y pasa adelante en alguno de los siguientes.
 
 ### Pocas salidas y un pago mínimo
 
@@ -73,8 +75,8 @@ entra primero en el siguiente.
   - En el ensayo de la fase 3, un bloque vacío con 63 salidas pesó 174 KB:
     unos 125 MB por día de cadena, solo de coinbase.
 - **Propuesta:** hasta **16 salidas por bloque** (15 mineros más la comisión)
-  y un **pago mínimo de 1 ZOKA**. Con 12 ZOKA por bloque, nadie espera mucho
-  y la cadena no crece de más.
+  y un **pago mínimo de 1 ZOKA** (0,1 desde la `5.6.3`, y solo para quien se
+  fue). Con 12 ZOKA por bloque, nadie espera mucho y la cadena no crece de más.
 
 ### La dificultad de cada minero
 
@@ -263,10 +265,10 @@ opere un pool, en inglés: [POOL-OPERATOR.md](POOL-OPERATOR.md).
     pública;
   - `src/quantic/stark_node.rs`: las opciones de `serve`.
 - **Opciones:** `--pool` (sola, o `yes`/`no`), `--pool-fee` (0 por defecto,
-  como mucho 10, con dos decimales), `--pool-fee-to`, `--pool-min-payout` (1),
-  `--pool-max-outputs` (16, de 1 a 64, al menos 2 con comisión),
-  `--pool-window` (2, de 1 a 16) y `--pool-stratum HOST:PORT`, lo que
-  `/pool/stats` muestra en `stratum` (sin ella, el `--stratum`). Necesita
+  como mucho 10, con dos decimales), `--pool-fee-to`, `--pool-min-payout`
+  (0,1; era 1 hasta la `5.6.2`), `--pool-max-outputs` (16, de 1 a 64, al menos 2
+  con comisión), `--pool-window` (2, de 1 a 16) y `--pool-stratum HOST:PORT`, lo
+  que `/pool/stats` muestra en `stratum` (sin ella, el `--stratum`). Necesita
   `--stratum`; no va con `--share-to` ni con `--mine-to`.
 - **Decisiones tomadas al implementar:**
   - **Dónde se guarda.** En la base del nodo, con claves propias
@@ -756,3 +758,51 @@ aportaron en la última ventana. Nadie coordina ni tiene custodia.
   rehacerse?
 - En la opción C, ¿cuál es la ventana de aciertos, y cómo se paga un bloque que
   cae cuando cambia la ventana?
+
+## 29/12/2026: el reparto cuenta lo que cada uno ya debe
+
+**El hallazgo (bug bounty, 154).** Hasta la `5.6.2`, la plantilla pagaba
+primero lo anotado por encima del pago mínimo y repartía el resto por peso
+entre los más pesados de la ventana, sin mirar cuánto debían ya. Con 15 mineros
+o menos no pasa nada. Con más mineros que salidas, los grandes cobraban en cada
+bloque la parte de los chicos que no entraban, hasta que a cada chico se le
+debía 1 moneda entera. El que se iba en ese momento se llevaba la diferencia.
+
+**La regla nueva** (`plan`, en `stark_pool.rs`):
+
+1. La comisión, si hay salida para ella.
+2. A cada minero se le debe lo que tenía anotado más su parte de este bloque.
+3. Primero cobran los que se fueron y tienen el pago mínimo o más, enteros:
+   ningún bloque posterior les va a anotar nada.
+4. Después, los que están minando, de mayor a menor, lo que se les debe. Si la
+   recompensa no alcanza para todos, cada uno cobra la misma fracción.
+5. Los que se fueron con menos del mínimo cobran si sobran salida y recompensa.
+6. Lo que queda cuando hay más mineros que salidas es un adelanto, en partes
+   iguales, para los que cobran en ese bloque.
+
+Los créditos suman cero, así que lo que se debe suma siempre la recompensa o
+más: con una salida para cada uno no hay adelantos y un solo bloque deja todas
+las cuentas en cero.
+
+**El pago mínimo baja de 1 a 0,1** y solo frena a quien se fue. Con 1, el que
+se iba de un pool lleno debiéndosele menos no cobraba nunca.
+
+**Medido** con un modelo del reparto (12 monedas por bloque, 15 salidas):
+
+| Caso | `5.6.2` | `5.6.3` |
+| --- | --- | --- |
+| Uno con la mitad del trabajo junto a 100 chicos, que se va al bloque 17 | cobra 77 monedas de más (1,75 veces lo suyo) | 0,3 de más |
+| Uno con el 30 % junto a 400 chicos, 120 bloques | 360 de más | 0,6 de más |
+| El mismo, cambiando de dirección cada vez que debe | 360 de más | 30 de más; 113 en 1.500 bloques |
+| Unos 150 mineros a la vez, que entran y salen (1.200 bloques): lo que se les queda debiendo a los 879 que se fueron | 324 | 9 |
+
+Cambiar de dirección para dejar la deuda atrás sigue siendo posible: un
+coinbase no puede pagar menos que la recompensa, y alguien tiene que cobrar por
+adelantado cuando no entran todos. Pero la ganancia se achica sola (en 1.500
+bloques cobra un 2 % más que lo suyo), porque cada deuda abandonada reduce los
+adelantos que siguen. Subir `--pool-max-outputs` la achica también, al costo de
+2,6 KB por salida.
+
+La cuenta guardada no cambia de formato: el pool se actualiza sin tocar nada y
+los bloques siguientes saldan lo que había.
+

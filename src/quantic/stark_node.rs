@@ -2748,7 +2748,7 @@ keeps its chain.\n\
         [--share-to ADDRESS:WEIGHT ...]   (with --stratum: every block found through it pays\n\
         these addresses, full or short, split by weight, whatever the login; up to 64,\n\
         repeated or comma-separated. Before the coinbase upgrade, the first one takes it all.)\n\
-        [--pool [--pool-fee 0] [--pool-fee-to ADDRESS] [--pool-min-payout 1] [--pool-max-outputs 16]\n\
+        [--pool [--pool-fee 0] [--pool-fee-to ADDRESS] [--pool-min-payout 0.1] [--pool-max-outputs 16]\n\
         [--pool-window 2] [--pool-stratum HOST:PORT]]   (with --stratum: a pool without custody.\n\
         Each miner logs in with its address, full or short, and a worker name as password or\n\
         rig id; every block pays the miners in its own coinbase, by their shares (PPLNS with a\n\
@@ -3032,7 +3032,7 @@ mod tests {
             defaults,
             PoolConfig { stratum: "0.0.0.0:3333".into(), ..PoolConfig::default() }
         );
-        assert_eq!((defaults.max_outputs, defaults.window, defaults.min_payout, defaults.fee_basis_points), (16, 2, 1_000_000, 0));
+        assert_eq!((defaults.max_outputs, defaults.window, defaults.min_payout, defaults.fee_basis_points), (16, 2, 100_000, 0));
         // Alone at the end, or before another option, or with yes.
         assert!(pool(&["--stratum", "s:1", "--pool"]).unwrap().is_some());
         assert!(pool(&["--pool=yes"]).unwrap().is_some());
