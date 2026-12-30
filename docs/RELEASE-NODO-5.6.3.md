@@ -83,7 +83,8 @@ Llevan `SHA256SUMS.txt.sig` (Ed25519 + ML-DSA-65, clave `61c2afa5…63ed5c99`) y
   el 29/12. El pool conservó su cuenta (2.061 bloques) y su página explica la
   regla nueva.
 - **La PC**, con ZSilent `5.6.3` desde el 29/12.
-- **Teléfono:** ZKAPriv `4.2.8` lleva el motor de la `5.6.2`. Vale igual: lo
-  que cambió la `5.6.3` (el pool y la recepción de bloques de un nodo) no
-  corre en el teléfono.
+- **Teléfono:** lo que cambió la `5.6.3` (el pool y la recepción de bloques de
+  un nodo) no corre en el teléfono. ZKAPriv `4.2.8` sale con el motor de la
+  [`5.6.4`](RELEASE-NODO-5.6.4.md), que nació de la prueba de esa versión en
+  un teléfono de verdad.
 - GitLab no se pudo actualizar: la cuenta sigue bloqueada.
