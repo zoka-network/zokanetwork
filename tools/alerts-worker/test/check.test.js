@@ -29,6 +29,12 @@ test("a chain without new blocks is found", () => {
   assert.deepEqual(found.map((p) => p.key), ["stalled"]);
 });
 
+test("the rewards service says itself when its payments stand still", () => {
+  const rewards = (delayed) => ({ state: "open", height: 5_100, opens_at: 5_000, closes_at: 20_000, delayed });
+  assert.deepEqual(problems(rewards(false), 0, NOW), []);
+  assert.deepEqual(problems(rewards(true), 0, NOW).map((p) => p.key), ["rewards"]);
+});
+
 test("one check without answer says nothing; two in a row is a problem", () => {
   assert.equal(problems(null, 1, NOW), null);
   assert.deepEqual(problems(null, 2, NOW).map((p) => p.key), ["unreachable"]);

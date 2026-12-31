@@ -26,6 +26,12 @@ export function problems(status, failures, nowMs, limits = LIMITS) {
       ? [{ key: "unreachable", text: `El API no responde desde hace ${failures} revisiones (unos ${failures * 10} minutos).` }]
       : null;
   }
+  // El servicio de los premios, y no una cadena: él mismo dice si se atrasa.
+  if ("delayed" in status) {
+    return status.delayed
+      ? [{ key: "rewards", text: "Los premios no salen desde hace más de 45 minutos. El motivo está en `journalctl -u zoka-rewards`, en el VPS 1." }]
+      : [];
+  }
   const found = [];
   const height = Number(status.height ?? 0);
   const signed = Number(status.checkpoint?.height ?? 0);

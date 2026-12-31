@@ -6,7 +6,9 @@ escribe a la casilla del proyecto cuando:
 - **la autoridad no firma:** el último checkpoint quedó más de 15 bloques
   atrás de la cadena (Bitnex frena los retiros mientras tanto);
 - **la cadena se frenó:** más de 40 minutos sin bloque nuevo;
-- **el API no responde:** dos revisiones seguidas.
+- **el API no responde:** dos revisiones seguidas;
+- **los premios no salen:** el servicio de los premios (`rewards/` de zokaweb)
+  lleva más de 45 minutos sin poder pagar.
 
 Manda un correo cuando aparece el problema, lo repite cada 6 horas mientras
 sigue y manda otro cuando se resuelve. Corre en Cloudflare, no en un VPS, así
@@ -30,4 +32,6 @@ npm test
 4. Probar el aviso con `npx wrangler dev --test-scheduled` y
    `curl "http://localhost:8787/__scheduled?cron=*/10+*+*+*+*"`.
 
-Para la mainnet se suma su API en `NETWORKS`.
+Para la mainnet se suma su API en `NETWORKS`. Con el servicio de los premios
+instalado, también la suya:
+`{"name":"Premios de la Season 1","api":"https://api.zoka.network/rewards"}`.
