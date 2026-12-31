@@ -5,10 +5,11 @@ will use the same software, so a bug found now protects real funds later.
 
 ## Reporting a vulnerability
 
-> **Submissions paused (27 December 2026):** The bug bounty program is
-> temporarily paused while we review existing reports and prepare release
-> `5.6.0`. Please do not send new reports until we announce reopening. Reports
-> already received are still being triaged under the rules below.
+> **Submissions paused since 27 December 2026:** the bug bounty program takes
+> no new reports until we announce that it reopens. The Season 1 reports have
+> been reviewed and its rewards are decided: see the
+> [results](https://github.com/zoka-network/Docs#bug-bounty-season-1--results)
+> and [how winners claim](https://zoka.network/#bounty/claim).
 
 **Do not open a public issue.** Write to **zokanetwork@proton.me** with:
 
@@ -69,9 +70,7 @@ page of the explorer.
 - Issues found on the testnet count when the same code runs on the mainnet.
 - We pay once the fix has shipped, to a mainnet `ZQ…` address that you give
   us, and never before the mainnet is live.
-- For reports received from 27 December 2026 on, a reward above 3,000 ZOKA
-  is paid in three equal parts: the first when it would be paid in full, the
-  other two one and two months later.
+- Every reward is paid whole, in a single payment, whatever its amount.
 - The team and people paid to work on Zoka are not eligible.
 - Breaking the rules for testing below, using an issue against other people's
   funds or publishing it before the fix rules out the reward.
