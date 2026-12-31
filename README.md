@@ -129,7 +129,7 @@ Design notes in Spanish, with the reasoning behind each decision, are in
 Never publish recovery phrases, passwords or server secrets. Verify a release's
 checksums and signature before running it.
 
-Found a vulnerability? Write to **zokanetwork@proton.me** instead of opening a
-public issue. The security policy, with what is in scope and the rules for
-testing, is in [SECURITY.md](SECURITY.md); the scope for reviewing the code is
-in [docs/EXTERNAL-REVIEW.md](docs/EXTERNAL-REVIEW.md).
+Found a vulnerability? Do not open a public issue. When and how to report it,
+what is in scope, the rewards and the rules for testing are in
+[SECURITY.md](SECURITY.md); the scope for reviewing the code is in
+[docs/EXTERNAL-REVIEW.md](docs/EXTERNAL-REVIEW.md).

@@ -5,22 +5,30 @@ will use the same software, so a bug found now protects real funds later.
 
 ## Reporting a vulnerability
 
-> **Submissions paused since 27 December 2026:** the bug bounty program takes
-> no new reports until we announce that it reopens. The Season 1 reports have
-> been reviewed and its rewards are decided: see the
+> **Season 2 of the bug bounty opens on 20 January 2027, 16:00 UTC, and closes
+> on 27 January 2027, 16:00 UTC.** Season 1 is over: see its
 > [results](https://github.com/zoka-network/Docs#bug-bounty-season-1--results)
 > and [how winners claim](https://zoka.network/#bounty/claim).
 
-**Do not open a public issue.** Write to **zokanetwork@proton.me** with:
+**Do not open a public issue.** Season 2 takes reports only between those two
+dates and only through the form at
+[zoka.network/#bounty](https://zoka.network/#bounty), signed in with GitHub.
+Reports by email or any other channel are not reviewed. If you find something
+before the season opens, keep it private and send it on the day.
 
-- what is affected (component, file, version or commit);
-- how to reproduce it, ideally as a test or a short program;
+Every report gives:
+
+- the tag or commit you tested: `v5.6.4` (ZKAPriv: `v4.2.8`) or a newer one;
+- the file and line of the root cause, and the cause in one sentence;
+- a reproduction (a test, a short program or the exact commands), the output
+  it gave you and whether you ran it;
 - what an attacker gains;
 - how you would like to be credited (or that you prefer not to be).
 
-We answer within 3 working days and keep you informed until the fix ships.
-We publish a fix first and the details after, at most 90 days after your
-report unless we agree on another date with you.
+The form encrypts the report in your browser. Your account page shows its
+number, its hash, when it reached the server and its status. We publish a fix
+first and the details after, at most 90 days after your report unless we agree
+on another date with you.
 
 ## Scope
 
@@ -54,26 +62,40 @@ page of the explorer.
 
 | Severity | Reward, up to |
 | --- | --- |
-| Critical | 50,000 ZOKA |
+| Critical | 17,875 ZOKA, the season's cap |
 | High | 15,000 ZOKA |
 | Medium | 3,000 ZOKA |
 | Low | 500 ZOKA |
 
+- Season 2 pays at most 17,875 ZOKA in total. If a reward is larger than what
+  is left of the season's cap, it is paid what is left and the season closes.
 - In the first year after the mainnet launch the program pays at most
   200,000 ZOKA in total, 20 % of the Community wallet's 1,000,000.
-- The amount within each level depends on the impact and on the report: a
-  test or a short program that reproduces the issue earns more than a
-  description.
-- The first report of an issue is the one rewarded. Reports of the same root
-  cause count as one.
-- Reports sent before the program opened count, under these same rules.
+- Only a report whose reproduction runs on the season's tag and shows the
+  problem is rewarded. The impact and the quality of the reproduction set the
+  amount within each level.
+- The first report of an issue is the one rewarded: the first one that reached
+  the server. Reports of the same root cause count as one, and the root causes
+  on the list of known issues at
+  [zoka.network/#bounty](https://zoka.network/#bounty) count as duplicates.
 - Issues found on the testnet count when the same code runs on the mainnet.
-- We pay once the fix has shipped, to a mainnet `ZQ…` address that you give
-  us, and never before the mainnet is live.
+- Give your mainnet `ZQ…` address once, from your account page or with a
+  report, before mainnet block 20,000: a reward without an address by then is
+  forfeited. Payments go out automatically from block 22,000, once the fix has
+  shipped.
 - Every reward is paid whole, in a single payment, whatever its amount.
 - The team and people paid to work on Zoka are not eligible.
 - Breaking the rules for testing below, using an issue against other people's
   funds or publishing it before the fix rules out the reward.
+
+## Accounts
+
+- Your GitHub account must be at least 180 days old. One person, one account:
+  several accounts of the same person void all of their reports.
+- Up to 3 reports a day per account, and 10 open at a time.
+- Three reports closed as invalid (not a bug, out of scope, claims that do not
+  hold) exclude the account for the rest of the season.
+- You may use AI tools. You answer for every claim in your report.
 
 ## Rules for testing
 
