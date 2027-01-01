@@ -54,7 +54,7 @@ checkpoint. La interfaz muestra el criterio real y el número de confirmaciones
 real; las transferencias en cola también esperan. El riesgo de operar antes
 de finalidad para el exchange y las contrapartes está explicado en la guía.
 
-## Revisión y validación de Codex (7/12)
+## Revisión y validación (7/12)
 
 Código del nodo: `df07409` en `firma-cada-bloque`. Cambios encontrados y
 completados: persistencia atómica y durable, prohibición de retroceder la
@@ -93,7 +93,7 @@ La recompilación inicial de C++ se detuvo deliberadamente para usar ese
 caché verificado. La compilación terminó (11 min 29 s); el binario pide
 glibc 2.30 y, en una carpeta temporal del VPS2, aceptó el checkpoint vivo
 18.420 e importó dos bloques iguales a los de Windows
-(`linux-candidate-checks.log`). Al revisar el trabajo de Codex quedaban dos
+(`linux-candidate-checks.log`). En la revisión quedaban dos
 montajes del chroot (`/dev` y las fuentes); se desmontaron, sin procesos
 que los usaran y con la semilla del VPS2 activa.
 

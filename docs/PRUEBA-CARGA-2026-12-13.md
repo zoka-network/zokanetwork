@@ -2,8 +2,7 @@
 
 Pedido del usuario: ver cómo responden los pagos y cómo sale el mempool con
 muchos pagos juntos. Este documento junta lo que se midió, **lo que falló y hay
-que arreglar** (sección 3) y cómo repetir la prueba. Si Claude se corta, sigue
-desde la sección 3.
+que arreglar** (sección 3) y cómo repetir la prueba.
 
 ## 1. Cómo se hizo
 
@@ -235,8 +234,8 @@ Orden: de lo que más pega a lo que menos. Cada punto dice dónde está y qué
 proponer.
 
 **Estado (13/12, 21 h):** 3.1, 3.2 y el mensaje de 3.6 están hechos en la
-rama `prueba-carga-1312`, commit `6b7f56bc` (trabajo de Codex; Claude
-corrigió dos pruebas). Los puntos 1 y 3 de 3.7 están en `9f4f5ff8`. Pruebas:
+rama `prueba-carga-1312`, commit `6b7f56bc` (con dos pruebas
+corregidas). Los puntos 1 y 3 de 3.7 están en `9f4f5ff8`. Pruebas:
 `cargo test --release --features quantic-pq --lib -- quantic::stark_api
 quantic::stark_wallet quantic::stark_node` → 48 OK, 2 ignoradas a propósito
 (**sin `--features quantic-pq` filtra todo y da «0 passed»**). Lo que entró:

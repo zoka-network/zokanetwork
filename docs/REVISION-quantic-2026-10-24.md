@@ -1,7 +1,7 @@
 # Estado del desarrollo de ZOKA QUANTIC — 24/10/2026
 
 Revisión del código local, ramas disponibles, binario instalado y notas de
-Claude. Base del nodo: `860e4d8e`, rama `quantic-direcciones-cortas`. El trabajo
+trabajo. Base del nodo: `860e4d8e`, rama `quantic-direcciones-cortas`. El trabajo
 criptográfico más reciente del prototipo STARK está en `de9ce1dd` (21/10);
 el TLS híbrido de iroh, en `01001969`. Las ramas locales revisadas no contienen
 una implementación posterior del pool STARK de transferencias.

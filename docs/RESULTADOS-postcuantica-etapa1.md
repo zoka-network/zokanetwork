@@ -86,7 +86,7 @@ ELF en el directorio de compilación aislado y terminó con todos los pasos en c
 
 ## Integración al nodo
 
-Rama `postcuantica-integracion-nodo`, 11 y 12 de octubre de 2026 (traspaso a Claude).
+Rama `postcuantica-integracion-nodo`, 11 y 12 de octubre de 2026.
 
 ### Dependencias
 

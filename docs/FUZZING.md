@@ -101,9 +101,9 @@ Corrida del 10/11/2026: unas 25.000 rondas por pasada del pool, una pasada
 veinte veces más larga con otra semilla (unas 500.000 entradas, 20 minutos) y
 2.800 rondas contra el nodo.
 
-### Cierre verificado por Codex
+### Cierre verificado
 
-La batería que dejó Claude terminó el **10/11 a las 21:54:30 (Argentina)**.
+La batería terminó el **10/11 a las 21:54:30 (Argentina)**.
 Se revisaron los resultados finales y ya no quedan procesos de esas pruebas.
 Los registros se copiaron y se compararon por SHA-256 en
 `target/endurecimiento-2026-11-10/` (evidencia local, fuera de git):

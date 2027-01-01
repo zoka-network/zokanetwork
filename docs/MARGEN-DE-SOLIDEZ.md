@@ -99,7 +99,7 @@ reporta Plonky3.
   es la hipótesis del hash.
 - **Sin ese tope, el protocolo da unos 190 bits** (1→2) y 184 (8→8), en el
   régimen de listas, donde manda la combinación de las aperturas.
-- **El «132» que dio Claude el 10/11** es el término de bajo grado del
+- **El «132» que se anotó el 10/11** es el término de bajo grado del
   régimen único, que no es el que manda. La cuenta «66 cuánticos, nivel 1 de
   NIST» no tenía fundamento: ver más abajo.
 

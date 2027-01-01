@@ -245,10 +245,10 @@ En la PC autoridad manda lo de abajo.
 
 ## Protección automática con la cuenta de Windows (11/11/2026)
 
-Decisión del usuario (11/11, a Codex): **«todo lo que sea ZSilent y ZKAPriv
+Decisión del 11/11: **«todo lo que sea ZSilent y ZKAPriv
 debe ser automático, que el usuario haga lo menos posible»**. Entonces la PC
 autoridad no pide contraseña: las claves se protegen con la cuenta de
-Windows. Lo empezó Codex y lo terminó Claude, en la misma rama (nodo en
+Windows (nodo en
 `src/checkpoint_authority/protection.rs`; ZSilent en su rama
 `endurecimiento-sin-consenso`).
 

@@ -140,14 +140,14 @@ Inspeccionado mediante `rustup show`, `rustup target list --installed`, `rustc
 
 | Herramienta | Ubicación o estado |
 |---|---|
-| Cargo | `C:\.cargo\bin\cargo.exe` |
-| Rustup | `C:\.cargo\bin\rustup.exe` |
+| Cargo | `%USERPROFILE%\.cargo\bin\cargo.exe` |
+| Rustup | `%USERPROFILE%\.cargo\bin\rustup.exe` |
 | Rust estable | `1.95.0 (59807616e 2026-04-14)`, host Windows MSVC x64 |
-| cargo-ndk | `C:\.cargo\bin\cargo-ndk.exe` |
-| ADB | `C:\AppData\Local\Android\Sdk\platform-tools\adb.exe` |
-| Android SDK | `C:\AppData\Local\Android\Sdk` |
-| Android NDK | `C:\AppData\Local\Android\Sdk\ndk\27.3.13750724` |
-| LLVM del NDK | `C:\AppData\Local\Android\Sdk\ndk\27.3.13750724\toolchains\llvm\prebuilt\windows-x86_64` |
+| cargo-ndk | `%USERPROFILE%\.cargo\bin\cargo-ndk.exe` |
+| ADB | `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe` |
+| Android SDK | `%LOCALAPPDATA%\Android\Sdk` |
+| Android NDK | `%LOCALAPPDATA%\Android\Sdk\ndk\27.3.13750724` |
+| LLVM del NDK | `%LOCALAPPDATA%\Android\Sdk\ndk\27.3.13750724\toolchains\llvm\prebuilt\windows-x86_64` |
 | Teléfono conectado | Samsung `SM_A135M`, autorizado por ADB |
 | ABI del teléfono | `armeabi-v7a,armeabi`; permite medir ARM de 32 bits |
 
@@ -182,7 +182,7 @@ foreach ($pqTarget in $pqTargets) {
 
 Push-Location crates/zoka-pq
 try {
-    $env:ANDROID_NDK_HOME = 'C:\AppData\Local\Android\Sdk\ndk\27.3.13750724'
+    $env:ANDROID_NDK_HOME = "$env:LOCALAPPDATA\Android\Sdk\ndk\27.3.13750724"
     cargo ndk -t arm64-v8a -P 26 build --release --locked --bin pq-bench
     if ($LASTEXITCODE -ne 0) { throw 'Fallo Android arm64' }
     cargo ndk -t armeabi-v7a -P 26 build --release --locked --bin pq-bench

@@ -14,7 +14,7 @@ convive con ella. El bloque 25.000 pide la 5.3.0 o más nueva, así que la
 
 | Commit en `nodo-5.3.1` | Original | Qué hace |
 | --- | --- | --- |
-| `524e3ed8` | `6b7f56bc` (Codex) | API local con cola para lo pesado y permisos propios para lo liviano; la billetera y el RPC reintentan con los mismos bytes y no liberan notas a ciegas; `POST /transactions` repetido da 200 |
+| `524e3ed8` | `6b7f56bc` | API local con cola para lo pesado y permisos propios para lo liviano; la billetera y el RPC reintentan con los mismos bytes y no liberan notas a ciegas; `POST /transactions` repetido da 200 |
 | `df4d021f` | `9f4f5ff8` | el empuje no sube lo que el par ya tiene; el pedido trae 16 por ciclo |
 | `db0a39dd` | `9c6bbea6` | un pago nuevo despierta las sesiones y sale en menos de un segundo |
 | `e4100932` | `aea6d1a7` | el nodo guarda la página de escaneo de cada bloque bajo su hash |

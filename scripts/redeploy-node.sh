@@ -16,7 +16,7 @@ set -euo pipefail
 
 REPO_DIR="${REPO_DIR:-/root/ZOKA}"        # where the source is (cloned if missing)
 REPO_URL="${REPO_URL:-https://github.com/zoka-network/zokanetwork.git}"
-BRANCH="${BRANCH:-codex/mainnet-hotfix-economics-private-tx}"
+BRANCH="${BRANCH:-main}"
 SERVICE="${SERVICE:-zoka-node.service}"
 BIN_NAME="${BIN_NAME:-zokahd}"
 BIN_DEST="${BIN_DEST:-/usr/local/bin/zokahd}"

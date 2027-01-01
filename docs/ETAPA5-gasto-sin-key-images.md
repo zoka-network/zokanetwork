@@ -1,8 +1,7 @@
 # Etapa 5: gastar sin key images — elección de la construcción
 
-13/10/2026. **Decisión confirmada por el usuario el mismo día; no hay código
-integrado al nodo.** La propuso Claude con las decisiones que delegó el usuario y
-queda sujeta a revisión externa antes del génesis de Quantic. En la hoja de traspaso esta etapa figura
+13/10/2026. **Decisión confirmada el mismo día; no hay código
+integrado al nodo.** Queda sujeta a revisión externa antes del génesis de Quantic. En la hoja de traspaso esta etapa figura
 como la 4 ("Circuito de privacidad y eliminación de key images").
 
 ## El problema

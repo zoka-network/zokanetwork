@@ -1,8 +1,8 @@
 # Etapa 5 (2ª parte): Zoka Quantic dentro del nodo
 
 16/10/2026. Diseño de trabajo para llevar `crates/zoka-quantic` (la biblioteca de
-la [etapa 5](ETAPA5-diseno-quantic.md)) a una red que funcione. Decisiones
-técnicas tomadas por Claude con la autonomía que dio el usuario; revisables.
+la [etapa 5](ETAPA5-diseno-quantic.md)) a una red que funcione. Las
+decisiones técnicas son revisables.
 
 ## Decisión: un perfil del mismo nodo, no un nodo nuevo
 
@@ -151,8 +151,7 @@ Lo que falta para abrir la testnet (pasos del usuario, al final):
 1. Crear la wallet del equipo de la testnet en la PC:
    `zoka quantic-wallet new --network quantic-testnet --name equipo` (anotar la
    frase de 24 palabras fuera de la PC).
-2. Pasarle la dirección a Claude, que arma el génesis, fija las constantes y
-   compila.
+2. Con esa dirección, armar el génesis, fijar las constantes y compilar.
 3. Arrancar el nodo de la PC en `quantic-testnet` minando, y publicarlo como
    semilla en el manifiesto. Escucha en el puerto 28180 (Zenith sigue en 28080,
    así que los dos nodos conviven). Para que la semilla sea alcanzable por Tor,

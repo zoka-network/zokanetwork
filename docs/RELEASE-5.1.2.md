@@ -4,8 +4,7 @@ El 27/11 el usuario vio que la sección Network de ZokaScan seguía diciendo
 «Testnet v3» y pidió una auditoría de ZokaScan, zoka.network, la billetera
 web, ZSilent y ZKAPriv. La cadena sigue siendo la v3 (se actualiza, no se
 reinicia), pero las páginas no mostraban lo que cambió desde el 12/11, y
-quedaban textos de la v2, de la v1 y de Zenith. Plan aprobado:
-`~/.claude/plans/hashed-roaming-gray-of-a736f0d3-cb5b-46ab-8f93-fe5c10780c5d.md`.
+quedaban textos de la v2, de la v1 y de Zenith.
 
 ZSilent 5.1.2 lleva el **mismo nodo 5.1.1**. No es actualización de red.
 

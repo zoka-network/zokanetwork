@@ -79,8 +79,7 @@ suma el campo `kind` (`incoming` o `full`).
 
 ## En las aplicaciones (11/11, sin publicar)
 
-Lo armó Codex y lo verificó Claude, en las ramas `endurecimiento-sin-consenso`
-de cada repo. En todas, **la de entrantes es la opción inicial** y la
+Está en las ramas `endurecimiento-sin-consenso` de cada repo. En todas, **la de entrantes es la opción inicial** y la
 completa se elige a mano, sin migrar nada: las dos salen de la misma frase.
 
 | Dónde | Cómo |

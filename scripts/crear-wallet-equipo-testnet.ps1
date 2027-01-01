@@ -5,7 +5,7 @@
 # dos claves publicas. Las 24 palabras se muestran una sola vez: van al papel.
 # Texto sin tildes a proposito: PowerShell 5.1 lee los .ps1 sin BOM como ANSI.
 param(
-    [string]$Zoka = "C:\ZOKA\target\release\zoka.exe",
+    [string]$Zoka = (Join-Path $PSScriptRoot "..\target\release\zoka.exe"),
     [string]$Network = "quantic-testnet",
     [string]$OutDir = [Environment]::GetFolderPath("Desktop")
 )
@@ -68,4 +68,4 @@ Write-Host "Wallet 'equipo' lista. Direccion publica en: $addressFile"
 Write-Host "Claves publicas de la autoridad en: $authorityFile"
 Write-Host "Las privadas quedaron en $networkDir"
 Write-Host "  Respalda fuera de la PC: checkpoint-authority.key y checkpoint-authority-mldsa.key"
-Write-Host "Listo: avisale a Claude."
+Write-Host "Listo."
