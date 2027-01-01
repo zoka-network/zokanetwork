@@ -146,4 +146,6 @@ what is in scope, the rewards and the rules for testing are in
 
 ## License
 
+Created and maintained by **Natosh Zoka**.
+
 [MIT](LICENSE).
