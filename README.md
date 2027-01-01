@@ -135,3 +135,7 @@ Found a vulnerability? Do not open a public issue. When and how to report it,
 what is in scope, the rewards and the rules for testing are in
 [SECURITY.md](SECURITY.md); the scope for reviewing the code is in
 [docs/EXTERNAL-REVIEW.md](docs/EXTERNAL-REVIEW.md).
+
+## License
+
+[MIT](LICENSE).
