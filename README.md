@@ -29,7 +29,8 @@ It is written in Rust and mined with RandomX through XMRig.
 
 Every release publishes `SHA256SUMS.txt` with its signatures: `SHA256SUMS.txt.sig`
 (Ed25519 and ML-DSA-65 at once) and, since 5.5.1, `SHA256SUMS.txt.slh-dsa.sig`
-(SLH-DSA). Check them with `zoka release verify SHA256SUMS.txt` or with OpenSSL 3.5:
+(SLH-DSA). `zoka release verify SHA256SUMS.txt` checks the first one, and OpenSSL 3.5
+checks them all:
 [docs/release-verification.md](docs/release-verification.md).
 
 ## What the testnet runs
