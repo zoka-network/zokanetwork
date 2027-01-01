@@ -52,7 +52,7 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 
 ```powershell
 # Windows PowerShell: compare with the line of that file in SHA256SUMS.txt
-Get-FileHash .\ZSilent-Core-5.1.0.msi -Algorithm SHA256
+Get-FileHash .\ZSilent-Core-5.6.4.msi -Algorithm SHA256
 ```
 
 Do not run a file whose checksum does not match.
@@ -150,7 +150,7 @@ The release notes name the commit and tag each binary was built from:
 ```sh
 git clone https://github.com/zoka-network/zokanetwork.git
 cd zokanetwork
-git checkout v5.1.0
+git checkout v5.6.4
 cargo build --release --locked --features randomx,quantic-pq --bins
 ```
 

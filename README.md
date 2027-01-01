@@ -6,7 +6,7 @@ Poseidon2, no trusted setup), each note is sealed for its recipient with
 X-Wing (X25519 + ML-KEM-768), and nodes and checkpoints sign with ML-DSA-65.
 It is written in Rust and mined with RandomX through XMRig.
 
-**Network status (27 November 2026)**
+**Network status (1 January 2027)**
 
 - **Zoka Quantic Testnet** (`zoka-quantic-testnet-v3`) is live, with test
   coins of no value. It changes through network upgrades at an announced
@@ -27,9 +27,9 @@ It is written in Rust and mined with RandomX through XMRig.
 | Explorer and public API | [zokascan.cc](https://zokascan.cc) |
 | Guides, roadmap and papers | [zoka.network](https://zoka.network/#docs) |
 
-Every release publishes `SHA256SUMS.txt` and `SHA256SUMS.txt.sig`, a signature
-made with Zoka's release key (Ed25519 and ML-DSA-65 at once). Check it with
-`zoka release verify SHA256SUMS.txt` (5.1.1 and later) or with OpenSSL 3.5:
+Every release publishes `SHA256SUMS.txt` with its signatures: `SHA256SUMS.txt.sig`
+(Ed25519 and ML-DSA-65 at once) and, since 5.5.1, `SHA256SUMS.txt.slh-dsa.sig`
+(SLH-DSA). Check them with `zoka release verify SHA256SUMS.txt` or with OpenSSL 3.5:
 [docs/release-verification.md](docs/release-verification.md).
 
 ## What the testnet runs
@@ -96,7 +96,7 @@ deposits; with only the incoming view key it watches deposits and cannot pay:
 ```sh
 git clone https://github.com/zoka-network/zokanetwork.git
 cd zokanetwork
-git checkout v5.1.5
+git checkout v5.6.4
 cargo build --release --locked --features randomx,quantic-pq --bins
 ```
 
@@ -120,6 +120,7 @@ bundles this node.
 | Mining with many rigs (xmrig-proxy) | [docs/XMRIG-PROXY.md](docs/XMRIG-PROXY.md) |
 | Whitepaper and litepaper | [zoka.network](https://zoka.network/#docs/papers) |
 | Internal security review | [zoka-network/audit](https://github.com/zoka-network/audit) |
+| Bug bounty results | [zoka-network/Docs](https://github.com/zoka-network/Docs#bug-bounty-season-1--results) |
 
 Design notes in Spanish, with the reasoning behind each decision, are in
 [docs/](docs/).
