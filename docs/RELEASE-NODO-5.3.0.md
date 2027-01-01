@@ -103,7 +103,7 @@ Los paquetes llevan esos mismos binarios. Los tres archivos de la release y
 
 Todo antes del bloque 25.000. El 12/12 a las 15:19 UTC la testnet estaba en el
 22.033, con 118 s por bloque en los últimos 1.000: el 25.000 llega cerca del
-16/12 a las 14:00, hora argentina. Si la publicación pasa del 15/12, se rearma
+16/12 a las 17:00 UTC. Si la publicación pasa del 15/12, se rearma
 con una altura más tarde.
 
 El primer coinbase compartido no sale solo en el 25.000: lo mina la PC con

@@ -103,7 +103,7 @@ veinte veces más larga con otra semilla (unas 500.000 entradas, 20 minutos) y
 
 ### Cierre verificado
 
-La batería terminó el **10/11 a las 21:54:30 (Argentina)**.
+La batería terminó el **11/11 a las 00:54:30 UTC**.
 Se revisaron los resultados finales y ya no quedan procesos de esas pruebas.
 Los registros se copiaron y se compararon por SHA-256 en
 `target/endurecimiento-2026-11-10/` (evidencia local, fuera de git):

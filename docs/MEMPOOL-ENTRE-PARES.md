@@ -26,7 +26,7 @@ en el bloque 4012, a las 19:41:37: 11 bloques y 34 minutos. Vencía en el ~4021.
    19:38 y el minero lo incluyó en el 4012.
 
 Ver registros: `journalctl -u zoka-seed | grep a39d882d93` en el VPS 1 (la hora
-del VPS es CET, 4 h más que Argentina).
+del VPS es CET, UTC+1).
 
 ## El arreglo
 

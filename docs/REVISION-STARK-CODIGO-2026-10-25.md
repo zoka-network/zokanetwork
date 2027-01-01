@@ -1,6 +1,6 @@
 # Revisión asistida del pool STARK
 
-Fecha: 25 de octubre de 2026, Argentina. Rama: `quantic-protocolo-postcuantico`.
+Fecha: 25 de octubre de 2026. Rama: `quantic-protocolo-postcuantico`.
 
 Esta es una revisión del código realizada durante su implementación, con ayuda
 de un segundo agente. **No es una auditoría externa ni una demostración formal
