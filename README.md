@@ -27,6 +27,14 @@ It is written in Rust and mined with RandomX through XMRig.
 | Explorer and public API | [zokascan.cc](https://zokascan.cc) |
 | Guides, roadmap and papers | [zoka.network](https://zoka.network/#docs) |
 
+| [ZSilent](https://github.com/zoka-network/zsilent-core), desktop | [ZKAPriv](https://github.com/zoka-network/zkapriv), Android |
+| --- | --- |
+| ![The wallet screen of ZSilent](docs/images/zsilent.png) | ![ZKAPriv: balance, receive and proof](docs/images/zkapriv.png) |
+| **[Web wallet](https://wallet.zoka.network)** | **[ZokaScan](https://zokascan.cc)** |
+| ![The web wallet](docs/images/webwallet.png) | ![The home page of ZokaScan](docs/images/zokascan.png) |
+
+*ZSilent and ZKAPriv are shown with sample data.*
+
 Every release publishes `SHA256SUMS.txt` with its signatures: `SHA256SUMS.txt.sig`
 (Ed25519 and ML-DSA-65 at once) and, since 5.5.1, `SHA256SUMS.txt.slh-dsa.sig`
 (SLH-DSA). `zoka release verify SHA256SUMS.txt` checks the first one, and OpenSSL 3.5
