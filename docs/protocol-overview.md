@@ -1,73 +1,55 @@
-# ZOKA Protocol Overview
+# Zoka Quantic protocol overview
 
-ZOKA is a privacy-oriented blockchain implementation written in Rust. The
-software combines private wallet flows, zero-knowledge proof infrastructure,
-RandomX PoW, encrypted wallet storage, local chain state, and libp2p networking.
+One page with the parts of the protocol and where each one lives in the code.
+The [README](../README.md) describes the same protocol from the side of whoever
+uses it.
 
-## Network
+## Networks
 
-| Network | Chain ID | Purpose |
-|---|---|---|
-| Testnet | `zoka-testnet-v1` | Public testing and operator rehearsal |
+| Network | Chain ID | State |
+| --- | --- | --- |
+| Zoka Quantic Testnet | `zoka-quantic-testnet-v3` | Live. Test coins have no value |
+| Zoka Quantic Mainnet | Set by its manifest | Launches in the first quarter of 2027 |
 
-Wallets and databases are separated by network. Testnet data is stored under
-`.zoka/testnet/`.
+Each network has its own addresses, wallets and databases. Nothing moves from
+one to the other.
 
-## Token Accounting
+## The parts
 
-ZKA uses atom accounting:
+| Part | What it is | Code |
+| --- | --- | --- |
+| Payments | A STARK proof (Plonky3, Poseidon2, no trusted setup) shows that the spender owns the notes, that they exist and that the amounts balance. A nullifier stops double spends | `crates/zoka-pq-pool` |
+| Notes | Each output is sealed for its recipient with X-Wing (X25519 + ML-KEM-768) and carries a memo of up to 512 bytes | `crates/zoka-pq-pool`, `crates/zoka-pq` |
+| Consensus | Block validation, fork choice by accumulated work and the chain database | `src/quantic/stark.rs` |
+| Difficulty | ASERT, around 120 seconds per block | `src/quantic/difficulty.rs` |
+| Proof of work | RandomX `rx/0`, mined with XMRig through the node's Stratum server | `src/quantic/stark_stratum.rs`, `src/quantic/stratum.rs` |
+| Checkpoints | Two of three authority keys sign each block with Ed25519 and ML-DSA-65. Nodes never follow a branch below a checkpoint, and still validate every block | `src/checkpoint_authority/` |
+| Network | QUIC (iroh) with hybrid X25519MLKEM768 TLS and the server's ML-DSA-65 signature. Tor is optional | `src/quantic/stark_net.rs`, `src/quantic/stark_peers.rs` |
+| Wallets | Command line and JSON-RPC in the node; the same engine compiled for Android and for the browser | `src/quantic/stark_wallet.rs`, `crates/zoka-pq-wallet-wasm` |
 
-```text
-1 ZKA = 1,000,000 atoms
-```
+## What is public
 
-The published economics artifacts define max supply, reward schedule, decimal
-precision, fee step, and coinbase maturity.
+Block headers, the amount of each coinbase, the nullifiers, the commitments, the
+fee and the number of notes of each payment are public. Who pays, who receives,
+how much and the memo are not.
 
-## Proof Of Work
+## Proof of work and chain ID
 
-Public network binaries use RandomX through the `randomx` feature:
+The proof-of-work algorithm belongs to the chain ID. It is not a setting of each
+node, so two nodes of one network cannot disagree about it. Binaries for the
+public networks are built with RandomX:
 
 ```sh
-cargo build --release --features randomx --bin zoka --bin zokahd
+cargo build --release --locked --features randomx,quantic-pq --bins
 ```
 
-The development CPU fallback exists for CI and local isolated testing only. It
-is not the public-network PoW backend.
+Without the `randomx` feature there is a SHA3 fallback for tests on one machine.
+No public network accepts its blocks.
 
-## Wallet Privacy
+## Code of the retired chain
 
-The user-facing wallet path is private by default:
-
-- Local wallet files are encrypted.
-- Wallets are separated by network.
-- The CLI does not expose a normal transparent user-transfer workflow.
-- Private transfers use commitments, nullifiers, private notes, and encrypted
-  data needed by the recipient wallet.
-
-Some consensus data is necessarily public, such as block headers, PoW, coinbase
-structure, nullifiers, and commitments.
-
-## Blocks And State
-
-The chain state layer validates blocks, applies private transactions, tracks
-chain metadata, handles fork choice through cumulative work, and supports sync
-from peers.
-
-Important modules:
-
-| Module | Responsibility |
-|---|---|
-| `src/mining/` | PoW engine, difficulty, block validation |
-| `src/state/` | Chain DB, fork choice, sync |
-| `src/network/` | libp2p node, seed connection, peer messages |
-| `src/private_wallet/` | Wallet notes, claims, decryption |
-| `src/zk/` | Circuits, setup IO, prover, verifier |
-| `src/wallet/` | Encrypted wallet file storage |
-
-## Trusted Setup
-
-The Groth16 setup path is explicit. Release operators must treat setup files as
-release-critical material. Development-only seeded setup is guarded by
-`ZOKA_ALLOW_INSECURE_SEEDED_SETUP` and must not be used for production-value
-networks.
+`src/private_wallet/` and `src/zk/` come from Zenith, the first ZOKA chain,
+which used Groth16 proofs with a trusted setup. Zenith is retired: no public
+node runs it, and Zoka Quantic does not use that setup. The code stays for its
+tests and history. `src/mining/` and `src/state/` also started there, and Zoka
+Quantic still uses their RandomX backend, chain database and fork choice.
