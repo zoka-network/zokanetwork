@@ -1,7 +1,7 @@
 # Génesis de la mainnet: el manual
 
 Escrito el 8/12/2026, con la mainnet ya en el código (rama `mainnet-red`).
-Cubre las etapas 4 y 7 de [HOJA-MAINNET.md](HOJA-MAINNET.md) y lo que se
+Cubre las etapas 4 y 7 de HOJA-MAINNET.md y lo que se
 necesita para el ensayo de la etapa 2. Los parámetros congelados están en
 [MAINNET-PROTOCOLO.md](MAINNET-PROTOCOLO.md).
 
@@ -53,7 +53,7 @@ zoka quantic-pq-node authority-keygen --authority <carpeta> --network mainnet --
     medio sin conexión, con la contraseña guardada aparte. `authority-restore`
     no sirve ahí, porque protege la clave con la cuenta de Windows. Para
     restaurar, se vuelven a poner los dos archivos con la misma contraseña
-    ([MANUALES-OPERACION.md](MANUALES-OPERACION.md), caso 2).
+    (MANUALES-OPERACION.md, caso 2).
 - Las tres entradas van a
   `crates/zoka-light/authority/quantic-mainnet.json`, con `"threshold": 2`.
   No se pegan a mano: cada una se guarda en un archivo (`pc.json`,
@@ -201,7 +201,7 @@ escribe el anuncio y se aprueba.
 5. **Commit, sumas y releases.** Se hace un commit con el hash y el
    manifiesto, y se firman las sumas con las tres claves: `zoka release sign`
    (Ed25519 y ML-DSA-65) y `scripts/release-slh-dsa.ps1 -Firmar`
-   (SLH-DSA-SHA2-128s), como dice [GUION-DIA-L.md](GUION-DIA-L.md). Las
+   (SLH-DSA-SHA2-128s), como dice GUION-DIA-L.md. Las
    releases se publican con el OK del usuario.
 
 6. **Semillas y autoridad.**

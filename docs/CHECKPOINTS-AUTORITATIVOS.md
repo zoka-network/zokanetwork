@@ -447,7 +447,7 @@ minarse, de 12 a 70 minutos, unos 41 de promedio.
 
 ## Rotar una clave por altura (rama mainnet-red, 10/12/2026)
 
-La etapa 2 de [HOJA-MAINNET.md](HOJA-MAINNET.md) pide poder cambiar una clave
+La etapa 2 de HOJA-MAINNET.md pide poder cambiar una clave
 de la autoridad sin reiniciar la cadena: por ejemplo, si se pierde o se
 compromete una, o si se muda un servidor.
 

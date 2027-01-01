@@ -1,7 +1,7 @@
 # Nodo 5.3.0: el coinbase de varias salidas llega a la testnet
 
 **Armada en la PC el 12/12/2026, sin publicar.** Es la fase 2 del mapa de la
-mainnet ([HOJA-MAINNET.md](HOJA-MAINNET.md)). El 12/12 el usuario adelantó
+mainnet (HOJA-MAINNET.md). El 12/12 el usuario adelantó
 la altura al bloque 25.000, así que se publica cerca del 14/12, con su OK.
 
 Es una **actualización de red por altura**: la testnet sigue siendo la misma

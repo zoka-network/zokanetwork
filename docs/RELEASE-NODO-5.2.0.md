@@ -42,7 +42,7 @@ existe hasta su génesis:
   de autoridad, vacío hasta la ceremonia de claves.
 
 Manuales: [MAINNET-PROTOCOLO.md](MAINNET-PROTOCOLO.md),
-[MAINNET-GENESIS.md](MAINNET-GENESIS.md) y [HOJA-MAINNET.md](HOJA-MAINNET.md).
+[MAINNET-GENESIS.md](MAINNET-GENESIS.md) y HOJA-MAINNET.md.
 
 ## Compatibilidad
 

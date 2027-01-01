@@ -101,7 +101,7 @@ es idéntico al de `b5414f5f`. El viejo es el 2.0.2 instalado en ZSilent
 
 ## Pendiente
 
-- Publicar el anuncio ([borrador](ANUNCIO-zenith-testnet-BORRADOR.md)) cuando
+- Publicar el anuncio (borrador) cuando
   el usuario lo apruebe y haya clientes nuevos publicados.
 - Releases de nodo, ZSilent y ZKAPriv con estos cambios (no se generaron).
 - La rama de ZSilent se armó sobre `sacar-exchange` (8c09b71). En la copia de

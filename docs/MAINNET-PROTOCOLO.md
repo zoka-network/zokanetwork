@@ -2,7 +2,7 @@
 
 Escrito el 8/12/2026 con el código de la rama `mainnet-red`; direcciones y
 moneda agregadas el 9/12. Es la etapa 0 de
-[HOJA-MAINNET.md](HOJA-MAINNET.md): lo que el génesis de la mainnet deja fijo.
+HOJA-MAINNET.md: lo que el génesis de la mainnet deja fijo.
 
 **Regla:** después del génesis nada de esta tabla cambia reiniciando la red.
 Cada cambio es una actualización por altura, como la prueba v4 de la testnet

@@ -43,7 +43,7 @@ arreglo funciona en el nodo que llama. ZSilent 4.0.7 incorpora este nodo.
   verificada en vivo.
 - [ ] ZokaScan (`explorer-quantic-v2` = `056eea8`, `dist/` armado): el
   clasificador frenó el despliegue; lo corre el usuario.
-- [ ] Anuncio de Discord: [ANUNCIO-4.0.5-BORRADOR.md](ANUNCIO-4.0.5-BORRADOR.md).
+- [ ] Anuncio de Discord: ANUNCIO-4.0.5-BORRADOR.md.
 
 El 3/11 a la noche el clasificador de permisos frenó `gh release create`
 (superficie pública) y la escritura en los VPS: hace falta la confirmación

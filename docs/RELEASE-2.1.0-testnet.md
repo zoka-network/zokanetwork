@@ -42,7 +42,7 @@ cuando la red fija la altura).
   Las reglas de consenso de la v2 están en todas las builds, con o sin ella.
 - **Alturas:** bundles canónicos en la punta + 5.040 bloques (una semana al
   objetivo de 120 s; recalcular con el ritmo medido ese día) y salidas v2 720
-  bloques después. Criterio en [DECISIONES-2026-10-13.md](DECISIONES-2026-10-13.md).
+  bloques después. Criterio en DECISIONES-2026-10-13.md.
 
 ## Pasos
 
@@ -89,7 +89,7 @@ cuando la red fija la altura).
    el `trusted-setup-mainnet-v1` que enlaza la guía de mineros, con los cinco
    archivos de `trusted-setup/` (DIGEST `219fdb5d…0d8e`, verificado el 13/10
    contra los parámetros) y sin marcarlo como el último. Después, **anunciar** con el borrador
-   [ANUNCIO-zenith-testnet-BORRADOR.md](ANUNCIO-zenith-testnet-BORRADOR.md),
+   ANUNCIO-zenith-testnet-BORRADOR.md,
    completando la altura y la fecha. Las dos cosas, solo con aprobación del
    usuario.
 9. **Después de la activación:** envíos reales ZSilent ⇄ ZKAPriv a direcciones

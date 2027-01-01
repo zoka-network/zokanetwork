@@ -116,7 +116,7 @@ Zoka ID:   4EDC-A5B2-3A15-A1ED-F090
 | La billetera web como la página (WalletCore de una build de la mainnet) | `src/core/mainnet-vectors.test.ts` en `zokawallet` |
 | ZSilent Mainnet (onboarding + `quantic-pq-wallet restore`) | `MainnetVectorsE2ETest` en `zsilent-core`, con `ZSILENT_ZOKA_BIN` |
 | La frase por stdin en varias líneas (CLI) | `quantic::stark_cli::tests::the_phrase_on_stdin_may_come_on_several_lines` |
-| Las apps restaurando la misma frase, con el binario publicado | Fase 3 de [HOJA-MAINNET.md](HOJA-MAINNET.md), 17/12: CLI, RPC, web y ZSilent |
+| Las apps restaurando la misma frase, con el binario publicado | Fase 3 de HOJA-MAINNET.md, 17/12: CLI, RPC, web y ZSilent |
 
 ZKAPriv lee la frase con la misma función (`normalize_phrase`) y deriva con el
 mismo `Account::from_seed`. En el ensayo se comprueba en el teléfono.

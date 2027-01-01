@@ -186,4 +186,4 @@ Retirar CLSAG requiere además un circuito nuevo que pruebe propiedad,
 pertenencia, nullifiers y conservación sin revelar las entradas consumidas,
 seguido de revisión externa y ceremonia. Ver la
 [revisión técnica](REVISION-postcuantica-etapa1.md) y la
-[hoja de ruta](HOJA-DE-RUTA-mainnet-postcuantica.md).
+hoja de ruta.
