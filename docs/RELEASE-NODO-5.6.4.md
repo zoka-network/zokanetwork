@@ -1,6 +1,6 @@
 # Nodo y ZSilent 5.6.4: el pago que se manda despacio
 
-**Publicada el 30/12/2026** sobre `main` (`3a1fce77`). Arregla un error
+**Publicada el 30/12/2026** sobre `main` (`5b9dabfd`). Arregla un error
 nuestro, que entró con la `5.6.0`: el nodo le daba muy poco tiempo a un pago
 que llega por una conexión lenta.
 
@@ -94,11 +94,11 @@ Llevan `SHA256SUMS.txt.sig` (Ed25519 + ML-DSA-65, clave `61c2afa5…63ed5c99`) y
 
 ## Publicada
 
-- **Nodo:** tag `v5.6.4` = `3a1fce77`, seis archivos con la misma huella que
+- **Nodo:** tag `v5.6.4` = `5b9dabfd`, seis archivos con la misma huella que
   los locales.
-- **ZSilent:** tag `v5.6.4` = `8ca29e8` en `zsilent-core`. La rama de la
-  mainnet (`envio-multiple-561-mainnet`) quedó en `b676b11`.
-- **ZKAPriv:** tag `v4.2.8` = `0dae2f0` en `zkapriv`, con el motor de esta
+- **ZSilent:** tag `v5.6.4` = `d01c83c` en `zsilent-core`. La rama de la
+  mainnet (`envio-multiple-561-mainnet`) quedó en `8825d11`.
+- **ZKAPriv:** tag `v4.2.8` = `1f7df44` en `zkapriv`, con el motor de esta
   versión.
 - **VPS:** semillas, pool de la testnet y ensayo de la mainnet en `5.6.4` desde
   el 30/12. El pool conservó su cuenta (2.061 bloques).

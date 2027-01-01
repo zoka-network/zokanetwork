@@ -1,6 +1,6 @@
 # Nodo 5.6.0: cierres del bug bounty y endurecimiento sin romper la testnet
 
-**Publicada el 27/12/2026** sobre `main` (`8ed4017eaee6058523299d6efe0936f93a920284`),
+**Publicada el 27/12/2026** sobre `main` (`670cc0c57261dbe40244702564f25f921e5146df`),
 con el OK explícito del usuario («si todo a release y nueva version y publicar»).
 Reúne los cuatro lotes de la auditoría del bug bounty (`bb-consenso`,
 `bb-billeteras`, `bb-red`, `bb-pool`), los hallazgos confirmados tras revisar el
@@ -74,10 +74,10 @@ Todas las releases llevan `SHA256SUMS.txt.sig` (Ed25519 + ML-DSA-65, clave
 ## Publicada (27/12/2026)
 
 - **GitHub y GitLab (`main` + etiquetas):**
-  - `zokanetwork` `v5.6.0` (`8ed4017e`): https://github.com/zoka-network/zokanetwork/releases/tag/v5.6.0
-  - `zsilent-core` `v5.6.0` (`aeb5144`, rama `arreglos-bb-zsilent-mainnet` aparte): https://github.com/zoka-network/zsilent-core/releases/tag/v5.6.0
-  - `zkapriv` `v4.2.5` (`9cc66b8`): https://github.com/zoka-network/zkapriv/releases/tag/v4.2.5
-  - `zokawallet` `main` (`5fc7427`) y `zokaweb` `main` (`a253e56`).
+  - `zokanetwork` `v5.6.0` (`670cc0c5`): https://github.com/zoka-network/zokanetwork/releases/tag/v5.6.0
+  - `zsilent-core` `v5.6.0` (`15aebaf`, rama `arreglos-bb-zsilent-mainnet` aparte): https://github.com/zoka-network/zsilent-core/releases/tag/v5.6.0
+  - `zkapriv` `v4.2.5` (`c3b3f51`): https://github.com/zoka-network/zkapriv/releases/tag/v4.2.5
+  - `zokawallet` `main` (`062870b`) y `zokaweb` `main` (`1aab582`).
 - **VPS 1 (`13.140.206.10`, `vmi3724164`):** actualizado de `5.5.1` a `5.6.0`,
   `active`, `checkpoint_authority: true`, `followed: true` (altura `33136`),
   respaldo en `/usr/local/bin/zoka-5.5.1`.

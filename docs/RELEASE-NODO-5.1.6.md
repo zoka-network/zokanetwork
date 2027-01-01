@@ -56,7 +56,7 @@ de finalidad para el exchange y las contrapartes está explicado en la guía.
 
 ## Revisión y validación (7/12)
 
-Código del nodo: `df07409` en `firma-cada-bloque`. Cambios encontrados y
+Código del nodo: `fc3bed4` en `firma-cada-bloque`. Cambios encontrados y
 completados: persistencia atómica y durable, prohibición de retroceder la
 altura propia, recuperación del ancla aun si falta su índice, pruebas de
 firmas tardías de una versión anterior y de checkpoints consecutivos.
@@ -115,7 +115,7 @@ monedas siguen exigiendo sus confirmaciones. La prueba del checkpoint ahora
 corre también la conciliación; pruebas de Zoka (10) y del libro (20)
 aprobadas, tipos aprobados.
 
-Web: `8bd5244`. Explorador: `32c8192`. Papers 2.8: PDF de 19 y 6 páginas,
+Web: `a66ce6f`. Explorador: `a7c150c`. Papers 2.8: PDF de 19 y 6 páginas,
 texto extraído verificado, rótulos de descarga actualizados. Todo en ramas,
 sin despliegue. Registros y respaldo inicial en
 `target/cierre-checkpoints-2026-12-07/`.
@@ -146,10 +146,10 @@ los binarios comprobados. Firma híbrida del MSI verificada con
 
 El usuario aprobó los seis pasos («ve por todo sin dejar nada pendiente»).
 
-1. **Releases publicadas, Latest y firmadas.** Nodo `v5.1.6` = `fabf6aec`
+1. **Releases publicadas, Latest y firmadas.** Nodo `v5.1.6` = `33cd6f6d`
    (`main` en GitHub y GitLab), con los dos binarios de Linux, el ZIP de
    Windows y `SHA256SUMS.txt` + `.sig`; tamaños comprobados por la API y
-   sumas descargadas iguales a las locales. ZSilent `v5.1.8` = `f0144c5`
+   sumas descargadas iguales a las locales. ZSilent `v5.1.8` = `7b1182d`
    (`main` de zsilent-core en GitHub y GitLab), con MSI, manifiesto y sumas
    firmadas. Las 5.1.5 y 5.1.7 llevan la nota «Superseded».
 2. **VPS 1 y 2: de la 5.1.4 a la 5.1.6** con el script; las dos semillas
@@ -161,9 +161,9 @@ El usuario aprobó los seis pasos («ve por todo sin dejar nada pendiente»).
 4. **Cadencia comprobada en la red:** con la altura en 18.448 el checkpoint
    vigente era el 18.445; después 18.447, 18.450, 18.451 y 18.452, cada uno
    3 bloques por debajo de la punta. Antes era el 18.420 (múltiplo de 30).
-5. **Sitios publicados:** zoka.network `8bd5244` (descargas 5.1.6/5.1.8 y
+5. **Sitios publicados:** zoka.network `a66ce6f` (descargas 5.1.6/5.1.8 y
    papers 2.8; bundle `index-BIHB33m4.js` y PDF en vivo iguales a los
-   locales) y ZokaScan `32c8192` (`index-DJ8tvMNn.js` en vivo). Los dos con
+   locales) y ZokaScan `a7c150c` (`index-DJ8tvMNn.js` en vivo). Los dos con
    `main` en GitHub y GitLab.
 6. **Bitnex activado:** copia de la base en
    `apps/api/.data/respaldo-alamedacex-antes-0036-20261207` (560 MB, igual

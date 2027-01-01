@@ -64,7 +64,7 @@ Ahora la API local y la pública tienen `GET /transactions/<txid>`:
   candado solo para leer cada uno;
 - 404 si no está. En la API pública cuenta en el cupo de las páginas de escaneo.
 
-ZSilent (`1354cdf`) y ZokaScan (`056eea8`) la usan; con un nodo anterior la
+ZSilent (`3f779fa`) y ZokaScan (`7d688d6`) la usan; con un nodo anterior la
 ruta no existe y la búsqueda dice que no lo encontró.
 
 ## Lo que mostraba mal ZSilent mientras tanto

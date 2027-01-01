@@ -1,7 +1,7 @@
 # Revisión final del código antes del génesis de la mainnet
 
 Fecha: 23 de diciembre de 2026. Rama: `revision-final-mainnet`, desde
-`2fe69842` («Mainnet: the two VPS seeds in the manifest, and rehearsal 3 in
+`a56cb7f2` («Mainnet: the two VPS seeds in the manifest, and rehearsal 3 in
 the kit»). Revisión interna y adversarial del equipo: se buscaron fallas que
 importen para lanzar, no estilo.
 
@@ -40,7 +40,7 @@ corren con:
 cargo test --features quantic-pq --lib revision_final -- --ignored
 ```
 
-Corridas el 23/12 sobre `2fe69842`: las cuatro fallan con el mensaje que
+Corridas el 23/12 sobre `a56cb7f2`: las cuatro fallan con el mensaje que
 describe cada hallazgo (0 pasan, 4 fallan, 3,1 s). No se corrió la suite
 completa del nodo (lo pidió así quien lanzó la revisión). No se cambió
 ningún código de producción.

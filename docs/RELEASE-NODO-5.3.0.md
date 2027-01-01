@@ -129,7 +129,7 @@ están en la 5.3.0. Un nodo viejo recién se queda atrás con ese bloque.
 
 ## Activación (12/12, con el OK del usuario)
 
-1. **Nodo:** `main` = `cec59a96` en GitHub y GitLab, con la etiqueta `v5.3.0`.
+1. **Nodo:** `main` = `478a2962` en GitHub y GitLab, con la etiqueta `v5.3.0`.
    La release está publicada como la última, con los tres archivos,
    `SHA256SUMS.txt` y su firma. Se bajó de vuelta y las sumas y la firma
    verifican con la 5.3.0 y con la 5.2.0. La 5.2.0 lleva la nota
@@ -140,10 +140,10 @@ están en la 5.3.0. Un nodo viejo recién se queda atrás con ese bloque.
 2. **VPS 1 y 2: de la 5.2.0 a la 5.3.0** con el script, de a uno; los dos
    volvieron como autoridad. Después, el checkpoint 22.044 con la punta en
    22.047. ZokaScan dice 5.3.0.
-3. **ZSilent 5.3.0** publicada como la última (`main` = `fef185e` de
+3. **ZSilent 5.3.0** publicada como la última (`main` = `b2a0e78` de
    zsilent-core, etiqueta `v5.3.0`), con el MSI firmado y verificado al
    bajarlo. La 5.1.8 lleva la nota «Superseded».
-4. **zoka.network** `3f5bbbe`, en GitHub y GitLab. El bundle en vivo es
+4. **zoka.network** `ac1a721`, en GitHub y GitLab. El bundle en vivo es
    `index-C9vskpwH.js`, el mismo que el local. Trae la mainnet en febrero de
    2027, las descargas 5.3.0, el `--share-to` y los papers 2.9.
 5. **Bitnex:** `8ca0bd9` apunta su nodo a `bin-5.3.0`, el binario de la

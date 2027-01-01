@@ -1,6 +1,6 @@
 # ZSilent 5.1.7: su nodo en su propio puerto, con el nodo 5.1.5
 
-**Publicada el 7/12/2026** (zsilent-core `v5.1.7` = `60b86bb`, Latest, firmada),
+**Publicada el 7/12/2026** (zsilent-core `v5.1.7` = `5147b34`, Latest, firmada),
 el mismo día que el nodo 5.1.5 ([RELEASE-NODO-5.1.5.md](RELEASE-NODO-5.1.5.md)).
 No es una actualización de red: billeteras, direcciones y saldos quedan como
 estaban.
@@ -38,8 +38,8 @@ noche.
 
 | Qué | Estado |
 | --- | --- |
-| Release | zsilent-core `v5.1.7` = `60b86bb`, Latest, firmada con la clave `61c2afa5…`; bajada de nuevo, hash y firma OK. La 5.1.6 quedó marcada «Superseded» |
-| zoka.network | `d9c3121`, en vivo (`index-DSXH5Aoj.js`), descarga la 5.1.7 |
+| Release | zsilent-core `v5.1.7` = `5147b34`, Latest, firmada con la clave `61c2afa5…`; bajada de nuevo, hash y firma OK. La 5.1.6 quedó marcada «Superseded» |
+| zoka.network | `411a43c`, en vivo (`index-DSXH5Aoj.js`), descarga la 5.1.7 |
 | Pruebas | ZSilent: 112, entre ellas 7 nuevas de `LocalApiPort` (con sockets reales) y la del aviso del tablero. Con nodo real (`ZSILENT_V2_E2E_ZOKA`, 2 pruebas): un servidor ajeno ocupó un puerto y el nodo de ZSilent arrancó en el siguiente (49508 → 49509); la billetera leyó su saldo ahí y el ajeno siguió intacto |
 | PC | Instalada a las 10:18 con `msiexec /passive` desde el MSI bajado y verificado. Su nodo quedó en el 9140, que estaba libre, sin mudanza; Stratum en el 3333 y autoridad cargada. Bloque 18.340, igual que la red (`in_step: true`), 4 pares de salida y 4 de entrada, checkpoint 18.330. El nodo de Bitnex, en el 9170, también en el 18.340 |
 
@@ -48,7 +48,7 @@ noche.
 El usuario pegó en el faucet la dirección de depósito que le dio Bitnex
 (`zqtesti2…`) y el faucet la rechazó: solo aceptaba direcciones cortas.
 
-Desde el 7/12 las acepta (zokafaucet `2c7e73d`, en el VPS 1 y en Cloudflare
+Desde el 7/12 las acepta (zokafaucet `d44c5f5`, en el VPS 1 y en Cloudflare
 Pages):
 
 - les paga tal cual, así el exchange acredita al cliente correcto;

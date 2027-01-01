@@ -1,6 +1,6 @@
 # Nodo y ZSilent 5.6.3: el reparto del pool y el bloque rechazado
 
-**Publicada el 29/12/2026** sobre `main` (`6f5f3132`). Cierra los dos hallazgos
+**Publicada el 29/12/2026** sobre `main` (`5bb37cbe`). Cierra los dos hallazgos
 que faltaban de la revisión del bug bounty. Los premios y las causas
 están en privado.
 
@@ -75,10 +75,10 @@ Llevan `SHA256SUMS.txt.sig` (Ed25519 + ML-DSA-65, clave `61c2afa5…63ed5c99`) y
 
 ## Publicada
 
-- **Nodo:** tag `v5.6.3` = `6f5f3132`, seis archivos con la misma huella que
+- **Nodo:** tag `v5.6.3` = `5bb37cbe`, seis archivos con la misma huella que
   los locales.
-- **ZSilent:** tag `v5.6.3` = `c4dfdb6` en `zsilent-core`. La rama de la
-  mainnet (`envio-multiple-561-mainnet`) quedó en `c7e837c`.
+- **ZSilent:** tag `v5.6.3` = `4f2a952` en `zsilent-core`. La rama de la
+  mainnet (`envio-multiple-561-mainnet`) quedó en `0478c2d`.
 - **VPS:** semillas, pool de la testnet y ensayo de la mainnet en `5.6.3` desde
   el 29/12. El pool conservó su cuenta (2.061 bloques) y su página explica la
   regla nueva.

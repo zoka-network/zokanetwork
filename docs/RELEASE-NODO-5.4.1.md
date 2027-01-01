@@ -10,7 +10,7 @@ como antes. Lo que cambia es cómo el nodo los guarda en su base.
 
 ## Qué trae
 
-- **Bloques guardados en binario, con la cabecera aparte** (`188e9aec`).
+- **Bloques guardados en binario, con la cabecera aparte** (`ae9616be`).
   - Hasta la 5.4.0, cada bloque se guardaba como JSON, con las pruebas en
     hexadecimal: el doble de bytes, y una fracción de segundo de CPU para
     leer un bloque lleno.
@@ -22,7 +22,7 @@ como antes. Lo que cambia es cómo el nodo los guarda en su base.
 - **Solo la cabecera de la punta** donde alcanza: `/status`, `/mining`, la
   admisión de cada pago, la revalidación del mempool, la plantilla de minado
   y el trabajo del Stratum. `/mining` leía 180 bloques enteros.
-- **El mempool se guarda en disco** (`034fa1b5`).
+- **El mempool se guarda en disco** (`79035825`).
   - Cada pago que el nodo acepta se escribe en su base, y se borra cuando
     sale (minado, gastado o vencido).
   - Al arrancar, el nodo vuelve a revisar los guardados, con la prueba, y se
@@ -90,7 +90,7 @@ el 24.178):
 
 ## Publicada (15/12)
 
-- Etiqueta `v5.4.1` en `0ef99490`, en GitHub y GitLab; release Latest en
+- Etiqueta `v5.4.1` en `db47b993`, en GitHub y GitLab; release Latest en
   `zoka-network/zokanetwork`, con la 5.4.0 marcada como reemplazada.
 - **VPS:** primero el 1 y después el 2, con `vps-actualizar-binario.ps1`.
   Los dos volvieron como autoridad a la par de la red. El VPS 1 convirtió

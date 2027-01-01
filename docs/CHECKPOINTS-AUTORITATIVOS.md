@@ -156,7 +156,7 @@ obedecen quedarían en cuarentena esperando una rama que no existe.
 
 Tres nodos en la PC, cada uno con su `ZOKA_HOME`, sin manifiesto de red ni iroh,
 con una clave de prueba (`ZOKA_CHECKPOINT_AUTHORITY_PUBKEY`) y dificultad de
-ensayo. Binario de `e142e349`. Resultado:
+ensayo. Binario de `b8580ccb`. Resultado:
 
 1. **La autoridad firma**: A minaba sola y firmó el checkpoint 16 en cuanto B se
    conectó (punta 22: la punta menos 6).

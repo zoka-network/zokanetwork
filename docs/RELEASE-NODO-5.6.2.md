@@ -1,6 +1,6 @@
 # Nodo y ZSilent 5.6.2: lo que quedaba de la revisión del bug bounty
 
-**Publicada el 29/12/2026** sobre `main` (`15f579b8`). Sale de revisar los
+**Publicada el 29/12/2026** sobre `main` (`138a00b1`). Sale de revisar los
 reportes cifrados que faltaban leer. Los premios y las causas están en privado.
 
 **No cambia el consenso, el protocolo P2P ni el formato de la base.** Convive
@@ -68,12 +68,12 @@ Llevan `SHA256SUMS.txt.sig` (Ed25519 + ML-DSA-65, clave `61c2afa5…63ed5c99`) y
 
 ## Publicada
 
-- **Nodo:** tag `v5.6.2` = `15f579b8`, seis archivos con la misma huella que
+- **Nodo:** tag `v5.6.2` = `138a00b1`, seis archivos con la misma huella que
   los locales.
-- **ZSilent:** tag `v5.6.2` = `d593009` en `zsilent-core`. La rama de la
-  mainnet (`envio-multiple-561-mainnet`) quedó en `6674ffe`.
+- **ZSilent:** tag `v5.6.2` = `a10e74c` en `zsilent-core`. La rama de la
+  mainnet (`envio-multiple-561-mainnet`) quedó en `2fb687c`.
 - **VPS:** semillas, pool de la testnet y ensayo de la mainnet en `5.6.2` desde
   el 29/12. Buscar en `api.zokascan.cc` un pago que no existe pasó de 3,3 s a
   menos de 1 s (0,07 s medidos adentro del VPS).
-- **zoka.network** (`79a947a`) y la PC, en `5.6.2`.
+- **zoka.network** (`be2b1f1`) y la PC, en `5.6.2`.
 - GitLab no se pudo actualizar: la cuenta sigue bloqueada.

@@ -45,8 +45,8 @@ La prueba mostró tres cosas:
 
 | Qué | Estado |
 | --- | --- |
-| Releases | zokanetwork `v5.1.3` = `d4c43a10` y zsilent-core `v5.1.5` = `f47a98c`, Latest, firmadas; bajadas de vuelta, hashes y firmas OK. La 5.1.2 y la 5.1.4 quedaron marcadas «Superseded» |
-| zoka.network | `3ea620e`, en vivo (`index-DV181b9z.js`) |
+| Releases | zokanetwork `v5.1.3` = `091a1758` y zsilent-core `v5.1.5` = `0baaa80`, Latest, firmadas; bajadas de vuelta, hashes y firmas OK. La 5.1.2 y la 5.1.4 quedaron marcadas «Superseded» |
+| zoka.network | `ad8c036`, en vivo (`index-DV181b9z.js`) |
 | PC | ZSilent 5.1.5 instalada (15:54). El XMRig del usuario se reconectó solo a los 23 s, con ZSilent bloqueada: 4 aciertos aceptados, ninguno rechazado, nodo en 12.118 de 12.118 |
 | Pruebas | `stark_peers`, `stark_stratum` y `stratum` (10, incluida la nueva); ZSilent completas; los dos scripts con casos de `/status` y de puertos |
 

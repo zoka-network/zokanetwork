@@ -25,12 +25,12 @@ funciona con los nodos 5.1.0 a 5.1.3.
 
 | Qué | Estado |
 | --- | --- |
-| Releases | zokanetwork `v5.1.4` = `4480cc64` y zsilent-core `v5.1.6` = `b1ce8d8`, Latest, firmadas; bajadas de vuelta, hashes y firmas OK. La 5.1.3 y la 5.1.5 quedaron marcadas «Superseded» |
+| Releases | zokanetwork `v5.1.4` = `cfc9bb08` y zsilent-core `v5.1.6` = `52eaaae`, Latest, firmadas; bajadas de vuelta, hashes y firmas OK. La 5.1.3 y la 5.1.5 quedaron marcadas «Superseded» |
 | VPS | seed2 (.10) y seed3 (.11) pasaron de 5.1.1 a 5.1.4 con `scripts/vps-actualizar-binario.ps1`; las dos volvieron como autoridad. La 5.1.1 quedó en `/usr/local/bin/zoka-5.1.1` |
 | API pública | `node_version` 5.1.4; `/peers` da 404 |
 | `/peers` en seed3 | seed1, seed2 y dos nodos que no son semillas: el minero CLI de la PC y uno de afuera |
 | PC | ZSilent 5.1.6 instalada (20:09). Su `/peers`: seed2, seed3, el minero CLI de la misma PC (`60091479c2`) y un nodo de afuera (`ee939796f1`) |
-| zoka.network | `a271bff`, en vivo (`index-Ba2E0jKt.js`) |
+| zoka.network | `6dc0eb8`, en vivo (`index-Ba2E0jKt.js`) |
 | Minero CLI 5.1.3 (prueba de usuario en la PC) | Arrancó de cero a las 16:26 y en el 3334, porque el 3333 era de ZSilent. Mostró el avance de la cadena y arrancó XMRig a las 17:19, recién al día. A las 19:27 llevaba 71 bloques y 999 aciertos |
 | Pruebas | nodo: 20 de `stark_peers`, `stark_api` y `stark_stratum`; ZSilent: todas, con la tabla nueva en la captura |
 

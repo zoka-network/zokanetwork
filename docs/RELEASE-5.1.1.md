@@ -8,11 +8,11 @@ funciona con los nodos 5.1.0, y la cadena y el consenso no cambian.
 | Qué | Estado |
 | --- | --- |
 | Releases en GitHub | zokanetwork `v5.1.1`, zsilent-core `v5.1.1` y zkapriv `v4.0.2`, Latest, con `SHA256SUMS.txt` y `.sig`; bajadas de vuelta, hashes y firmas OK. 5.1.0, ZSilent 5.1.0 y ZKAPriv 4.0.1 marcadas «Superseded» |
-| `main` y etiquetas | GitHub y GitLab (443) en ZOKA, zsilent-core, zkapriv, zokawallet, zokaweb y zokaexplorer; `v5.1.1` = `6ef0da2d` (nodo), `d863f8b` (ZSilent); `v4.0.2` = `b30366f` |
+| `main` y etiquetas | GitHub y GitLab (443) en ZOKA, zsilent-core, zkapriv, zokawallet, zokaweb y zokaexplorer; `v5.1.1` = `2ad92162` (nodo), `fb8c2e5` (ZSilent); `v4.0.2` = `88aa791` |
 | VPS 1 y 2 | semillas en 5.1.1 como autoridad (la 5.1.0 en `/usr/local/bin/zoka-5.1.0`); faucet y API pública OK |
 | Billetera web | wallet.zoka.network con el WASM `0894e4da…`, controlado en vivo |
-| zoka.network | descargas 5.1.1 / 4.0.2, relays, roadmap y «For exchanges» (`eed594e`), en vivo |
-| ZokaScan | el buscador explica las direcciones de exchange (`bdeb5a1`), en vivo |
+| zoka.network | descargas 5.1.1 / 4.0.2, relays, roadmap y «For exchanges» (`8ec2240`), en vivo |
+| ZokaScan | el buscador explica las direcciones de exchange (`ebf6029`), en vivo |
 | Teléfono de prueba | ZKAPriv 4.0.2 instalada |
 
 Pendiente del usuario: ZSilent 5.1.1 en la PC y el aviso de Discord.
@@ -44,13 +44,13 @@ Pendiente del usuario: ZSilent 5.1.1 en la PC y el aviso de Discord.
 
 | Repo | Rama | Commit | Qué |
 | --- | --- | --- | --- |
-| ZOKA | `kit-exchanges` (incluye `relays-propios`) | `6ef0da2d` | nodo 5.1.1, kit, relays, guía del minero |
-| zsilent-core | `kit-exchanges` (worktree `C:\tmp\zoka-wt\zsilent-sin-cola`) | `d863f8b` | ZSilent 5.1.1, paga integradas |
-| zkapriv | `kit-exchanges` | `b30366f` | ZKAPriv 4.0.2, paga integradas; `.so` desde ZOKA `5013a998` |
-| zokawallet | `integradas` | `32f4771` | paga integradas; WASM de ZOKA `e2cc03a1` |
-| zokaweb | `descargas-5.1.1` | `eed594e` | descargas, relays, roadmap y «For exchanges» |
-| ZOKA | `revision-externa` | `8c253ee2` | `SECURITY.md` y `docs/EXTERNAL-REVIEW.md` (no sale con la release) |
-| ZOKA | `diseno-pools` | `8aae6e66` | diseño de pools para aprobar (no sale con la release) |
+| ZOKA | `kit-exchanges` (incluye `relays-propios`) | `2ad92162` | nodo 5.1.1, kit, relays, guía del minero |
+| zsilent-core | `kit-exchanges` (worktree `C:\tmp\zoka-wt\zsilent-sin-cola`) | `fb8c2e5` | ZSilent 5.1.1, paga integradas |
+| zkapriv | `kit-exchanges` | `88aa791` | ZKAPriv 4.0.2, paga integradas; `.so` desde ZOKA `1679c7de` |
+| zokawallet | `integradas` | `f17a61a` | paga integradas; WASM de ZOKA `4fda97bc` |
+| zokaweb | `descargas-5.1.1` | `8ec2240` | descargas, relays, roadmap y «For exchanges» |
+| ZOKA | `revision-externa` | `ec467452` | `SECURITY.md` y `docs/EXTERNAL-REVIEW.md` (no sale con la release) |
+| ZOKA | `diseno-pools` | `a497b198` | diseño de pools para aprobar (no sale con la release) |
 
 Todas salen de su `main` actual y se integran por avance rápido.
 
@@ -150,7 +150,7 @@ bdac1e9a0b0730cd3a958739bfa5394122b4ba10b7111c6d2258a8fe4b8f519e  zoka-cli-miner
 b0d0b3ce8a848514e56019661187ae60c1b490552d0132af3ce123107ef61d2b  zoka-5.1.1-linux-x64
 ```
 
-Compilado de `6ef0da2d`.
+Compilado de `2ad92162`.
 ````
 
 ### zsilent-core `v5.1.1`: «ZSilent 5.1.1»
@@ -175,7 +175,7 @@ La minería requiere XMRig.
 6b8bbe74de9a99c1009e3995e7bb90a67fc97d1e8a9ea1ce9f5bf3a26aa9180c  ZSilent-Core-5.1.1.msi
 ```
 
-Incluye `zoka.exe` `4e16ab553d3be64b04edb844aa5576d864b738c60ce6406bfb1ff85fe2bebced` y `zokahd.exe` `af7fb383ed39d926397b6cac26386c916e4a402990db29a5f1e229ac9ac7e80a` (nodo 5.1.1, `6ef0da2d`) y Tor 0.4.9.14. ZSilent compilado de `d863f8b`.
+Incluye `zoka.exe` `4e16ab553d3be64b04edb844aa5576d864b738c60ce6406bfb1ff85fe2bebced` y `zokahd.exe` `af7fb383ed39d926397b6cac26386c916e4a402990db29a5f1e229ac9ac7e80a` (nodo 5.1.1, `2ad92162`) y Tor 0.4.9.14. ZSilent compilado de `fb8c2e5`.
 ````
 
 ### zkapriv `v4.0.2`: «ZKAPriv 4.0.2 — pay exchange addresses»
@@ -197,5 +197,5 @@ After updating, ZKAPriv reads the chain once more.
 2da7d09bbe1c34fc90598beba4fe1ff5a6328e0f144b6db7c33787065cb7ff86  ZKAPriv-4.0.2.apk
 ```
 
-Built from `b30366f`, with engines from Zoka node 5.1.1.
+Built from `88aa791`, with engines from Zoka node 5.1.1.
 ````

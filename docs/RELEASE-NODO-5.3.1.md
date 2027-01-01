@@ -14,16 +14,16 @@ convive con ella. El bloque 25.000 pide la 5.3.0 o más nueva, así que la
 
 | Commit en `nodo-5.3.1` | Original | Qué hace |
 | --- | --- | --- |
-| `524e3ed8` | `6b7f56bc` | API local con cola para lo pesado y permisos propios para lo liviano; la billetera y el RPC reintentan con los mismos bytes y no liberan notas a ciegas; `POST /transactions` repetido da 200 |
-| `df4d021f` | `9f4f5ff8` | el empuje no sube lo que el par ya tiene; el pedido trae 16 por ciclo |
-| `db0a39dd` | `9c6bbea6` | un pago nuevo despierta las sesiones y sale en menos de un segundo |
-| `e4100932` | `aea6d1a7` | el nodo guarda la página de escaneo de cada bloque bajo su hash |
-| `21747d46` | `10fde676` | la billetera prueba las salidas en todos los núcleos |
-| `07f08088` | `f8ad2005` | lejos de la punta, la billetera hashea el árbol de notas una vez por tanda |
-| `27557f14` | — | versión 5.3.1 |
+| `c4d1c845` | `b93d471f` | API local con cola para lo pesado y permisos propios para lo liviano; la billetera y el RPC reintentan con los mismos bytes y no liberan notas a ciegas; `POST /transactions` repetido da 200 |
+| `f650dc95` | `acafe8dd` | el empuje no sube lo que el par ya tiene; el pedido trae 16 por ciclo |
+| `f52e802d` | `8cb278c1` | un pago nuevo despierta las sesiones y sale en menos de un segundo |
+| `5c6d2277` | `5daa2deb` | el nodo guarda la página de escaneo de cada bloque bajo su hash |
+| `7b9578db` | `b10862a5` | la billetera prueba las salidas en todos los núcleos |
+| `d3dbb199` | `80b1f61c` | lejos de la punta, la billetera hashea el árbol de notas una vez por tanda |
+| `662906d1` | — | versión 5.3.1 |
 
 Dos commits chocaron con código que esa rama traía antes y se resolvieron a
-mano: `db0a39dd` (solo el campo nuevo de `NodeState`) y `e4100932`
+mano: `f52e802d` (solo el campo nuevo de `NodeState`) y `5c6d2277`
 (`scan_page` pasa a usar `scan_page_of`). Contra `prueba-carga-1312`, los
 archivos de la billetera, del pool y de `stark_net` quedan idénticos;
 `stark_api` y `stark_node` difieren solo en lo que no entra.
@@ -35,7 +35,7 @@ archivos de la billetera, del pool y de `stark_net` quedan idénticos;
 | Pruebas completas del nodo (`cargo test --release --features quantic-pq --lib`) | 1.146 aprobadas, 10 ignoradas (las mismas que en la 5.3.0) |
 | `zoka-pq-pool` (release) | 73 aprobadas, 3 ignoradas |
 | ZSilent 5.3.1 con este nodo (Gradle) | 114 aprobadas, con las de punta a punta |
-| Linux 5.3.1 (Debian 11 aislado en WSL) | compilado en 14 min desde `27557f14`; pide glibc 2.30; sincronizó 1.400 bloques en 4 min y el 1.400 tiene el hash de ZokaScan (`5f640cfe…`) |
+| Linux 5.3.1 (Debian 11 aislado en WSL) | compilado en 14 min desde `662906d1`; pide glibc 2.30; sincronizó 1.400 bloques en 4 min y el 1.400 tiene el hash de ZokaScan (`5f640cfe…`) |
 | Firmas | las dos listas de sumas, firmadas con la clave `61c2afa5…`, verifican con la 5.3.1 y con la 5.3.0 |
 | Prueba de carga (rama `prueba-carga-1312`, mismo código) | 32 de 32 pagos a la vez; primera lectura de una billetera nueva en 6,0 s |
 

@@ -54,13 +54,13 @@ el soporte móvil del nodo no significa que el APK ya esté publicado.
 ## Publicación
 
 - [Nodo/minero v4.0.4](https://github.com/zoka-network/zokanetwork/releases/tag/v4.0.4):
-  etiqueta anotada en `50588833`, Windows, Linux y `SHA256SUMS.txt`.
+  etiqueta anotada en `bc86ac60`, Windows, Linux y `SHA256SUMS.txt`.
 - [ZSilent v4.0.6](https://github.com/zoka-network/zsilent-core/releases/tag/v4.0.6):
-  etiqueta anotada en `162743d`, MSI, manifiesto y `SHA256SUMS.txt`.
+  etiqueta anotada en `7ea75cd`, MSI, manifiesto y `SHA256SUMS.txt`.
 - Todos los archivos se descargaron de GitHub y coinciden con los originales.
   Las versiones 4.0.3 del nodo y 4.0.5 de ZSilent conservan sus archivos y
   ahora indican que fueron reemplazadas.
-- Web `89bef6a`, desplegada en `https://b328a0cf.zokaweb.pages.dev` y
+- Web `684dd0e`, desplegada en `https://b328a0cf.zokaweb.pages.dev` y
   zoka.network. JS/CSS públicos verificados por SHA-256; las tres descargas
   responden HTTP 200. Código y etiquetas en GitHub y GitLab.
 

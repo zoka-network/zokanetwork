@@ -174,10 +174,10 @@ Las dos apps muestran la `zkq1` y aceptan enviarle **solo cuando la red fijó la
 altura de activación** (decisión del usuario del 12/10). Hoy es nula en todas las
 builds: no se ve nada.
 
-- **ZKAPriv** (rama `etapa3-apps-zkq1`, `3ee8956` y `f2f8953`). El motor se
+- **ZKAPriv** (rama `etapa3-apps-zkq1`, `b2d2ed7` y `b2d2ed7`). El motor se
   compila con `pq-experimental` en los dos ABIs (`build-android.ps1`) y expone por
   JNI `hybridWalletInfo` (zkq1 y altura) y `scanHybridOutputs` (lote de hasta 512
-  salidas v2; usa `zoka::mobile`, `e0a4f866`). El escaneo de saldo sigue en Kotlin
+  salidas v2; usa `zoka::mobile`, `235023e0`). El escaneo de saldo sigue en Kotlin
   para las v1; las v2 se juntan y se reconocen en el motor al cerrar cada tanda,
   antes del punto de control. Si el motor no está o no trae X-Wing, esos pagos no
   se ven pero el escaneo v1 sigue intacto. Para gastar no hace falta nada nuevo:
@@ -187,7 +187,7 @@ builds: no se ve nada.
   (prefijo, Base58, 1.253 bytes, versión 2, checksum) y se acepta solo con la
   activación; el camino viejo por API con semilla la rechaza. Tamaño del `.so`:
   arm64-v8a +172 KB (+1,1 %), armeabi-v7a +104 KB (+0,9 %).
-- **ZSilent** (rama `etapa3-apps-zkq1`, `a55423f`). La zkq1 sale de
+- **ZSilent** (rama `etapa3-apps-zkq1`, `9bc326b`). La zkq1 sale de
   `zoka wallet-receive --hybrid --json` con una copia de la contraseña de la
   sesión que se borra al terminar; se guarda solo si viene altura. Con un binario
   sin `pq-experimental` el comando falla y queda oculta. Recibir: panel con QR
@@ -253,7 +253,7 @@ uno con ella.
   efímera. En v1 recorre exactamente los mismos bytes que antes: la prueba
   `una_salida_v1_conserva_su_json_y_su_hash` fija el valor
   `f12314d4d35a13a1bc62371840bbae93`, calculado con el código anterior a la
-  etapa 3 (commit `2b245d1e`).
+  etapa 3 (commit `dbc2cd2e`).
 - **JSON.** Una salida v1 se serializa sin los campos nuevos, byte por byte
   como antes; lo mismo las notas de las wallets guardadas. No hay formatos
   binarios (todo es JSON), así que no hay cambios de diseño de registro.

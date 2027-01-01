@@ -8,7 +8,7 @@ con los nodos 5.1.0 y 5.1.1, y la cadena y el consenso no cambian.
 | Qué | Estado |
 | --- | --- |
 | Releases en GitHub | zokanetwork `v5.1.2` y zsilent-core `v5.1.4`, Latest, con `SHA256SUMS.txt` y `.sig`; bajadas de vuelta, hashes y firmas OK. La 5.1.1 y ZSilent 5.1.3 quedaron marcadas «Superseded» |
-| `main` y etiquetas | GitHub y GitLab (443): `v5.1.2` = `4898c463` (nodo), `v5.1.4` = `7e060e4` (ZSilent), zokaweb `1a507db` |
+| `main` y etiquetas | GitHub y GitLab (443): `v5.1.2` = `b9448018` (nodo), `v5.1.4` = `c453331` (ZSilent), zokaweb `7212bc2` |
 | zoka.network | descargas 5.1.4 y 5.1.2, en vivo (`index-UvXzx9op.js`) |
 | PC del usuario | ZSilent 5.1.4 instalada con `msiexec /passive`. Con ZSilent bloqueada, el nodo abrió el Stratum a los 21 s (`--stratum 0.0.0.0:3333 --mine-to …`, sin sync-only) |
 | VPS | siguen en 5.1.1: la 5.1.2 no cambia nada de la red |
@@ -41,9 +41,9 @@ con los nodos 5.1.0 y 5.1.1, y la cadena y el consenso no cambian.
 
 | Repo | Rama | Commit | Qué |
 | --- | --- | --- | --- |
-| ZOKA | `release-5.1.2` (incluye `ayuda-quantic-v3` y `defender-guiado`) | `4898c463` | nodo y minero CLI 5.1.2 |
-| zsilent-core | `defender-guiado` | `7e060e4` | ZSilent 5.1.4 |
-| zokaweb | `descargas-5.1.4` | `1a507db` | descargas |
+| ZOKA | `release-5.1.2` (incluye `ayuda-quantic-v3` y `defender-guiado`) | `b9448018` | nodo y minero CLI 5.1.2 |
+| zsilent-core | `defender-guiado` | `c453331` | ZSilent 5.1.4 |
+| zokaweb | `descargas-5.1.4` | `7212bc2` | descargas |
 
 Todas entraron a su `main` por avance rápido.
 

@@ -277,7 +277,7 @@ Con el binario de la rama y billeteras desechables, en una carpeta temporal:
 
 ## Ensayo general del 10/12 (etapa 2)
 
-Se hizo en la PC, con el binario de la rama (`851ec9ee`) y todo desechable,
+Se hizo en la PC, con el binario de la rama (`c4608452`) y todo desechable,
 en una carpeta temporal. Al terminar no quedó nada corriendo.
 
 - **Armado:**
@@ -331,7 +331,7 @@ en una carpeta temporal. Al terminar no quedó nada corriendo.
 
 1. **XMRig colgado.** Un nodo recién arrancado, todavía sin pares, rechazó el
    inicio de sesión. XMRig no lo toma como fatal y se quedó esperando para
-   siempre. Arreglado en `ed321dfd`: el nodo contesta el error y cierra, y
+   siempre. Arreglado en `885bd197`: el nodo contesta el error y cierra, y
    XMRig reintenta a los 5 s. Lo mismo pasaba en la testnet cada vez que
    ZSilent reinicia su nodo.
 2. **Firmas parciales trabadas del 12 al 14.** Un nodo empuja sus parciales

@@ -11,9 +11,9 @@ ZSilent 5.1.2 lleva el **mismo nodo 5.1.1**. No es actualización de red.
 **Publicado el 27/11 con el OK del usuario:**
 
 - Release `v5.1.2` de zsilent-core como Latest. La bajé de vuelta y el hash y la firma dan OK. La 5.1.1 quedó marcada «Superseded».
-- Etiqueta `v5.1.2` = `be923da`.
+- Etiqueta `v5.1.2` = `6863605`.
 - `main` en GitHub y GitLab en los seis repos.
-- Desplegados zoka.network (`9d32e4c`, con ZSilent 5.1.2 y los papers 2.7), ZokaScan (`5c5bd01`) y la billetera web (`19e1a46`). Los bundles publicados son iguales a los `dist`.
+- Desplegados zoka.network (`b4be312`, con ZSilent 5.1.2 y los papers 2.7), ZokaScan (`d10acbf`) y la billetera web (`a6b0104`). Los bundles publicados son iguales a los `dist`.
 - La política que abre ZKAPriv 4.0.2 ya es la del 27/11.
 - Aviso de Discord enviado el 27/11 (`discord-bot/notice.release-5.1.1.json`): cuenta la 5.1.0, cuyo aviso nunca había salido, y la 5.1.1, con ZSilent 5.1.2 en las descargas. Comprobado con `check-notice.js`.
 - ZSilent 5.1.2 instalada en la PC el 27/11 (`msiexec /passive`, salida 0, binarios iguales a la release).
@@ -22,13 +22,13 @@ ZSilent 5.1.2 lleva el **mismo nodo 5.1.1**. No es actualización de red.
 
 | Repo | Commits | Qué |
 | --- | --- | --- |
-| zokaexplorer | `83afa72`, `5c5bd01` | Network sin número en el título, filas de la prueba v4, la comisión y los relays; checkpoint de 2 de 3 claves |
-| zokaweb | `c1b8fa5`, `013a974` | Tech (peso de la v4), `release verify`, direcciones de exchange, carta 06, repos en GitHub; papers 2.7 |
-| zokawallet | `19e1a46` | Versión 0.4.0, checkpoint de 2 de 3, README v3 |
-| zsilent-core | `be923da` (worktree `C:\tmp\zoka-wt\zsilent-sin-cola`) | 5.1.2: privacidad con relays propios y Modo Tor, solo 24 palabras, sin «v2» |
-| zkapriv | `28bd720` | README de la 4.0.2, política con relays y exchanges, enlace de Privacy a `main` |
-| zkapriv `zkapriv-v2` | `f59341b` | La política al día en la rama que abre la app instalada |
-| ZOKA | `80653328` y este archivo | README de la 5.1.1, notas de histórico en el GitBook y en `cli-node-over-tor.md` |
+| zokaexplorer | `bf8ad85`, `d10acbf` | Network sin número en el título, filas de la prueba v4, la comisión y los relays; checkpoint de 2 de 3 claves |
+| zokaweb | `1a4d1de`, `233621a` | Tech (peso de la v4), `release verify`, direcciones de exchange, carta 06, repos en GitHub; papers 2.7 |
+| zokawallet | `a6b0104` | Versión 0.4.0, checkpoint de 2 de 3, README v3 |
+| zsilent-core | `6863605` (worktree `C:\tmp\zoka-wt\zsilent-sin-cola`) | 5.1.2: privacidad con relays propios y Modo Tor, solo 24 palabras, sin «v2» |
+| zkapriv | `69128e3` | README de la 4.0.2, política con relays y exchanges, enlace de Privacy a `main` |
+| zkapriv `zkapriv-v2` | `e56fb12` | La política al día en la rama que abre la app instalada |
+| ZOKA | `d6ae213b` y este archivo | README de la 5.1.1, notas de histórico en el GitBook y en `cli-node-over-tor.md` |
 
 ## Archivos de ZSilent 5.1.2 (`target/release-5.1.2/zsilent`)
 
@@ -83,7 +83,7 @@ Cerrá ZSilent antes de instalar `ZSilent-Core-5.1.2.msi`. Se instala encima de 
 2ef0cc01b619b17186122414108f61babcb38e431c0e16699ee911455d51d8c5  ZSilent-Core-5.1.2.msi
 ```
 
-Incluye `zoka.exe` `4e16ab553d3be64b04edb844aa5576d864b738c60ce6406bfb1ff85fe2bebced` y `zokahd.exe` `af7fb383ed39d926397b6cac26386c916e4a402990db29a5f1e229ac9ac7e80a` (nodo 5.1.1, `6ef0da2d`) y Tor 0.4.9.14. ZSilent compilado de `be923da`.
+Incluye `zoka.exe` `4e16ab553d3be64b04edb844aa5576d864b738c60ce6406bfb1ff85fe2bebced` y `zokahd.exe` `af7fb383ed39d926397b6cac26386c916e4a402990db29a5f1e229ac9ac7e80a` (nodo 5.1.1, `2ad92162`) y Tor 0.4.9.14. ZSilent compilado de `6863605`.
 
 ## Queda para otro día
 

@@ -95,7 +95,7 @@ Las pruebas con binarios usaron carpetas temporales (`ZOKA_HOME`) y copias de
 la base; no se tocó `%APPDATA%\Zoka`. El binario nuevo (release, features por
 defecto, SHA-256 `CED0D8C6…`) se compiló desde `c1f0f44b`, antes de rebasar la
 rama sobre la documentación de la etapa 1; el código (`src`, `Cargo.*`, `tests`)
-es idéntico al de `b5414f5f`. El viejo es el 2.0.2 instalado en ZSilent
+es idéntico al de `03aca21d`. El viejo es el 2.0.2 instalado en ZSilent
 (`7DBCF418…`). Resultados de iroh y de la red real en
 [RESULTADOS-postcuantica-etapa1.md](RESULTADOS-postcuantica-etapa1.md#compatibilidad-con-la-red).
 
@@ -104,6 +104,6 @@ es idéntico al de `b5414f5f`. El viejo es el 2.0.2 instalado en ZSilent
 - Publicar el anuncio (borrador) cuando
   el usuario lo apruebe y haya clientes nuevos publicados.
 - Releases de nodo, ZSilent y ZKAPriv con estos cambios (no se generaron).
-- La rama de ZSilent se armó sobre `sacar-exchange` (8c09b71). En la copia de
+- La rama de ZSilent se armó sobre `sacar-exchange` (c2128af). En la copia de
   trabajo de `zsilent-core` había un cambio sin commitear en
   `ZSilentAppState.kt` (-1195 líneas) que no se tocó ni se incluyó.

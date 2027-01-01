@@ -1,6 +1,6 @@
 # Nodo y ZSilent 5.6.1: envío automático en múltiples transacciones
 
-**Publicada el 27/12/2026** sobre `main` (`7214b3c`), con el OK explícito del
+**Publicada el 27/12/2026** sobre `main` (`4de8fc2`), con el OK explícito del
 usuario. Resuelve el límite visible del botón `MAX` en wallets con muchas
 recompensas de minería (por ejemplo `minero`, con `1.329` notas de ~`12 ZKA`):
 en vez de cortar en 8 notas (`~96 ZKA`), la wallet divide automáticamente el
@@ -24,7 +24,7 @@ semillas VPS y el pool siguen en `5.6.0` sin necesidad de reiniciarlos.
   - `send` divide automáticamente pagos grandes en bloques disjuntos de hasta 8
     notas, reserva y guarda cada paso en disco antes de enviarlo, y emite líneas
     `ZOKA_PROGRESS` por `stderr` (sin ensuciar el JSON de `stdout`).
-- **ZSilent `5.6.1` (testnet `2e160eb` y rama mainnet `dc55279`):**
+- **ZSilent `5.6.1` (testnet `3481e6a` y rama mainnet `fa23ddf`):**
   - `MAX` usa el saldo completo enviando automáticamente en `N` transacciones.
   - `Amount` y `Review transfer` muestran cantidad de tx automáticas, comisión
     total y aviso cuando supera 16 tx.
@@ -58,8 +58,8 @@ Todas las releases llevan `SHA256SUMS.txt.sig` (`61c2afa5…63ed5c99`) y
 
 ## Publicada (27/12/2026)
 
-- `zokanetwork v5.6.1` (`7214b3c`): https://github.com/zoka-network/zokanetwork/releases/tag/v5.6.1
-- `zsilent-core v5.6.1` (`2e160eb`, rama mainnet `dc55279` subida aparte): https://github.com/zoka-network/zsilent-core/releases/tag/v5.6.1
-- `zokaweb main` (`8db716f`): `zoka.network` actualizado a `5.6.1` (y `ZKAPriv 4.2.5`).
+- `zokanetwork v5.6.1` (`4de8fc2`): https://github.com/zoka-network/zokanetwork/releases/tag/v5.6.1
+- `zsilent-core v5.6.1` (`3481e6a`, rama mainnet `fa23ddf` subida aparte): https://github.com/zoka-network/zsilent-core/releases/tag/v5.6.1
+- `zokaweb main` (`c879bae`): `zoka.network` actualizado a `5.6.1` (y `ZKAPriv 4.2.5`).
 - `ZSilent Core 5.6.1` instalado en la PC del usuario y abierto vía `explorer.exe`.
 - Pendiente opcional: portar el mismo split multi-tx a la billetera web y ZKAPriv.

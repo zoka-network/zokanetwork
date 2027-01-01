@@ -31,7 +31,7 @@ cadena sigue, no se reinicia. Detalle técnico en [PRUEBA-V4.md](PRUEBA-V4.md).
 
 Estaba en 20.000 (~9/12). El usuario la pasó a **10.000** el 25/11 a la altura
 9.865, para ver la activación esa misma tarde, y se recompiló todo
-(`58feddaa`). La PC era la única que minaba: con ZSilent cerrada para
+(`2f4cbfb9`). La PC era la única que minaba: con ZSilent cerrada para
 instalar, la cadena quedó quieta en el 9.866 desde las 12:35. **El 10.000
 llega cuando vuelva a minar.** ASERT baja la dificultad mientras la cadena
 está atrasada, así que los primeros bloques salen más rápido.
@@ -40,11 +40,11 @@ está atrasada, así que los primeros bloques salen más rápido.
 
 | Qué | Versión | Archivo / hash | Commit |
 | --- | --- | --- | --- |
-| Nodo y minero CLI (Latest; 5.0.1 Superseded) | 5.1.0 | zip `48a6d404…`, tar.gz `362198cf…`, Linux `a18e3dbb…`; `zoka.exe` `27c0abc3…`, `zokahd.exe` `005d0e4c…` | nodo `58feddaa` = etiqueta `v5.1.0`; scripts del paquete `ec1cd9c8` |
-| ZSilent (Latest; 5.0.1 Superseded) | 5.1.0 | `ZSilent-Core-5.1.0.msi` `81789fb1…` (por dentro: zoka, zokahd y Tor 0.4.9.14) | `5e0ee8b` = etiqueta `v5.1.0` |
-| ZKAPriv (Latest; 4.0.0 Superseded) | 4.0.1 (código 21) | `ZKAPriv-4.0.1.apk` `2020c649…`, firma `061376f8…` | `872f285` = etiqueta `v4.0.1` |
-| Billetera web | WASM `c742cc80…` | wallet.zoka.network (Pages `zokawallet`) | zokawallet `68a5b20` |
-| zoka.network | descargas 5.1.0 / 4.0.1, mapa | Pages `zokaweb` | zokaweb `1a2c245` |
+| Nodo y minero CLI (Latest; 5.0.1 Superseded) | 5.1.0 | zip `48a6d404…`, tar.gz `362198cf…`, Linux `a18e3dbb…`; `zoka.exe` `27c0abc3…`, `zokahd.exe` `005d0e4c…` | nodo `2f4cbfb9` = etiqueta `v5.1.0`; scripts del paquete `bf74aa12` |
+| ZSilent (Latest; 5.0.1 Superseded) | 5.1.0 | `ZSilent-Core-5.1.0.msi` `81789fb1…` (por dentro: zoka, zokahd y Tor 0.4.9.14) | `cfb4893` = etiqueta `v5.1.0` |
+| ZKAPriv (Latest; 4.0.0 Superseded) | 4.0.1 (código 21) | `ZKAPriv-4.0.1.apk` `2020c649…`, firma `061376f8…` | `d745ba1` = etiqueta `v4.0.1` |
+| Billetera web | WASM `c742cc80…` | wallet.zoka.network (Pages `zokawallet`) | zokawallet `5b989e2` |
+| zoka.network | descargas 5.1.0 / 4.0.1, mapa | Pages `zokaweb` | zokaweb `ee6ed46` |
 | VPS 1 y 2 (semillas, autoridades, faucet, API del explorador) | 5.1.0 | `scripts\vps-actualizar-binario.ps1`; la 5.0.1 quedó en `/usr/local/bin/zoka-5.0.1` | — |
 | PC | ZSilent 5.1.0 | instalada por el usuario; nodo autoridad, conectado a las dos semillas | — |
 

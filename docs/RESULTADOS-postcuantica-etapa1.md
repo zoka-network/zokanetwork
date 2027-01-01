@@ -142,7 +142,7 @@ ARM64 ejecuta: sus tiempos son de emulación. Datos completos en
 La prueba que falla en Windows y en Linux,
 `recovery_manifest_matches_the_compiled_1_9_consensus_policy`
 (`tests/mainnet_recovery_policy.rs`), exige que el crate sea la versión 1.9.0;
-el `Cargo.toml` dice 2.0.2 desde el 9 de agosto de 2026 (commit `e73e14ff`).
+el `Cargo.toml` dice 2.0.2 desde el 9 de agosto de 2026 (commit `3f77eed1`).
 No la causa esta integración: es el desalineo de versiones de la etapa 7.4.
 
 ### Compatibilidad con la red

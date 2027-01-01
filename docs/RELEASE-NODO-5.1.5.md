@@ -1,6 +1,6 @@
 # Nodo y minero 5.1.5: la billetera para exchanges, al día con la red
 
-**Publicada el 7/12/2026** (tag `v5.1.5`, commit `a2e2f637`, Latest en
+**Publicada el 7/12/2026** (tag `v5.1.5`, commit `2469761d`, Latest en
 [GitHub](https://github.com/zoka-network/zokanetwork/releases/tag/v5.1.5)).
 La pidió el usuario después de que los agentes que construyen su exchange de
 prueba (Bitnex, en la PC) conectaran Zoka con el kit de la 5.1.1 y encontraran

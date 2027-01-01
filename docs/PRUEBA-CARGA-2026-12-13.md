@@ -58,7 +58,7 @@ Ráfaga 2 en detalle (bloques 22.951 a 22.957, archivo `rafaga-182553.json`):
   de un minuto; entraron a los 95 y 104 s y se minaron en el 22.957.
 - El nodo de prueba no contestó `/status` en 45 de 221 muestras (20 %).
 
-### Ráfaga 3: 32 a la vez con los arreglos (21:41, binario de `9f4f5ff8`)
+### Ráfaga 3: 32 a la vez con los arreglos (21:41, binario de `acafe8dd`)
 
 Mismo nodo de prueba, ahora con el `zoka.exe` de la rama; las wallets
 también. Archivo `rafaga-214132.json`.
@@ -84,9 +84,9 @@ también. Archivo `rafaga-214132.json`.
 - Ningún error en el registro del nodo. Poner al día las 32 wallets de a una
   antes de la ráfaga llevó 7 minutos (~13 s cada una, punto 3.4).
 
-### Ráfaga 4: 32 a la vez con el reenvío inmediato (23:56, binario de `9c6bbea6`)
+### Ráfaga 4: 32 a la vez con el reenvío inmediato (23:56, binario de `8cb278c1`)
 
-Igual que la 3, con el `zoka.exe` de `9c6bbea6` en el nodo de prueba (sha256
+Igual que la 3, con el `zoka.exe` de `8cb278c1` en el nodo de prueba (sha256
 `af625ef9…`). Los VPS y el nodo de ZSilent siguen con la 5.3.0. Archivo
 `rafaga-235627.json`. Poner al día las 32 wallets llevó 27 s (77 bloques).
 
@@ -154,7 +154,7 @@ saldo de las 32 billeteras llevó 15 s.
   Con las semillas en la 5.3.1, la propuesta de arriba (pedir la lista del
   par antes de cada subida) ya tendría efecto: lo que una semilla le pasa a
   la otra en el centro de datos no se subiría dos veces. Hecha en
-  `460e2be3`: ver la ráfaga 6.
+  `97734c11`: ver la ráfaga 6.
 - `/status` local: 2 sin respuesta en 260 muestras (al importar los bloques
   llenos, como antes); el de ZSilent contestó siempre. Registros de error:
   vacío en el nodo de prueba, nada en el VPS 1, y en el VPS 2 solo dos
@@ -165,7 +165,7 @@ saldo de las 32 billeteras llevó 15 s.
 
 ### Ráfaga 6: la lista del par antes de cada subida (14/12, 18:54)
 
-Con el binario de `mainnet-integracion` en el nodo de prueba (`460e2be3`:
+Con el binario de `mainnet-integracion` en el nodo de prueba (`97734c11`:
 antes de cada subida relee la lista del mempool del par y cada sesión
 arranca la vuelta en un punto distinto; sha256 `01d36310…`). Los VPS y el
 nodo de ZSilent siguen en la 5.3.1, que todavía atiende esa lista con uno de
@@ -234,8 +234,8 @@ Orden: de lo que más pega a lo que menos. Cada punto dice dónde está y qué
 proponer.
 
 **Estado (13/12, 21 h):** 3.1, 3.2 y el mensaje de 3.6 están hechos en la
-rama `prueba-carga-1312`, commit `6b7f56bc` (con dos pruebas
-corregidas). Los puntos 1 y 3 de 3.7 están en `9f4f5ff8`. Pruebas:
+rama `prueba-carga-1312`, commit `b93d471f` (con dos pruebas
+corregidas). Los puntos 1 y 3 de 3.7 están en `acafe8dd`. Pruebas:
 `cargo test --release --features quantic-pq --lib -- quantic::stark_api
 quantic::stark_wallet quantic::stark_node` → 48 OK, 2 ignoradas a propósito
 (**sin `--features quantic-pq` filtra todo y da «0 passed»**). Lo que entró:
@@ -256,10 +256,10 @@ quantic::stark_wallet quantic::stark_node` → 48 OK, 2 ignoradas a propósito
   dice «the node is busy», no «not in sync»; `balance` muestra
   `pending_payments` y el error de fondos dice qué pago los reserva.
 
-- **Reenvío entre pares** (`stark_node.rs`, `9f4f5ff8`): el nodo lee una
+- **Reenvío entre pares** (`stark_node.rs`, `acafe8dd`): el nodo lee una
   vez por ciclo los ids del mempool del par; el empuje no sube los que el par
   ya tiene y el pedido trae hasta 16 por ciclo (antes 4).
-- **Reenvío inmediato** (`9c6bbea6`, punto 2 de 3.7): todo pago que entra
+- **Reenvío inmediato** (`8cb278c1`, punto 2 de 3.7): todo pago que entra
   al mempool (de una billetera, del empuje de un par o del pedido propio)
   pasa por `NodeState::admit`, que despierta las sesiones salientes. Cada
   una hace enseguida una vuelta solo de mempool (head, lista del par, empuje
@@ -291,7 +291,7 @@ resuelto para la mainnet (vida media y hora adelantada de 30 min, D14).
 mainnet: 3.3 sigue solo en esta rama); los VPS, la web y la PC están en la
 5.3.1.
 
-### 3.1 La API local del nodo atiende solo 2 pedidos a la vez y rechaza el resto al instante — **HECHO (`6b7f56bc`, en la 5.3.1)**
+### 3.1 La API local del nodo atiende solo 2 pedidos a la vez y rechaza el resto al instante — **HECHO (`b93d471f`, en la 5.3.1)**
 
 - **Dónde:** [src/quantic/stark_api.rs](../src/quantic/stark_api.rs):
   `MAX_CRYPTO_WORKERS = 2` (línea ~53), el middleware `admit` toma el permiso
@@ -320,7 +320,7 @@ mainnet: 3.3 sigue solo en esta rama); los VPS, la web y la PC están en la
 - **Prueba que falta:** una de `stark_api` que mande N pedidos a la vez y
   compruebe que los livianos contestan y los caros esperan.
 
-### 3.2 La wallet informa mal el 503 y no reintenta — **HECHO (`6b7f56bc`, en la 5.3.1)**
+### 3.2 La wallet informa mal el 503 y no reintenta — **HECHO (`b93d471f`, en la 5.3.1)**
 
 - **Dónde:** [src/quantic/stark_wallet.rs](../src/quantic/stark_wallet.rs),
   `send` (línea ~1030): si `light.sync(&api)` devuelve algo, sale con
@@ -449,8 +449,8 @@ mainnet: 3.3 sigue solo en esta rama); los VPS, la web y la PC están en la
 
     | Primera lectura de una billetera nueva | Tiempo |
     | --- | --- |
-    | Binario de 3.4 (`10fde676`) | 15,1 s y 14,8 s |
-    | Con el árbol apurado (`f8ad2005`) | **6,0 s** y **6,0 s** |
+    | Binario de 3.4 (`b10862a5`) | 15,1 s y 14,8 s |
+    | Con el árbol apurado (`80b1f61c`) | **6,0 s** y **6,0 s** |
 
     Desde el comienzo de la prueba: de 43,7 s a 6,0 s.
   - **Pruebas nuevas:**
@@ -474,7 +474,7 @@ mainnet: 3.3 sigue solo en esta rama); los VPS, la web y la PC están en la
   atrás a los 147 s. El muestreo del VPS es cada 5 s, así que hace falta medir
   con más precisión antes de concluir.
 
-### 3.6 Un envío cortado deja las notas reservadas y el error no lo dice — **HECHO el mensaje (`6b7f56bc`, en la 5.3.1)**
+### 3.6 Un envío cortado deja las notas reservadas y el error no lo dice — **HECHO el mensaje (`b93d471f`, en la 5.3.1)**
 
 - **Qué pasó:** w09 cortó con `os error 10053` en la ráfaga 1. En la ráfaga 2
   falló al instante con «ledger rule: not enough mature funds within the
@@ -513,7 +513,7 @@ mainnet: 3.3 sigue solo en esta rama); los VPS, la web y la PC están en la
      en `pull_mempool`, que hoy la pide aparte);
   2. despertar el ciclo cuando entra un pago nuevo al mempool local, como ya
      se hace con `asked.changed()`, en vez de esperar los 5 s (**hecho en
-     `9c6bbea6`**, con el empuje de todo el mempool; ver el estado arriba);
+     `8cb278c1`**, con el empuje de todo el mempool; ver el estado arriba);
   3. en `pull_mempool`, seguir trayendo mientras haya pagos que falten y
      quede tiempo en el ciclo, en vez de cortar en 4.
   La agregación de pruebas sigue para después de la mainnet (memoria

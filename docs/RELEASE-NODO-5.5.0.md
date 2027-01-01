@@ -1,7 +1,7 @@
 # Nodo 5.5.0: el pool sin custodia, y los checkpoints de la mainnet atados a su génesis
 
 **Armada entre el 18 y el 22/12/2026** en la rama `nodo-5.5.0`, sobre
-`main` (la 5.4.1, `1eb601d6`), con el OK del usuario del 18/12 para
+`main` (la 5.4.1, `08017a78`), con el OK del usuario del 18/12 para
 publicarla completa («Publicarla completa»). Junta seis ramas locales:
 `guardia-claves-ensayo`, `checkpoint-genesis`, `fase3-direcciones`,
 `fase3-llenos-bitnex`, `pool-sin-custodia` y `fase4-vps`.
@@ -92,8 +92,8 @@ todavía no tiene génesis.
 | WASM de la billetera web (`zoka-pq-wallet-wasm`, `cargo test --release`) | 8 aprobadas |
 | Pruebas nuevas | el pool (cuenta PPLNS, plan de cada plantilla, Stratum con vardiff, API con el formato documentado, punta a punta en regtest con dos mineros); los bytes del cuerpo firmado con y sin génesis; un checkpoint de mainnet sobre el génesis A que no vale sobre el B; las claves de la ceremonia rechazadas antes del génesis; la frase en varias líneas por stdin |
 | Checkpoints de la testnet | el binario de Linux, desde cero, aceptó los checkpoints 29.417 y 29.418 firmados por las semillas en 5.4.1: lo firmado no cambió |
-| Binario de Linux (Debian 11 en chroot, glibc 2.30) | compilado desde un `git archive` de `743248ad`, idéntico al árbol de git (lo que sigue hasta la etiqueta solo toca documentos `.md`); desde cero contra la testnet: 1.512 bloques en 5 min con la PC compilando a la vez, y el hash del bloque 1000 igual al de la red |
-| El pool en la red | el mismo código de pool corre en el VPS 2 desde el 18/12 (binario de la rama, `4dbb31e2`): 895 bloques encontrados al 22/12, cada uno pagado en su coinbase |
+| Binario de Linux (Debian 11 en chroot, glibc 2.30) | compilado desde un `git archive` de `bf186aaa`, idéntico al árbol de git (lo que sigue hasta la etiqueta solo toca documentos `.md`); desde cero contra la testnet: 1.512 bloques en 5 min con la PC compilando a la vez, y el hash del bloque 1000 igual al de la red |
+| El pool en la red | el mismo código de pool corre en el VPS 2 desde el 18/12 (binario de la rama, `72cb3d84`): 895 bloques encontrados al 22/12, cada uno pagado en su coinbase |
 
 ## Archivos
 
@@ -111,7 +111,7 @@ todavía no tiene génesis.
 
 ## Publicada (22/12)
 
-- Etiqueta `v5.5.0` en `a28b046f`, en GitHub y GitLab; release Latest en
+- Etiqueta `v5.5.0` en `0b010370`, en GitHub y GitLab; release Latest en
   `zoka-network/zokanetwork`, con la 5.4.1 marcada como reemplazada. Bajada
   de nuevo: los tres archivos coinciden con `SHA256SUMS.txt` y la firma
   verifica con la clave `61c2afa5…`.
@@ -121,8 +121,8 @@ todavía no tiene génesis.
   par de la red y siguieron firmando checkpoints (29.489 en adelante). El
   binario anterior quedó en `/usr/local/bin/zoka-5.4.1`.
 - **Pool del VPS 2:** `/usr/local/bin/zoka-pool` es ahora este mismo binario
-  de la release. El anterior (rama `4dbb31e2`, `6f192c88…`) quedó como
-  `zoka-pool.4dbb31e2`, junto a `zoka-pool.8668075a`. Volvió en 8 s con sus
+  de la release. El anterior (rama `72cb3d84`, `6f192c88…`) quedó como
+  `zoka-pool.72cb3d84`, junto a `zoka-pool.7c0a2262`. Volvió en 8 s con sus
   915 bloques y los campos nuevos, y XMRig se reconectó solo.
 - **ZSilent 5.5.0** publicada con este nodo (MSI `533e42ea…9a44`) e
   instalada en la PC: su nodo arrancó con la 5.5.0 y volvió a firmar como

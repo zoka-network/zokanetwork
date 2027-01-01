@@ -1,7 +1,7 @@
 # Nodo 5.5.1: los arreglos de la revisión final, sin cambiar el consenso
 
 **Armada el 23/12/2026** en la rama `nodo-5.5.1`, sobre `main` (la 5.5.0,
-`55500d28`). Junta `arreglos-revision-final` (la revisión interna final de
+`5f43c884`). Junta `arreglos-revision-final` (la revisión interna final de
 la mainnet y sus arreglos) y `ensayo3` (lo que dejó el ensayo 3: el guion
 del día L, la herramienta de la ceremonia y una línea nueva del saldo).
 
@@ -78,7 +78,7 @@ altura o más abajo:
 | `zoka-pq-pool` (`cargo test --release`) | 73 aprobadas, 4 ignoradas |
 | `zoka-light` (`cargo test --release`) | 7 aprobadas |
 | Pruebas de la revisión (`revision_final`) | las 5 pasan. Antes de los arreglos estaban ignoradas porque fallaban |
-| Binario de Linux (Debian 11 en chroot en el VPS 2, glibc 2.30) | compilado desde un `git archive` de `6e40d628`. Sincronizó la testnet desde cero, los hashes de los bloques 500, 900 y 1000 coinciden con los de la semilla, y aceptó los checkpoints 30.113 y 30.115 firmados por las semillas en 5.5.0 |
+| Binario de Linux (Debian 11 en chroot en el VPS 2, glibc 2.30) | compilado desde un `git archive` de `a004542b`. Sincronizó la testnet desde cero, los hashes de los bloques 500, 900 y 1000 coinciden con los de la semilla, y aceptó los checkpoints 30.113 y 30.115 firmados por las semillas en 5.5.0 |
 | Sincronización contra la 5.5.0 | en el mismo VPS y en las mismas condiciones, 5 min desde cero: 1.388 bloques la 5.5.0 y 1.397 la 5.5.1 |
 
 ## Archivos
@@ -96,7 +96,7 @@ altura o más abajo:
 
 ## Publicada (23/12)
 
-- **Etiqueta y release.** Etiqueta `v5.5.1` en `02595fdf`, en GitHub y
+- **Etiqueta y release.** Etiqueta `v5.5.1` en `2917a7a4`, en GitHub y
   GitLab. En `zoka-network/zokanetwork` quedó como release Latest, y la
   5.5.0 quedó marcada como reemplazada. La bajé de nuevo: los tres archivos
   coinciden con `SHA256SUMS.txt` y la firma verifica con la clave
