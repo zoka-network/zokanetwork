@@ -26,7 +26,7 @@ $ErrorActionPreference = 'Continue'
 $help = (& $Zoka quantic-pq-node help 2>&1 | ForEach-Object { "$_" } | Out-String)
 $ErrorActionPreference = 'Stop'
 if ($help -notmatch 'serve --db') {
-    throw "$Zoka no trae el nodo v2: compilarlo con cargo build --release --features randomx,quantic-pq --bins"
+    throw "$Zoka no trae el nodo v2: compilarlo con scripts\build-release.ps1"
 }
 if (-not $MineTo.StartsWith('zqtest2') -or $MineTo.Length -lt 1000) {
     throw '-MineTo tiene que ser la direccion COMPLETA (zqtest2..., unos 1.760 caracteres) de la wallet del equipo'

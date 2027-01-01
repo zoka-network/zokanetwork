@@ -42,9 +42,10 @@ if (-not $version) { throw "Could not read the version from Cargo.toml" }
 
 # El nodo.
 $zoka = Join-Path $repo "target\release\zoka.exe"
-if (-not (Test-Path -LiteralPath $zoka)) { throw "Missing $zoka. Build it with: cargo build --release --features randomx,quantic-pq --bins" }
+if (-not (Test-Path -LiteralPath $zoka)) { throw "Missing $zoka. Build it with: scripts\build-release.ps1" }
 $reported = (& $zoka --version 2>&1 | Out-String).Trim()
 if ($reported -ne "zoka $version") { throw "zoka.exe says '$reported', the source is $version. Rebuild it." }
+& (Join-Path $PSScriptRoot "check-local-paths.ps1") -Path $zoka
 $info = (Get-Item -LiteralPath $zoka).VersionInfo
 if ($info.ProductName -ne "Zoka" -or $info.ProductVersion -ne $version) {
     throw "zoka.exe has no Windows version data (product '$($info.ProductName)', version '$($info.ProductVersion)'). Rebuild it with the Windows SDK (rc.exe)."
@@ -59,7 +60,7 @@ try {
 } finally {
     $env:ZOKA_HOME = $previousHome
 }
-if ($listExit -ne 0 -or $list -notmatch '"wallets"') { throw "zoka.exe was built without the Zoka Quantic v2 wallet. Rebuild with: cargo build --release --features randomx,quantic-pq --bins" }
+if ($listExit -ne 0 -or $list -notmatch '"wallets"') { throw "zoka.exe was built without the Zoka Quantic v2 wallet. Rebuild with: scripts\build-release.ps1" }
 
 if ($Network -eq "mainnet" -and (Get-Content -LiteralPath (Join-Path $repo "src\economics.rs") -Raw) -match 'QUANTIC_PQ_MAINNET_GENESIS: Option<&str> = None;') {
     Write-Warning "The source fixes no mainnet genesis yet: this kit only serves a rehearsal (ZOKA_PRE_GENESIS=yes). The one users get is built on launch day."

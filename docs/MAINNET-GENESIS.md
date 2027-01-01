@@ -151,7 +151,7 @@ escribe el anuncio y se aprueba.
 
    ```text
    git switch -c mainnet-genesis
-   cargo build --release --features randomx,quantic-pq --bins
+   powershell -File scripts\build-release.ps1
    ```
 
 2. **Génesis.** Mina el bloque 1 a 16 bits con RandomX, en todos los núcleos
@@ -183,7 +183,7 @@ escribe el anuncio y se aprueba.
 3. **Compilar y probar con el hash fijo.**
 
    ```text
-   cargo build --release --features randomx,quantic-pq --bins
+   powershell -File scripts\build-release.ps1
    cargo test --release --features quantic-pq --lib -- --test-threads=1 quantic::
    ```
 
