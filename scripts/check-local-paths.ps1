@@ -47,6 +47,6 @@ foreach ($item in $Path) {
 }
 
 if ($script:found.Count) {
-    throw "These files name the Windows user of this PC. Build them with scripts\path-flags.ps1:`n  " + ($script:found -join "`n  ")
+    throw "These files name the Windows user of this PC. Build them with scripts\path-flags.ps1. A C++ library that was compiled before, such as RandomX, also needs 'cargo clean --release -p randomx-rs' first, because cargo does not notice a new C++ flag:`n  " + ($script:found -join "`n  ")
 }
 Write-Host "No local paths in $checked file(s)."
